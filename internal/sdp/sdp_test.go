@@ -24,3 +24,18 @@ func TestParseEmpty(t *testing.T) {
 		t.Error("空 SDP 应报错")
 	}
 }
+
+func TestParseMultiPayloadRtpmapPairing(t *testing.T) {
+	raw := "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=-\r\n" +
+		"c=IN IP4 10.0.0.2\r\nt=0 0\r\n" +
+		"m=audio 16384 RTP/AVP 8 0 101\r\n" +
+		"a=rtpmap:8 PCMA/8000\r\n" +
+		"a=rtpmap:101 telephone-event/8000\r\n"
+	s, err := Parse([]byte(raw))
+	if err != nil { t.Fatal(err) }
+	m := s.Media[0]
+	if m.AVP != 8 { t.Errorf("AVP=%d", m.AVP) }
+	if m.Rtpmap != "PCMA/8000" {
+		t.Errorf("Rtpmap=%q 应为 PCMA/8000（与 AVP=8 配对，不被 101 覆盖）", m.Rtpmap)
+	}
+}
