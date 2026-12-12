@@ -1,0 +1,7 @@
+.superpowers/
+web/node_modules/
+web/dist/
+*.exe
+/siptrace
+data/
+testdata/*.generated.pcap
