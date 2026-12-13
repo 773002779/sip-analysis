@@ -19,6 +19,7 @@ import (
 
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
+	"siptrace/internal/metrics"
 	"siptrace/internal/pcapring"
 	"siptrace/internal/rtp"
 	"siptrace/internal/rules"
@@ -87,6 +88,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 		if len(msgBuf) == 0 {
 			return
 		}
+		metrics.ObserveFlushBatchSize(len(msgBuf)) // 攒批大小观测（非空批才计）
 		if err := st.SaveMsgs(msgBuf); err != nil {
 			// 存储 IO 错误在 M1 记日志后继续（丢这一批比停整条流水线代价小）
 			// TODO(M2): 接入结构化日志
@@ -105,6 +107,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 	// 评估，结论与证据入 diagnoses、摘要回写 calls.diag_summary。
 	finalize := func() {
 		stats := sortedStats(rtpTable.Snapshot()) // Snapshot 顺序为 map 随机，排序保证落库确定
+		metrics.SetActiveStreams(len(stats))      // 活跃流 gauge：收尾时点流表长度
 		legs := mediaReg.Match(stats)
 
 		legRows := map[string][]store.LegRow{}
@@ -164,6 +167,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 			ts := findingsTs(c)
 			rows := make([]store.FindingRow, 0, len(findings))
 			for _, f := range findings {
+				metrics.IncRuleHits(f.RuleID, f.Severity) // 命中即计数（低基数：rule_id × severity）
 				ev := []byte("[]")
 				if f.Evidence != nil {
 					if b, err := json.Marshal(f.Evidence); err == nil {
@@ -225,18 +229,21 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 		pkt := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.NoCopy)
 		udpLayer := pkt.Layer(layers.LayerTypeUDP)
 		if udpLayer == nil {
+			metrics.IncPackets("other") // 非 UDP 载荷：既非信令也非媒体
 			continue
 		}
 		udp, _ := udpLayer.(*layers.UDP)
 		if udp.SrcPort != 5060 && udp.DstPort != 5060 {
-			// 媒体路径：非 5060 UDP 尝试按 RTP 头解析入流表
+			// 媒体路径：非 5060 UDP 尝试按 RTP 头解析入流表（feedRTP 内计 rtp/other/dropped_parse）
 			feedRTP(pkt, udp, ci, rtpTable)
 			continue
 		}
 		msg, err := sip.Parse(udp.Payload)
 		if err != nil {
-			continue // 非 SIP 或畸形，丢弃
+			metrics.IncPackets("other") // 5060 上非 SIP/畸形：归入 other
+			continue
 		}
+		metrics.IncPackets("sip")
 		// 规则输入字段赋值（必须在 FeedAt 前）：Call.Msgs 存的是同一
 		// *sip.Message 指针，规则经 Msgs 读 Ts（R-SIG-04/05）与 SrcIP（R-NAT-01）。
 		msg.Ts = ci.Timestamp.UnixMilli()
@@ -265,15 +272,19 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 }
 
 // feedRTP 是媒体路径分流：非 5060 的 UDP 尝试按 RTP 头解析，成功则喂流表。
-// RTCP（IsRTCP 判定）跳过统计——M2 不解析 RTCP 体；解析失败视为非媒体载荷丢弃。
+// RTCP（IsRTCP 判定）跳过统计并计入 other——M2 不解析 RTCP 体；
+// 解析失败计 dropped_parse（视为非媒体载荷丢弃），成功计 rtp。
 func feedRTP(pkt gopacket.Packet, udp *layers.UDP, ci gopacket.CaptureInfo, table *rtp.Table) {
 	if rtp.IsRTCP(udp.Payload) {
+		metrics.IncPackets("other")
 		return
 	}
 	h, err := rtp.ParseHeader(udp.Payload)
 	if err != nil {
+		metrics.IncPackets("dropped_parse")
 		return
 	}
+	metrics.IncPackets("rtp")
 	nl := pkt.NetworkLayer()
 	if nl == nil {
 		return
