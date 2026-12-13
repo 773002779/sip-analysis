@@ -1,9 +1,11 @@
 package web
 
 import (
+	"io/fs"
 	"net/http"
 
 	"siptrace/internal/store"
+	webassets "siptrace/web"
 )
 
 // New 构建 HTTP 服务（M2: 叠加 WS 与 /metrics）。
@@ -15,5 +17,7 @@ func New(st *store.Store) http.Handler {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"ok":true}`))
 	})
+	sub, _ := fs.Sub(webassets.DistFS, "dist")
+	mux.Handle("GET /", http.FileServer(http.FS(sub)))
 	return mux
 }
