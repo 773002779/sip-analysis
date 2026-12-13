@@ -127,6 +127,40 @@ func TestSaveAndReadMediaAndDiagnosis(t *testing.T) {
 	}
 }
 
+func TestUpdateDiagSummary(t *testing.T) {
+	s := open(t)
+	s.UpsertCall(CallRow{CallID: "c1", From: "a", To: "b", State: "ended"})
+	// 未写摘要前应为空（NULL → 空串由读取侧 COALESCE 处理，这里直接查列）
+	var before string
+	if err := s.db.QueryRow("SELECT COALESCE(diag_summary,'') FROM calls WHERE call_id=?", "c1").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before != "" {
+		t.Fatalf("初始 diag_summary=%q 应为空", before)
+	}
+	want := "2 条诊断（2 严重 / 0 重要 / 0 提示）"
+	if err := s.UpdateDiagSummary("c1", want); err != nil {
+		t.Fatal(err)
+	}
+	// 直接查库验证写入（package store 内可触达私有 db）
+	var got string
+	if err := s.db.QueryRow("SELECT diag_summary FROM calls WHERE call_id=?", "c1").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("diag_summary=%q 应为 %q", got, want)
+	}
+	// 读取 API 往返一致
+	if got, err := s.DiagSummary("c1"); err != nil || got != want {
+		t.Fatalf("DiagSummary=%q err=%v", got, err)
+	}
+	// UpsertCall 冲突更新不应清掉已写摘要（未列入 SET 列）
+	s.UpsertCall(CallRow{CallID: "c1", From: "a", To: "b", State: "answered"})
+	if got, err := s.DiagSummary("c1"); err != nil || got != want {
+		t.Fatalf("upsert 后 diag_summary=%q err=%v 应保持 %q", got, err, want)
+	}
+}
+
 func TestSchemaMigrationIdempotent(t *testing.T) {
 	// 同一文件二次 Open：第一次建表+迁移，第二次须容忍 duplicate column（幂等）。
 	path := filepath.Join(t.TempDir(), "m.db")

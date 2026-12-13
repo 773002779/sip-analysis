@@ -1,10 +1,12 @@
 // Package pipeline 从 pcap 包源驱动整条分析流水线：
 // 5060 信令分流 → SIP 解析 → 对话状态机 → SDP 媒体腿注册，
-// 非 5060 UDP 走 RTP 流表；结束合并腿/流入库，原始包同步写证据环。
+// 非 5060 UDP 走 RTP 流表；结束合并腿/流入库后触发规则评估，
+// 结论与证据入 diagnoses 并回写 calls.diag_summary，原始包同步写证据环。
 package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"sort"
 	"strconv"
@@ -25,17 +27,23 @@ import (
 	"siptrace/internal/store"
 )
 
-// Deps 是流水线的依赖注入集合（测试替换与 Task 8+ 规则接入用）。
+// Deps 是流水线的依赖注入集合（测试替换用）。
 type Deps struct {
 	Store   *store.Store
 	Tracker *dialog.Tracker
 	Ring    *pcapring.Ring    // 证据环，可为 nil（测试场景）
 	RTP     *rtp.Table        // RTP 流表（媒体统计）
 	Media   *media.Registry   // SDP 媒体腿注册
-	Rules   rules.RulesEngine // 规则引擎（默认 NullEngine）
+	Rules   rules.RulesEngine // 规则引擎（Run 默认注入 rulesEngine；测试可换 NullEngine）
 }
 
-// Run 以默认依赖（新 RTP 流表 + 新媒体注册 + NullEngine）驱动整条流水线（薄壳）。
+// rulesEngine 把包级 rules.Evaluate 适配为 RulesEngine 依赖（Run 默认注入；
+// NullEngine 留在 rules 包作测试替身）。
+type rulesEngine struct{}
+
+func (rulesEngine) Evaluate(in rules.Input) []rules.Finding { return rules.Evaluate(in) }
+
+// Run 以默认依赖（新 RTP 流表 + 新媒体注册 + 真实规则引擎）驱动整条流水线（薄壳）。
 // ring 可为 nil（测试场景）。
 func Run(ctx context.Context, src gopacket.PacketDataSource,
 	st *store.Store, tr *dialog.Tracker, ring *pcapring.Ring) error {
@@ -45,7 +53,7 @@ func Run(ctx context.Context, src gopacket.PacketDataSource,
 		Ring:    ring,
 		RTP:     rtp.NewTable(),
 		Media:   media.NewRegistry(),
-		Rules:   rules.NullEngine{},
+		Rules:   rulesEngine{},
 	})
 }
 
@@ -93,7 +101,8 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 	}
 
 	// finalize 是收尾合并：RTP 流归属到媒体腿（Match），
-	// 按通话落库腿与流，未知流以 CallID="" 单独成组；并对每个通话构造规则输入评估。
+	// 按通话落库腿与流，未知流以 CallID="" 单独成组；并逐通话构造规则输入
+	// 评估，结论与证据入 diagnoses、摘要回写 calls.diag_summary。
 	finalize := func() {
 		stats := sortedStats(rtpTable.Snapshot()) // Snapshot 顺序为 map 随机，排序保证落库确定
 		legs := mediaReg.Match(stats)
@@ -133,8 +142,8 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 		if len(unknown) > 0 {
 			st.SaveStreams("", unknown)
 		}
-		// 规则引擎 hook：逐通话构造输入并评估。
-		// TODO(Task 12): findings → store.SaveFindings 落库（本任务 NullEngine 返回 nil，结果丢弃）。
+		// 规则引擎评估：逐通话构造输入，结论与证据入 diagnoses（Source="rule"），
+		// 并把分级计数摘要回写 calls.diag_summary。
 		for _, callID := range callIDs {
 			c := tr.CallByID(callID)
 			if c == nil {
@@ -148,7 +157,38 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 				SDPOfferAddr: offerAddr[callID],
 				StreamIPs:    streamIPs(statsByCall[callID]),
 			}
-			_ = rulesEngine.Evaluate(inp)
+			findings := rulesEngine.Evaluate(inp)
+			if len(findings) == 0 {
+				continue // 无命中不写摘要：空 diag_summary 即"无诊断"
+			}
+			ts := findingsTs(c)
+			rows := make([]store.FindingRow, 0, len(findings))
+			for _, f := range findings {
+				ev := []byte("[]")
+				if f.Evidence != nil {
+					if b, err := json.Marshal(f.Evidence); err == nil {
+						ev = b
+					} // 序列化失败降级为空证据数组，结论本体仍入库
+				}
+				rows = append(rows, store.FindingRow{
+					CallID:       callID,
+					RuleID:       f.RuleID,
+					Category:     f.Category,
+					Severity:     f.Severity,
+					Confidence:   f.Confidence,
+					Text:         f.Text,
+					EvidenceJSON: string(ev),
+					Source:       "rule",
+					Ts:           ts,
+				})
+			}
+			if err := st.SaveFindings(rows); err != nil {
+				// 存储错误沿用流水线宽松策略：丢这一批结论但不中断其余收尾
+				// TODO(M2): 接入结构化日志
+			}
+			if err := st.UpdateDiagSummary(callID, summarizeFindings(findings)); err != nil {
+				// 同上：摘要回写失败不中断收尾
+			}
 		}
 	}
 
@@ -196,6 +236,12 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 		msg, err := sip.Parse(udp.Payload)
 		if err != nil {
 			continue // 非 SIP 或畸形，丢弃
+		}
+		// 规则输入字段赋值（必须在 FeedAt 前）：Call.Msgs 存的是同一
+		// *sip.Message 指针，规则经 Msgs 读 Ts（R-SIG-04/05）与 SrcIP（R-NAT-01）。
+		msg.Ts = ci.Timestamp.UnixMilli()
+		if nl := pkt.NetworkLayer(); nl != nil {
+			msg.SrcIP = nl.NetworkFlow().Src().String()
 		}
 		onSDP(mediaReg, msg, ci.Timestamp, sdpSeen, offerAddr)
 		c := tr.FeedAt(msg, ci.Timestamp) // 用抓包时间戳驱动状态机，避免时钟域分裂
@@ -360,6 +406,35 @@ func streamIPs(stats []rtp.StreamStats) []string {
 		}
 	}
 	return out
+}
+
+// findingsTs 取诊断入库时间戳：优先通话结束时刻（EndedAt），未结束的通话
+// 退回末条消息时刻（msg.Ts 已在喂包时赋值），均无则 0。
+func findingsTs(c *dialog.Call) int64 {
+	if !c.EndedAt.IsZero() {
+		return c.EndedAt.UnixMilli()
+	}
+	if len(c.Msgs) > 0 {
+		return c.Msgs[len(c.Msgs)-1].Ts
+	}
+	return 0
+}
+
+// summarizeFindings 构造 calls.diag_summary 的摘要文本（分级计数）。
+func summarizeFindings(fs []rules.Finding) string {
+	var crit, imp, info int
+	for _, f := range fs {
+		switch f.Severity {
+		case rules.SeverityCritical:
+			crit++
+		case rules.SeverityImportant:
+			imp++
+		case rules.SeverityInfo:
+			info++
+		}
+	}
+	return strconv.Itoa(len(fs)) + " 条诊断（" +
+		strconv.Itoa(crit) + " 严重 / " + strconv.Itoa(imp) + " 重要 / " + strconv.Itoa(info) + " 提示）"
 }
 
 func toCallRow(c *dialog.Call) store.CallRow {

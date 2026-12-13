@@ -308,6 +308,22 @@ func (s *Store) SaveFindings(rows []FindingRow) error {
 	return tx.Commit()
 }
 
+// UpdateDiagSummary 回写通话的诊断摘要（calls.diag_summary；规则评估后由流水线调用）。
+func (s *Store) UpdateDiagSummary(callID, summary string) error {
+	_, err := s.db.Exec("UPDATE calls SET diag_summary=? WHERE call_id=?", summary, callID)
+	return err
+}
+
+// DiagSummary 读取通话的诊断摘要（未写/通话不存在时为空串或 sql.ErrNoRows）。
+func (s *Store) DiagSummary(callID string) (string, error) {
+	var sum string
+	err := s.db.QueryRow("SELECT COALESCE(diag_summary,'') FROM calls WHERE call_id=?", callID).Scan(&sum)
+	if err != nil {
+		return "", err
+	}
+	return sum, nil
+}
+
 // CallFull 返回通话五元组详情：calls 行 + 信令消息 + 媒体腿 + RTP 流 + 诊断结论。
 func (s *Store) CallFull(callID string) (CallRow, []MsgRow, []LegRow, []StreamRow, []FindingRow, error) {
 	c, msgs, err := s.CallDetail(callID)
