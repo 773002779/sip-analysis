@@ -91,6 +91,7 @@ func (s *Store) UpsertCall(c CallRow) error {
 	_, err := s.db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem)
 		VALUES(?,?,?,?,?,?,?)
 		ON CONFLICT(call_id) DO UPDATE SET state=excluded.state,
+			from_uri=excluded.from_uri, to_uri=excluded.to_uri,
 			ended_at=excluded.ended_at, has_problem=excluded.has_problem`,
 		c.CallID, c.From, c.To, c.State, c.StartedAt, c.EndedAt, hp)
 	return err

@@ -40,8 +40,10 @@ func Parse(raw []byte) (*Message, error) {
 			m.CallID = v
 		case "from":
 			m.FromTag = extractTag(v)
+			m.FromURI = extractURI(v)
 		case "to":
 			m.ToTag = extractTag(v)
+			m.ToURI = extractURI(v)
 		case "cseq":
 			fields := strings.Fields(v)
 			if len(fields) >= 2 {
@@ -66,4 +68,17 @@ func extractTag(h string) string {
 		return rest
 	}
 	return ""
+}
+
+func extractURI(h string) string {
+	// 优先取尖括号内的 URI；否则按 ; 截断取参数前的部分
+	if i := strings.Index(h, "<"); i >= 0 {
+		if j := strings.Index(h[i:], ">"); j > 0 {
+			return h[i+1 : i+j]
+		}
+	}
+	if i := strings.Index(h, ";"); i >= 0 {
+		return h[:i]
+	}
+	return strings.TrimSpace(h)
 }

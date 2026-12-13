@@ -66,6 +66,12 @@ func TestPipelineEndToEnd(t *testing.T) {
 	if calls[0].CallID != "e2e-1" {
 		t.Errorf("CallID=%q", calls[0].CallID)
 	}
+	if calls[0].From != "sip:100@10.0.0.1" {
+		t.Errorf("From=%q", calls[0].From)
+	}
+	if calls[0].To != "sip:200@10.0.0.2" {
+		t.Errorf("To=%q", calls[0].To)
+	}
 	_, msgs, err := st.CallDetail("e2e-1")
 	if err != nil {
 		t.Fatal(err)

@@ -36,6 +36,13 @@ func (t *Tracker) Feed(m *sip.Message) *Call {
 		}
 		c = t.get(m.CallID)
 		c.StartedAt = time.Now()
+		// 主被叫地址取自首 INVITE（后续消息同对话不变）
+		if m.FromURI != "" {
+			c.From = m.FromURI
+		}
+		if m.ToURI != "" {
+			c.To = m.ToURI
+		}
 	}
 	c.AddMsg(m)
 	if m.CSeqMethod != "" {
