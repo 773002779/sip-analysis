@@ -2,6 +2,7 @@ package dialog
 
 import (
 	"testing"
+	"time"
 
 	"siptrace/internal/sip"
 )
@@ -50,5 +51,45 @@ func TestUnknownCallIDIgnored(t *testing.T) {
 	// 无 INVITE 前导的 200 直接忽略（防御）
 	if c := tr.Feed(mkMsg("nope", "", "200 OK", "a", "b", false, "", "")); c != nil {
 		t.Error("未建对话的响应应返回 nil")
+	}
+}
+
+func TestAuthChallengeNotProblem(t *testing.T) {
+	tr := NewTracker()
+	cid := "auth-1"
+	tr.Feed(mkMsg(cid, "INVITE", "", "a", "", true, "", ""))
+	c := tr.Feed(mkMsg(cid, "", "401 Unauthorized", "a", "b", false, "", ""))
+	if c.HasProblem {
+		t.Error("401 挑战不应标记 HasProblem")
+	}
+}
+
+func TestCancel487NotProblem(t *testing.T) {
+	tr := NewTracker()
+	cid := "cancel-1"
+	tr.Feed(mkMsg(cid, "INVITE", "", "a", "", true, "", ""))
+	tr.Feed(mkMsg(cid, "CANCEL", "", "a", "b", true, "", ""))
+	c := tr.Feed(mkMsg(cid, "", "487 Request Terminated", "a", "b", false, "", ""))
+	if c.HasProblem {
+		t.Error("CANCEL 后 487 不应标记 HasProblem")
+	}
+}
+
+func Test404StillProblem(t *testing.T) {
+	tr := NewTracker()
+	cid := "nf-1"
+	tr.Feed(mkMsg(cid, "INVITE", "", "a", "", true, "", ""))
+	c := tr.Feed(mkMsg(cid, "", "404 Not Found", "a", "b", false, "", ""))
+	if !c.HasProblem {
+		t.Error("404 应标记 HasProblem")
+	}
+}
+
+func TestFeedAtUsesPacketTs(t *testing.T) {
+	tr := NewTracker()
+	pktTs := time.UnixMilli(1000000)
+	c := tr.FeedAt(mkMsg("ts-1", "INVITE", "", "a", "", true, "", ""), pktTs)
+	if !c.StartedAt.Equal(pktTs) {
+		t.Errorf("StartedAt=%v 应为包时间戳 %v", c.StartedAt, pktTs)
 	}
 }

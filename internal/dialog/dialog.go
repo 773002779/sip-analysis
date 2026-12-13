@@ -25,8 +25,13 @@ func (t *Tracker) get(callID string) *Call {
 	return c
 }
 
-// Feed 推入一条信令，更新状态机。无 INVITE 前导的孤响应返回 nil。
+// Feed 推入一条信令（用当前时间；测试或离线回放请用 FeedAt）。
 func (t *Tracker) Feed(m *sip.Message) *Call {
+	return t.FeedAt(m, time.Now())
+}
+
+// FeedAt 推入一条信令并指定包时间戳（回放/采集场景用抓包时间，避免时钟域分裂）。
+func (t *Tracker) FeedAt(m *sip.Message, pktTs time.Time) *Call {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c, existed := t.calls[m.CallID]
@@ -35,7 +40,7 @@ func (t *Tracker) Feed(m *sip.Message) *Call {
 			return nil // 非新对话开局，忽略
 		}
 		c = t.get(m.CallID)
-		c.StartedAt = time.Now()
+		c.StartedAt = pktTs
 		// 主被叫地址取自首 INVITE（后续消息同对话不变）
 		if m.FromURI != "" {
 			c.From = m.FromURI
@@ -56,7 +61,7 @@ func (t *Tracker) Feed(m *sip.Message) *Call {
 			}
 		case "BYE", "CANCEL":
 			c.State = StateEnded
-			c.EndedAt = time.Now()
+			c.EndedAt = pktTs
 		}
 	} else {
 		code := statusCode(m.Status)
@@ -67,8 +72,10 @@ func (t *Tracker) Feed(m *sip.Message) *Call {
 			if c.cseqMethod == "INVITE" && c.State != StateEnded { c.State = StateAnswered }
 		case code >= 300:
 			c.State = StateEnded
-			c.HasProblem = true
-			c.EndedAt = time.Now()
+			c.EndedAt = pktTs
+			if !isExpectedSipCode(code) {
+				c.HasProblem = true
+			}
 		}
 	}
 	return c
@@ -79,6 +86,16 @@ func (t *Tracker) CallByID(callID string) *Call {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.calls[callID]
+}
+
+// isExpectedSipCode 判断该响应码是否属于正常信令流程（鉴权挑战、正常取消），
+// 这些码不应把通话标记为问题。
+func isExpectedSipCode(code int) bool {
+	switch code {
+	case 401, 407, 487: // 鉴权挑战与正常取消
+		return true
+	}
+	return false
 }
 
 func statusCode(s string) int {
