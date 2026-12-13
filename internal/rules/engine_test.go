@@ -1,10 +1,35 @@
 package rules
 
 import (
+	"strings"
 	"testing"
 
 	"siptrace/internal/rtp"
 )
+
+// evalSubset 只跑 registry 中 ID 前缀匹配的规则（测试用：
+// 单任务测试避免其它任务注册的规则干扰断言）。
+func evalSubset(in Input, prefix string) []Finding {
+	out := make([]Finding, 0)
+	for _, r := range registry {
+		if !strings.HasPrefix(r.ID, prefix) {
+			continue
+		}
+		if f := r.Run(in); f != nil {
+			out = append(out, *f)
+		}
+	}
+	return out
+}
+
+// ids 提取结论列表的 RuleID（断言用）。
+func ids(fs []Finding) []string {
+	out := make([]string, 0, len(fs))
+	for _, f := range fs {
+		out = append(out, f.RuleID)
+	}
+	return out
+}
 
 func TestEvaluateEmptyInput(t *testing.T) {
 	// 空输入不应崩溃且不产生误报

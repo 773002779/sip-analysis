@@ -1,0 +1,203 @@
+// 信令类规则（R-SIG-01..05）：以对话信令侧（Call.State + Msgs）为依据的诊断。
+// 时间类规则（R-SIG-04/05）用 Msgs[].Ts 毫秒判定；M1 解析器不赋值 Ts（零值），
+// 由流水线（Task 12）喂包时赋值——零值时间戳下时间类规则自然不触发。
+package rules
+
+import (
+	"strconv"
+	"strings"
+
+	"siptrace/internal/dialog"
+	"siptrace/internal/sip"
+)
+
+// categorySignal 信令类规则的统一分类（diagnoses.category 入库值）。
+const categorySignal = "信令"
+
+func init() {
+	register(Rule{ID: "R-SIG-01", Run: ruleSig01})
+	register(Rule{ID: "R-SIG-02", Run: ruleSig02})
+	register(Rule{ID: "R-SIG-03", Run: ruleSig03})
+	register(Rule{ID: "R-SIG-04", Run: ruleSig04})
+	register(Rule{ID: "R-SIG-05", Run: ruleSig05})
+}
+
+// ruleSig01 INVITE 无最终响应（超时）：对话停在 Trying/Ringing，且首 INVITE 之后
+// 除 1xx 临时响应外无任何消息（无最终响应、无取消、无重传请求）——呼叫建立阶段停滞。
+func ruleSig01(in Input) *Finding {
+	if in.Call == nil {
+		return nil
+	}
+	if in.Call.State != dialog.StateTrying && in.Call.State != dialog.StateRinging {
+		return nil
+	}
+	inv := firstInvite(in.Msgs)
+	if inv < 0 {
+		return nil
+	}
+	for _, m := range in.Msgs[inv+1:] {
+		if m.IsRequest || statusCode(m.Status)/100 != 1 { // 只允许 1xx 跟进
+			return nil
+		}
+	}
+	return &Finding{
+		RuleID: "R-SIG-01", Category: categorySignal,
+		Severity: SeverityImportant, Confidence: 0.9,
+		Text:     "呼叫未收到最终响应（超时）",
+		Evidence: []Evidence{msgEvidence(in.Msgs[inv], inv)},
+	}
+}
+
+// ruleSig02 4xx/5xx 拒绝：存在 >=400 的最终响应，且非对话层豁免码
+// （401/407 鉴权挑战、487 正常取消——状态机视为正常流程）。
+func ruleSig02(in Input) *Finding {
+	for i, m := range in.Msgs {
+		if m.IsRequest {
+			continue
+		}
+		code := statusCode(m.Status)
+		if code < 400 || isExemptCode(code) {
+			continue
+		}
+		return &Finding{
+			RuleID: "R-SIG-02", Category: categorySignal,
+			Severity: SeverityImportant, Confidence: 0.95,
+			Text:     "呼叫被 " + strconv.Itoa(code) + " 拒绝",
+			Evidence: []Evidence{msgEvidence(m, i)},
+		}
+	}
+	return nil
+}
+
+// ruleSig03 SIP 重传：同 (CallID, CSeqMethod, 请求/响应方向, 方法/状态码) 的消息
+// 出现 >=2 次。单条规则只出一条结论：取最早出现的那组重复。
+func ruleSig03(in Input) *Finding {
+	groups := map[string][]int{} // key → 消息下标列表
+	for i, m := range in.Msgs {
+		k := m.CallID + "|" + m.CSeqMethod + "|"
+		if m.IsRequest {
+			k += "req|" + m.Method
+		} else {
+			k += "resp|" + strconv.Itoa(statusCode(m.Status))
+		}
+		groups[k] = append(groups[k], i)
+	}
+	bestKey, bestFirst := "", -1
+	for k, is := range groups {
+		if len(is) >= 2 && (bestFirst < 0 || is[0] < bestFirst) {
+			bestKey, bestFirst = k, is[0]
+		}
+	}
+	if bestKey == "" {
+		return nil
+	}
+	is := groups[bestKey]
+	ev := make([]Evidence, 0, len(is))
+	for _, i := range is {
+		ev = append(ev, msgEvidence(in.Msgs[i], i))
+	}
+	return &Finding{
+		RuleID: "R-SIG-03", Category: categorySignal,
+		Severity: SeverityInfo, Confidence: 0.8,
+		Text:     "信令重传 " + strconv.Itoa(len(is)) + " 次",
+		Evidence: ev,
+	}
+}
+
+// ruleSig04 呼叫建立慢：首 INVITE 到 2xx 最终响应（CSeq 为 INVITE）间隔 > 3s。
+func ruleSig04(in Input) *Finding {
+	inv := firstInvite(in.Msgs)
+	if inv < 0 {
+		return nil
+	}
+	for j, m := range in.Msgs[inv+1:] {
+		if m.IsRequest || m.CSeqMethod != "INVITE" || statusCode(m.Status)/100 != 2 {
+			continue
+		}
+		gap := m.Ts - in.Msgs[inv].Ts
+		if gap <= 3000 {
+			return nil // 已应答且不慢：不触发（后续 2xx 也不再看）
+		}
+		return &Finding{
+			RuleID: "R-SIG-04", Category: categorySignal,
+			Severity: SeverityInfo, Confidence: 0.7,
+			Text:     "呼叫建立耗时 " + fmtSecs(gap),
+			Evidence: []Evidence{msgEvidence(in.Msgs[inv], inv), msgEvidence(m, inv+1+j)},
+		}
+	}
+	return nil
+}
+
+// ruleSig05 1xx 后停滞：存在 180，其后无任何最终响应（>=200），且最后一条消息
+// 距该 180 超过 30s。评估时刻的"现在"不在 Input 里，用最后一条消息的 Ts 作参照
+// ——仅由输入决定、可确定性测试；180 即最后一条消息时无间隔可测，不触发
+// （该场景由 R-SIG-01 覆盖）。
+func ruleSig05(in Input) *Finding {
+	last180 := -1
+	for i, m := range in.Msgs {
+		if !m.IsRequest && statusCode(m.Status) == 180 {
+			last180 = i
+		}
+	}
+	if last180 < 0 || last180 == len(in.Msgs)-1 {
+		return nil
+	}
+	for _, m := range in.Msgs[last180+1:] {
+		if !m.IsRequest && statusCode(m.Status) >= 200 {
+			return nil // 180 之后有最终响应（如 200）：非停滞，慢应答由 R-SIG-04 覆盖
+		}
+	}
+	last := len(in.Msgs) - 1
+	gap := in.Msgs[last].Ts - in.Msgs[last180].Ts
+	if gap <= 30000 {
+		return nil
+	}
+	return &Finding{
+		RuleID: "R-SIG-05", Category: categorySignal,
+		Severity: SeverityImportant, Confidence: 0.75,
+		Text:     "180 后 " + fmtSecs(gap) + " 无后续消息",
+		Evidence: []Evidence{msgEvidence(in.Msgs[last180], last180), msgEvidence(in.Msgs[last], last)},
+	}
+}
+
+// firstInvite 返回首条 INVITE 请求的下标（无则 -1）。
+func firstInvite(msgs []*sip.Message) int {
+	for i, m := range msgs {
+		if m.IsRequest && m.Method == "INVITE" {
+			return i
+		}
+	}
+	return -1
+}
+
+// statusCode 取响应行状态码数值（"404 Not Found" → 404；请求/畸形返回 0）。
+func statusCode(status string) int {
+	f := strings.Fields(status)
+	if len(f) == 0 {
+		return 0
+	}
+	n, _ := strconv.Atoi(f[0])
+	return n
+}
+
+// isExemptCode 对话状态机视为正常流程的响应码（与 dialog.isExpectedSipCode 同集）。
+func isExemptCode(code int) bool {
+	switch code {
+	case 401, 407, 487:
+		return true
+	}
+	return false
+}
+
+// msgEvidence 构造消息类证据：Ref "i:N" 为 Msgs 切片下标（UI 跳转到该消息用）。
+func msgEvidence(m *sip.Message, i int) Evidence {
+	return Evidence{Type: "msg", Ref: "i:" + strconv.Itoa(i), Ts: m.Ts}
+}
+
+// fmtSecs 毫秒间隔格式化为秒文本（4000 → "4s"；3500 → "3.5s"）。
+func fmtSecs(ms int64) string {
+	if ms%1000 == 0 {
+		return strconv.FormatInt(ms/1000, 10) + "s"
+	}
+	return strconv.FormatFloat(float64(ms)/1000, 'f', 1, 64) + "s"
+}
