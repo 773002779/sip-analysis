@@ -2,10 +2,12 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcapgo"
 
 	"siptrace/internal/dialog"
@@ -70,6 +72,25 @@ func TestPipelineEndToEnd(t *testing.T) {
 	}
 	if len(msgs) != 3 {
 		t.Fatalf("msgs=%d 应为 3", len(msgs))
+	}
+}
+
+// errSource 模拟损坏/截断的包源：ReadPacketData 恒返回非 EOF 错误。
+type errSource struct{}
+
+func (errSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+	return nil, gopacket.CaptureInfo{}, errors.New("boom")
+}
+
+func TestRunPropagatesReadError(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	err = Run(context.Background(), errSource{}, st, dialog.NewTracker(), nil)
+	if err == nil || err.Error() != "boom" {
+		t.Fatalf("err=%v 应为 boom", err)
 	}
 }
 

@@ -4,6 +4,7 @@ package pipeline
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 
@@ -57,9 +58,13 @@ func Run(ctx context.Context, src gopacket.PacketDataSource,
 
 	for {
 		data, ci, err := src.ReadPacketData()
-		if err != nil { // EOF 或抓包结束
+		if err == io.EOF { // 干净读尽（pcapgo 经 io.ReadFull 返回裸 io.EOF 哨兵）
 			flush()
 			return nil
+		}
+		if err != nil { // 截断/损坏等读错误：报错而非静默当作正常结束
+			flush()
+			return err
 		}
 		if ring != nil {
 			if err := ring.WritePacket(ci, data); err != nil {
