@@ -12,5 +12,6 @@ type Message struct {
 	ToURI      string
 	CSeqMethod string
 	Ts         int64  // 抓包时间戳（unix 毫秒）；M1 解析器不赋值（零值），M2 流水线喂包时赋值，规则侧 R-SIG-04/05 依赖
+	SrcIP      string // 包源 IP；M1 解析器不赋值（零值），M2 流水线喂包时赋值，规则侧 R-NAT-01 依赖
 	Raw        string // 原文（含 SDP 时截到头部区，SDP 由 sdp 包另行解析）
 }
