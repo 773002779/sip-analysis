@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -50,6 +51,18 @@ func Open(path string) (*Store, error) {
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		return nil, fmt.Errorf("建表: %w", err)
+	}
+	if _, err := db.Exec(schemaM2SQL); err != nil {
+		return nil, fmt.Errorf("建表M2: %w", err)
+	}
+	for _, m := range migrateM2 {
+		if _, err := db.Exec(m); err != nil {
+			// 幂等：列已存在时报 duplicate column，忽略后继续。
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移: %w", err)
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -152,4 +165,225 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 		msgs = append(msgs, m)
 	}
 	return c, msgs, rows.Err()
+}
+
+// LegRow 是媒体腿的入库行（展示用编解码，offer/answer 拆分在管道层转换）。
+type LegRow struct {
+	CallID    string
+	LocalEP   string
+	RemoteEP  string
+	Codec     string
+	Direction string
+}
+
+// StreamRow 是 RTP 流统计的入库行。
+type StreamRow struct {
+	CallID      string
+	SrcIP, DstIP string
+	SrcPort     int
+	DstPort     int
+	SSRC        int
+	Packets     int
+	Lost        int
+	Reordered   int
+	MaxJitterMs float64
+	AvgJitterMs float64
+	FirstTs     int64 // unix 毫秒
+	LastTs      int64
+}
+
+// EventRow 是时间线事件的入库行。
+type EventRow struct {
+	CallID  string
+	Kind    string
+	Ts      int64 // unix 毫秒
+	Detail  string
+	RefJSON string
+}
+
+// FindingRow 是规则诊断结论的入库行。
+type FindingRow struct {
+	CallID       string
+	RuleID       string
+	Category     string
+	Severity     string
+	Confidence   float64
+	Text         string
+	EvidenceJSON string
+	Source       string // "rule"
+	Ts           int64 // unix 毫秒
+}
+
+func (s *Store) SaveLegs(callID string, legs []LegRow) error {
+	if len(legs) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(
+		"INSERT INTO media_legs(call_id,local_ep,remote_ep,codec,direction) VALUES(?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range legs {
+		if _, err := stmt.Exec(callID, r.LocalEP, r.RemoteEP, r.Codec, r.Direction); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SaveStreams(callID string, rows []StreamRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(
+		"INSERT INTO rtp_streams(call_id,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(callID, r.SrcIP, r.DstIP, r.SrcPort, r.DstPort, r.SSRC,
+			r.Packets, r.Lost, r.Reordered, r.MaxJitterMs, r.AvgJitterMs, r.FirstTs, r.LastTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SaveEvents(rows []EventRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(
+		"INSERT INTO events(call_id,kind,ts,detail,ref_json) VALUES(?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(r.CallID, r.Kind, r.Ts, r.Detail, r.RefJSON); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SaveFindings(rows []FindingRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(
+		"INSERT INTO diagnoses(call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts) VALUES(?,?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(r.CallID, r.RuleID, r.Category, r.Severity, r.Confidence,
+			r.Text, r.EvidenceJSON, r.Source, r.Ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CallFull 返回通话五元组详情：calls 行 + 信令消息 + 媒体腿 + RTP 流 + 诊断结论。
+func (s *Store) CallFull(callID string) (CallRow, []MsgRow, []LegRow, []StreamRow, []FindingRow, error) {
+	c, msgs, err := s.CallDetail(callID)
+	if err != nil {
+		return c, nil, nil, nil, nil, err
+	}
+	legs, err := s.listLegs(callID)
+	if err != nil {
+		return c, nil, nil, nil, nil, err
+	}
+	streams, err := s.listStreams(callID)
+	if err != nil {
+		return c, nil, nil, nil, nil, err
+	}
+	findings, err := s.listFindings(callID)
+	if err != nil {
+		return c, nil, nil, nil, nil, err
+	}
+	return c, msgs, legs, streams, findings, nil
+}
+
+func (s *Store) listLegs(callID string) ([]LegRow, error) {
+	rows, err := s.db.Query(
+		"SELECT call_id,local_ep,remote_ep,codec,direction FROM media_legs WHERE call_id=? ORDER BY id",
+		callID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LegRow
+	for rows.Next() {
+		var r LegRow
+		if err := rows.Scan(&r.CallID, &r.LocalEP, &r.RemoteEP, &r.Codec, &r.Direction); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listStreams(callID string) ([]StreamRow, error) {
+	rows, err := s.db.Query(
+		"SELECT call_id,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_streams WHERE call_id=? ORDER BY id",
+		callID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StreamRow
+	for rows.Next() {
+		var r StreamRow
+		if err := rows.Scan(&r.CallID, &r.SrcIP, &r.DstIP, &r.SrcPort, &r.DstPort, &r.SSRC,
+			&r.Packets, &r.Lost, &r.Reordered, &r.MaxJitterMs, &r.AvgJitterMs, &r.FirstTs, &r.LastTs); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listFindings(callID string) ([]FindingRow, error) {
+	rows, err := s.db.Query(
+		"SELECT call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts FROM diagnoses WHERE call_id=? ORDER BY id",
+		callID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FindingRow
+	for rows.Next() {
+		var r FindingRow
+		if err := rows.Scan(&r.CallID, &r.RuleID, &r.Category, &r.Severity, &r.Confidence,
+			&r.Text, &r.EvidenceJSON, &r.Source, &r.Ts); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

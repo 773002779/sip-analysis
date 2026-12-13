@@ -84,3 +84,64 @@ func TestWALMode(t *testing.T) {
 	// WAL 打开后 journal_mode 查询应返回 wal
 	_ = open(t) // Open 内部断言失败会 t.Fatal；这里只验证不 panic
 }
+
+func TestSaveAndReadMediaAndDiagnosis(t *testing.T) {
+	s := open(t)
+	s.UpsertCall(CallRow{CallID: "mc1", From: "a", To: "b", State: "ended"})
+	if err := s.SaveLegs("mc1", []LegRow{{
+		CallID: "mc1", LocalEP: "10.0.0.1:16384", RemoteEP: "10.0.0.2:20000",
+		Codec: "PCMA/8000", Direction: "forward",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveStreams("mc1", []StreamRow{{
+		CallID: "mc1", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000,
+		SSRC: 1, Packets: 100, Lost: 5, Reordered: 1, MaxJitterMs: 30, AvgJitterMs: 10,
+		FirstTs: 1, LastTs: 2,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveEvents([]EventRow{{
+		CallID: "mc1", Kind: "rtp", Ts: 1, Detail: "first packet", RefJSON: `{"a":1}`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveFindings([]FindingRow{{
+		CallID: "mc1", RuleID: "R-MEDIA-01", Category: "媒体质量", Severity: "重要",
+		Confidence: 0.9, Text: "丢包率 5%", EvidenceJSON: `[]`, Source: "rule", Ts: 1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, legs, streams, findings, err := s.CallFull("mc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legs) != 1 || legs[0].Codec != "PCMA/8000" {
+		t.Fatalf("legs=%+v", legs)
+	}
+	if len(streams) != 1 || streams[0].Lost != 5 {
+		t.Fatalf("streams=%+v", streams)
+	}
+	if len(findings) != 1 || findings[0].RuleID != "R-MEDIA-01" {
+		t.Fatalf("findings=%+v", findings)
+	}
+}
+
+func TestSchemaMigrationIdempotent(t *testing.T) {
+	// 同一文件二次 Open：第一次建表+迁移，第二次须容忍 duplicate column（幂等）。
+	path := filepath.Join(t.TempDir(), "m.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s2, err := Open(path) // 同路径重开，触发 duplicate column 分支
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	// quality_summary 列存在且可写
+	if _, err := s2.db.Exec("UPDATE calls SET quality_summary='?' WHERE 1=0"); err != nil {
+		t.Fatalf("quality_summary 列不存在: %v", err)
+	}
+}
