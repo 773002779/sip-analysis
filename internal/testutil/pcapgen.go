@@ -3,17 +3,19 @@ package testutil
 import (
 	"net"
 	"os"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 )
 
-// UDPPacket 是测试资产的最小描述。
+// UDPPacket 是测试资产的最小描述。Ts 为零值时不写捕获时间戳（旧行为）。
 type UDPPacket struct {
 	SrcIP, DstIP   string
 	SrcPort, DstPort int
 	Payload        []byte
+	Ts             time.Time
 }
 
 // WriteSIPPCAP 把一组 UDP 包写成合法 pcap（Ethernet/IP/UDP）。
@@ -46,6 +48,7 @@ func WriteSIPPCAP(path string, pkts []UDPPacket) error {
 			return err
 		}
 		if err := w.WritePacket(gopacket.CaptureInfo{
+			Timestamp:     p.Ts,
 			CaptureLength: len(buf.Bytes()), Length: len(buf.Bytes()),
 		}, buf.Bytes()); err != nil { return err }
 	}
