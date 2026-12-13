@@ -1,0 +1,57 @@
+package rtp
+
+import (
+	"testing"
+	"time"
+)
+
+func mkHdr(seq uint16, ts uint32) *Header {
+	return &Header{Version: 2, PayloadType: 8, Seq: seq, Timestamp: ts, SSRC: 1}
+}
+
+func TestTableBasics(t *testing.T) {
+	tb := NewTable()
+	base := time.Now()
+	tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000, mkHdr(1, 1000), base)
+	tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000, mkHdr(2, 1200), base.Add(20*time.Millisecond))
+	tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000, mkHdr(4, 1400), base.Add(40*time.Millisecond)) // 缺 seq 3 → Lost=1
+	ss := tb.Snapshot()
+	if len(ss) != 1 { t.Fatalf("流数=%d", len(ss)) }
+	s := ss[0]
+	if s.Packets != 3 { t.Errorf("Packets=%d", s.Packets) }
+	if s.Lost != 1 { t.Errorf("Lost=%d 应为 1（seq 3 缺口）", s.Lost) }
+	if s.SSRC != 1 { t.Errorf("SSRC=%d", s.SSRC) }
+}
+
+func TestTableTwoDirections(t *testing.T) {
+	tb := NewTable()
+	now := time.Now()
+	tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000, mkHdr(1, 0), now)
+	tb.Feed("10.0.0.2", "10.0.0.1", 20000, 16384, mkHdr(1, 0), now)
+	if got := len(tb.Snapshot()); got != 2 {
+		t.Errorf("双向应 2 条流，got=%d", got)
+	}
+}
+
+func TestTableReorder(t *testing.T) {
+	tb := NewTable()
+	now := time.Now()
+	tb.Feed("a", "b", 1, 2, mkHdr(10, 0), now)
+	tb.Feed("a", "b", 1, 2, mkHdr(9, 0), now) // 乱序：seq 回退
+	ss := tb.Snapshot()
+	if ss[0].Reordered != 1 { t.Errorf("Reordered=%d 应为 1", ss[0].Reordered) }
+	// 回退不新增 Lost（10 已收到，9 补上）
+	if ss[0].Lost != 0 { t.Errorf("Lost=%d 应为 0", ss[0].Lost) }
+}
+
+func TestTableJitter(t *testing.T) {
+	tb := NewTable()
+	base := time.Now()
+	// 到达间隔均匀 20ms → 抖动应很小；再故意抖一格 40ms → MaxJitter 增大
+	for i := 0; i < 5; i++ {
+		tb.Feed("a", "b", 1, 2, mkHdr(uint16(i), uint32(i)*160), base.Add(time.Duration(i)*20*time.Millisecond))
+	}
+	tb.Feed("a", "b", 1, 2, mkHdr(5, 800), base.Add(140*time.Millisecond)) // 预期 100ms，实际 140ms
+	ss := tb.Snapshot()
+	if ss[0].MaxJitterMs <= 0 { t.Errorf("MaxJitterMs=%v 应 >0", ss[0].MaxJitterMs) }
+}
