@@ -1,6 +1,6 @@
 // Package rules 提供规则引擎：以单通话聚合（信令 + 媒体腿 + RTP 流）为输入，
-// 产出诊断结论（Finding）。Task 8 填充真实规则注册表与 Evaluate；
-// 本文件先落类型定义与空实现，供流水线依赖注入。
+// 产出诊断结论（Finding）。规则经 register 注册进包级 registry，
+// Evaluate 按注册顺序跑全部规则；流水线经 RulesEngine 抽象依赖注入使用。
 package rules
 
 import (
@@ -23,8 +23,8 @@ type Input struct {
 	Legs         []media.LegRow    // 该通话的媒体腿（含 Offer/Answer 编码拆分）
 	Streams      []rtp.StreamStats // 归属到该通话的 RTP 流统计
 	Msgs         []*sip.Message    // 信令消息原文
-	SDPOfferAddr string   // offer SDP 会话级地址（媒体地址类规则用，Task 12）
-	StreamIPs    []string // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
+	SDPOfferAddr string            // offer SDP 会话级地址（媒体地址类规则用，Task 12）
+	StreamIPs    []string          // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
 }
 
 // Evidence 是结论引用的证据片段。
@@ -55,3 +55,24 @@ type RulesEngine interface {
 type NullEngine struct{}
 
 func (NullEngine) Evaluate(Input) []Finding { return nil }
+
+// Rule 是一条注册规则。
+type Rule struct {
+	ID  string
+	Run func(in Input) *Finding // 命中返回 *Finding，未命中返回 nil
+}
+
+var registry []Rule
+
+func register(r Rule) { registry = append(registry, r) }
+
+// Evaluate 跑全部注册规则，返回命中结论。
+func Evaluate(in Input) []Finding {
+	out := make([]Finding, 0)
+	for _, r := range registry {
+		if f := r.Run(in); f != nil {
+			out = append(out, *f)
+		}
+	}
+	return out
+}
