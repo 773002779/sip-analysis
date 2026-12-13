@@ -67,6 +67,13 @@ func (t *Tracker) Feed(m *sip.Message) *Call {
 	return c
 }
 
+// CallByID 返回当前跟踪中的通话（不存在返回 nil）。
+func (t *Tracker) CallByID(callID string) *Call {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.calls[callID]
+}
+
 func statusCode(s string) int {
 	f := strings.Fields(s)
 	if len(f) == 0 { return 0 }
