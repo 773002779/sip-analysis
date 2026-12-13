@@ -81,6 +81,70 @@ func TestPipelineEndToEnd(t *testing.T) {
 	}
 }
 
+const inviteWithSdp = "INVITE sip:200@10.0.0.2 SIP/2.0\r\n" +
+	"From: <sip:100@10.0.0.1>;tag=a\r\nTo: <sip:200@10.0.0.2>\r\n" +
+	"Call-ID: e2e-2\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n" +
+	"v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\n" +
+	"m=audio 16384 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n"
+
+const ok200WithSdp = "SIP/2.0 200 OK\r\n" +
+	"From: <sip:100@10.0.0.1>;tag=a\r\nTo: <sip:200@10.0.0.2>;tag=b\r\n" +
+	"Call-ID: e2e-2\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n" +
+	"v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=-\r\nc=IN IP4 10.0.0.2\r\nt=0 0\r\n" +
+	"m=audio 20000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n"
+
+func mkRTP(seq uint16) []byte {
+	hdr := []byte{0x80, 0x08, byte(seq >> 8), byte(seq), 0, 0, 0, 0, 0, 0, 0, 1}
+	return append(hdr, make([]byte, 160)...)
+}
+
+func TestPipelineMediaEndToEnd(t *testing.T) {
+	pcapPath := filepath.Join(t.TempDir(), "in.pcap")
+	pkts := []testutil.UDPPacket{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 5060, DstPort: 5060, Payload: []byte(inviteWithSdp)},
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 5060, DstPort: 5060, Payload: []byte(ok200WithSdp)},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, Payload: mkRTP(1)},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, Payload: mkRTP(3)}, // seq 缺口 → Lost=1
+	}
+	if err := testutil.WriteSIPPCAP(pcapPath, pkts); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	f := mustOpen(pcapPath)
+	defer f.Close()
+	h, err := pcapgo.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(context.Background(), h, st, dialog.NewTracker(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	_, msgs, legs, streams, findings, err := st.CallFull("e2e-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("msgs=%d", len(msgs))
+	}
+	if len(legs) != 1 || legs[0].Codec != "PCMA/8000" {
+		t.Fatalf("legs=%+v 应有 PCMA/8000 腿", legs)
+	}
+	if len(streams) == 0 || streams[0].Lost != 1 {
+		t.Fatalf("streams=%+v 应 Lost=1（seq 2 缺口）", streams)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("NullEngine 下 findings 应为空，got %d", len(findings))
+	}
+}
+
 // errSource 模拟损坏/截断的包源：ReadPacketData 恒返回非 EOF 错误。
 type errSource struct{}
 

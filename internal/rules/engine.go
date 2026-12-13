@@ -1,0 +1,57 @@
+// Package rules 提供规则引擎：以单通话聚合（信令 + 媒体腿 + RTP 流）为输入，
+// 产出诊断结论（Finding）。Task 8 填充真实规则注册表与 Evaluate；
+// 本文件先落类型定义与空实现，供流水线依赖注入。
+package rules
+
+import (
+	"siptrace/internal/dialog"
+	"siptrace/internal/media"
+	"siptrace/internal/rtp"
+	"siptrace/internal/sip"
+)
+
+// 严重级别常量（M2 统一取值，入库 diagnoses.severity）。
+const (
+	SeverityCritical  = "严重"
+	SeverityImportant = "重要"
+	SeverityInfo      = "提示"
+)
+
+// Input 是一次规则评估的输入：单通话的完整聚合。
+type Input struct {
+	Call         *dialog.Call      // 对话信令状态（含 Msgs）
+	Legs         []media.LegRow    // 该通话的媒体腿（含 Offer/Answer 编码拆分）
+	Streams      []rtp.StreamStats // 归属到该通话的 RTP 流统计
+	Msgs         []*sip.Message    // 信令消息原文
+	SDPOfferAddr string   // offer SDP 会话级地址（媒体地址类规则用，Task 12）
+	StreamIPs    []string // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
+}
+
+// Evidence 是结论引用的证据片段。
+type Evidence struct {
+	Type string // 如 "msg"/"stream"/"leg"
+	Ref  string // 定位（如消息序号或流标识）
+	Ts   int64  // unix 毫秒
+}
+
+// Finding 是一条规则结论。
+type Finding struct {
+	RuleID     string
+	Category   string
+	Severity   string
+	Confidence float64
+	Text       string
+	Evidence   []Evidence
+}
+
+// RulesEngine 是规则引擎抽象：给定通话聚合输入，返回诊断结论。
+// Task 8 实现注册表 + 真实 Evaluate；流水线经依赖注入使用。
+type RulesEngine interface {
+	Evaluate(inp Input) []Finding
+}
+
+// NullEngine 是空实现：不产出任何结论。
+// 默认注入给流水线，保证无规则时整条链路仍可跑通。
+type NullEngine struct{}
+
+func (NullEngine) Evaluate(Input) []Finding { return nil }
