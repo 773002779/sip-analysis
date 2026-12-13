@@ -20,6 +20,11 @@ type UDPPacket struct {
 
 // WriteSIPPCAP 把一组 UDP 包写成合法 pcap（Ethernet/IP/UDP）。
 func WriteSIPPCAP(path string, pkts []UDPPacket) error {
+	return writeUDP(path, pkts)
+}
+
+// writeUDP 是 WriteSIPPCAP/WriteRTPPCAP 共用的写包主体（Ethernet/IP/UDP）。
+func writeUDP(path string, pkts []UDPPacket) error {
 	f, err := os.Create(path)
 	if err != nil { return err }
 	defer f.Close()
@@ -53,4 +58,23 @@ func WriteSIPPCAP(path string, pkts []UDPPacket) error {
 		}, buf.Bytes()); err != nil { return err }
 	}
 	return nil
+}
+
+// RTPPacket 是 RTP 测试资产的最小描述。
+type RTPPacket struct {
+	SrcIP, DstIP     string
+	SrcPort, DstPort int
+	Payload          []byte // 含 RTP 头
+}
+
+// WriteRTPPCAP 把一组 UDP 包写成 pcap（与 WriteSIPPCAP 同构，暴露给媒体侧测试）。
+func WriteRTPPCAP(path string, pkts []RTPPacket) error {
+	udp := make([]UDPPacket, 0, len(pkts))
+	for _, p := range pkts {
+		udp = append(udp, UDPPacket{
+			SrcIP: p.SrcIP, DstIP: p.DstIP,
+			SrcPort: p.SrcPort, DstPort: p.DstPort, Payload: p.Payload,
+		})
+	}
+	return writeUDP(path, udp)
 }
