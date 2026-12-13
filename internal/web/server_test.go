@@ -63,6 +63,19 @@ func TestCallDetail(t *testing.T) {
 	}
 }
 
+func TestCallDetailNotFound(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls/nope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("code=%d 应为 404", resp.StatusCode)
+	}
+}
+
 func TestHealth(t *testing.T) {
 	srv := httptest.NewServer(setup(t))
 	defer srv.Close()

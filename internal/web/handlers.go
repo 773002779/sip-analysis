@@ -1,7 +1,10 @@
 package web
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -23,7 +26,8 @@ func handleListCalls(st *store.Store) http.HandlerFunc {
 			Limit: limit, OnlyProblem: r.URL.Query().Get("problem") == "1",
 		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			log.Printf("查询通话列表失败: %v", err)
+			http.Error(w, "查询通话列表失败", http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, calls)
@@ -35,7 +39,12 @@ func handleCallDetail(st *store.Store) http.HandlerFunc {
 		callID := r.PathValue("callID")
 		c, msgs, err := st.CallDetail(callID)
 		if err != nil {
-			http.Error(w, "通话不存在", http.StatusNotFound)
+			if errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "通话不存在", http.StatusNotFound)
+				return
+			}
+			log.Printf("查询通话详情失败: %v", err)
+			http.Error(w, "查询通话详情失败", http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, map[string]any{"call": c, "msgs": msgs})
