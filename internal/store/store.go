@@ -170,7 +170,7 @@ func (s *Store) UpsertCall(c CallRow) error {
 		ON CONFLICT(call_id) DO UPDATE SET state=excluded.state,
 			from_uri=excluded.from_uri, to_uri=excluded.to_uri,
 			ended_at=excluded.ended_at, has_problem=excluded.has_problem,
-			group_id=excluded.group_id`,
+			group_id=COALESCE(NULLIF(excluded.group_id,''),group_id)`,
 		c.CallID, c.From, c.To, c.State, c.StartedAt, c.EndedAt, hp, c.GroupID)
 	return err
 }
@@ -294,7 +294,7 @@ func (s *Store) ReplaceLegs(callID, hop string, rows []LegRow) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM media_legs WHERE call_id=? AND hop=?", callID, hop); err != nil {
+	if _, err := tx.Exec("DELETE FROM media_legs WHERE call_id=? AND COALESCE(hop,'')=?", callID, hop); err != nil {
 		return err
 	}
 	stmt, err := tx.Prepare("INSERT INTO media_legs(call_id,hop,local_ep,remote_ep,codec,direction) VALUES(?,?,?,?,?,?)")
@@ -341,7 +341,7 @@ func (s *Store) ReplaceStreams(callID, hop string, rows []StreamRow) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM rtp_streams WHERE call_id=? AND hop=?", callID, hop); err != nil {
+	if _, err := tx.Exec("DELETE FROM rtp_streams WHERE call_id=? AND COALESCE(hop,'')=?", callID, hop); err != nil {
 		return err
 	}
 	stmt, err := tx.Prepare("INSERT INTO rtp_streams(call_id,hop,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")

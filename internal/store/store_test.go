@@ -248,6 +248,61 @@ func TestReplaceIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestUpsertCallKeepsGroupOnEmpty：空 GroupID 的更新不得抹掉已写入的分组。
+func TestUpsertCallKeepsGroupOnEmpty(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "g", GroupID: "g1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "g", GroupID: ""}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0].GroupID != "g1" {
+		t.Fatalf("空 GroupID 更新不应抹掉分组，got %+v", calls)
+	}
+}
+
+// TestReplaceClearsLegacyNullHop：hop="" 的替换须同时清掉迁移前 hop 为 NULL 的行，
+// 且重复调用保持幂等（不残留旧行、不增长）。
+func TestReplaceClearsLegacyNullHop(t *testing.T) {
+	st := openTestStore(t)
+	// 旧 M2 行：不写 hop 列，hop 保持 NULL。
+	for _, q := range []string{
+		`INSERT INTO media_legs(call_id,local_ep,remote_ep,codec,direction) VALUES('c1','legacy-a','legacy-b','PCMA/8000','forward')`,
+		`INSERT INTO rtp_streams(call_id,src_ip,dst_ip,src_port,dst_port,ssrc) VALUES('c1','10.0.0.9','10.0.0.10',1,2,3)`,
+	} {
+		if _, err := st.db.Exec(q); err != nil {
+			t.Fatalf("构造旧行失败 %q: %v", q, err)
+		}
+	}
+	legs := []LegRow{{CallID: "c1", LocalEP: "new-a", RemoteEP: "new-b", Codec: "PCMU/8000", Direction: "reverse"}}
+	streams := []StreamRow{{CallID: "c1", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7}}
+	for i := 0; i < 2; i++ {
+		if err := st.ReplaceLegs("c1", "", legs); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ReplaceStreams("c1", "", streams); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM media_legs WHERE call_id='c1'"); n != 1 {
+		t.Fatalf("hop='' 替换应清掉 NULL-hop 旧行并保持 1 条，legs=%d", n)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM media_legs WHERE call_id='c1' AND local_ep='new-a'"); n != 1 {
+		t.Fatalf("替换后应是新行，got %d", n)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_streams WHERE call_id='c1'"); n != 1 {
+		t.Fatalf("hop='' 替换应清掉 NULL-hop 旧行并保持 1 条，streams=%d", n)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_streams WHERE call_id='c1' AND src_ip='10.0.0.1'"); n != 1 {
+		t.Fatalf("替换后应是新行，got %d", n)
+	}
+}
+
 func TestGroupsAndAgents(t *testing.T) {
 	st := openTestStore(t)
 	if err := st.UpsertAgent("kam1", "kam-host", 123); err != nil {
