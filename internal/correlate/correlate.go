@@ -13,14 +13,15 @@ type Summary struct {
 	Hops      []string
 }
 
-// Group 是一个逻辑通话组：GroupID 为组内最早起始的通话 ID。
+// Group 是一个逻辑通话组：GroupID 为组内字典序最小的 Call-ID——与候选集
+// 组成无关，同一组件在成员增减时保持稳定。
 type Group struct {
 	GroupID string
 	Members []Summary
 }
 
-// Groups 返回确定性分组：组 ID 取组内起始最早者（并列取 Call-ID 字典序最小），
-// 组与成员均排序输出。
+// Groups 返回确定性分组：组 ID 取组内字典序最小的 Call-ID；组与成员均排序
+// 输出（成员按 (StartedAt, CallID)）。
 func Groups(calls []Summary, windowMs int64) []Group {
 	sorted := append([]Summary(nil), calls...)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -72,8 +73,13 @@ func Groups(calls []Summary, windowMs int64) []Group {
 	}
 	out := make([]Group, 0, len(members))
 	for _, ms := range members {
-		// 组 ID：组内起始最早（排序已保证 ms[0] 即最早）
+		// 组 ID：组内字典序最小的 Call-ID（与成员集合组成无关，稳定可复现）
 		gid := ms[0].CallID
+		for _, m := range ms[1:] {
+			if m.CallID < gid {
+				gid = m.CallID
+			}
+		}
 		out = append(out, Group{GroupID: gid, Members: ms})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GroupID < out[j].GroupID })

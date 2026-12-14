@@ -55,7 +55,9 @@ var migrateM2 = []string{
 	`ALTER TABLE calls ADD COLUMN diag_summary TEXT`,
 }
 
-// schemaM3SQL 是 M3 新增表与非 hop 相关索引（幂等）。
+// schemaM3SQL 是 M3 新增表与索引（幂等）。
+// idx_msgs_hop_ts 服务收尾引擎按 hop + 时间窗的候选扫描（关联分组）；
+// 引用 migrateM3 加出的 hop 列，故 Open 必须先执行 migrateM3 再执行本 SQL。
 const schemaM3SQL = `
 CREATE TABLE IF NOT EXISTS agents (
     agent_id TEXT PRIMARY KEY,
@@ -75,6 +77,7 @@ CREATE TABLE IF NOT EXISTS call_groups (
 );
 CREATE INDEX IF NOT EXISTS idx_groups_gid ON call_groups(group_id);
 CREATE INDEX IF NOT EXISTS idx_events_call ON events(call_id);
+CREATE INDEX IF NOT EXISTS idx_msgs_hop_ts ON signaling_msgs(hop, ts);
 `
 
 // indexM3SQL 依赖 migrateM3 加出的 hop 列，必须在 ALTER 之后执行。

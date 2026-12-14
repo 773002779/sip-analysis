@@ -67,9 +67,8 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("迁移: %w", err)
 		}
 	}
-	if _, err := db.Exec(schemaM3SQL); err != nil {
-		return nil, fmt.Errorf("建表M3: %w", err)
-	}
+	// M3 迁移先于 schemaM3SQL：schemaM3SQL 里的 idx_msgs_hop_ts 引用
+	// migrateM3 加出的 hop 列（SQLite 要求索引列已存在）。
 	for _, m := range migrateM3 {
 		if _, err := db.Exec(m); err != nil {
 			if strings.Contains(err.Error(), "duplicate column") {
@@ -77,6 +76,9 @@ func Open(path string) (*Store, error) {
 			}
 			return nil, fmt.Errorf("迁移M3: %w", err)
 		}
+	}
+	if _, err := db.Exec(schemaM3SQL); err != nil {
+		return nil, fmt.Errorf("建表M3: %w", err)
 	}
 	// 去重索引引用 hop 列，必须在 migrateM3 之后建；旧 M2 行 hop 为 NULL，不参与索引。
 	if _, err := db.Exec(indexM3SQL); err != nil {

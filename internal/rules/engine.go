@@ -27,10 +27,15 @@ type Input struct {
 	Msgs         []*sip.Message    // 信令消息原文
 	SDPOfferAddr string            // offer SDP 会话级地址（媒体地址类规则用，Task 12）
 	StreamIPs    []string          // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
-	Hops         []HopView         // 各 hop 的观测视图（跨 hop 规则用，M3 Task 7）
+	Hops         []HopView         // 各 hop 的观测视图（见 HopView：同一 Hop 可有多条，规则须按 Hop 聚合/DISTINCT 计数）
 }
 
 // HopView 是单 hop 的一次观测视图（跨 hop 规则用，M3 Task 7 规则消费）。
+//
+// 同一 Hop 可能对应多条视图：B2BUA 组内每个成员（不同 Call-ID）在该 hop
+// 各产生一条（Hop 相同、Call 不同）。规则必须按 Hop 聚合（例如合并同 Hop
+// 的 Legs/Streams），并以 DISTINCT Hop 计数；不得假设 Hop 唯一，也不得
+// 依赖切片顺序——收尾引擎按 (Hop, Call.CallID) 稳定排序后传入。
 type HopView struct {
 	Hop     string
 	Call    *dialog.Call

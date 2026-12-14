@@ -11,8 +11,6 @@ import (
 	"io"
 	"log"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,7 +24,6 @@ import (
 	"siptrace/internal/pcapring"
 	"siptrace/internal/rtp"
 	"siptrace/internal/rules"
-	"siptrace/internal/sdp"
 	"siptrace/internal/sip"
 	"siptrace/internal/store"
 )
@@ -319,48 +316,11 @@ func feedRTP(pkt gopacket.Packet, udp *layers.UDP, ci gopacket.CaptureInfo, tabl
 }
 
 // onSDP 提取 SIP 消息体内的 SDP 并喂给媒体腿注册。
-// 仅 INVITE 请求与 CSeq 为 INVITE 的 2xx 响应携带需注册的 SDP（对话建立路径）；
-// sdpSeen/offerAddr 镜像记录 offer 侧会话级地址（规则输入用），判定与 Registry 一致。
+// 候选判定（仅 INVITE 请求与 CSeq=INVITE 的 2xx 响应）与首个请求 SDP 守卫
+// 统一由 media.RegisterSDP 提供，与 server 收尾引擎共享同一套规则。
 func onSDP(reg *media.Registry, m *sip.Message, pktTs time.Time,
 	sdpSeen map[string]struct{}, offerAddr map[string]string) {
-	if !isSdpCandidate(m) {
-		return
-	}
-	sess, err := sdp.FromSIP(m.Raw)
-	if err != nil {
-		return
-	}
-	_, seen := sdpSeen[m.CallID]
-	// 请求侧（INVITE）SDP 只注册首个：200 之前到达的重传 INVITE 会被
-	// media.Registry.OnSDP 当作 answer，导致腿端点自指、流全部失配并误报
-	// R-MEDIA-04。响应侧（200+SDP）始终注册，作为 answer。
-	if m.IsRequest && seen && len(sess.Media) > 0 {
-		return
-	}
-	if !seen && len(sess.Media) > 0 {
-		sdpSeen[m.CallID] = struct{}{}
-		offerAddr[m.CallID] = sess.ConnAddr
-	}
-	reg.OnSDP(m.CallID, sess, pktTs.UnixMilli())
-}
-
-// isSdpCandidate 判断消息是否属于携带需注册 SDP 的对话建立路径。
-func isSdpCandidate(m *sip.Message) bool {
-	if m.IsRequest {
-		return m.Method == "INVITE"
-	}
-	code := statusCode(m.Status)
-	return code >= 200 && code < 300 && m.CSeqMethod == "INVITE"
-}
-
-// statusCode 取响应行状态码数值（"200 OK" → 200；畸形返回 0）。
-func statusCode(status string) int {
-	f := strings.Fields(status)
-	if len(f) == 0 {
-		return 0
-	}
-	n, _ := strconv.Atoi(f[0])
-	return n
+	media.RegisterSDP(reg, m.CallID, m, pktTs.UnixMilli(), sdpSeen, offerAddr)
 }
 
 // toStoreLegRow 把媒体腿关联行转为入库行。

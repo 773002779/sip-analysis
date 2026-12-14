@@ -38,7 +38,7 @@ func TestGroupsWindowAndSameHop(t *testing.T) {
 }
 
 // TestGroupsDeterministic 验证输入顺序不影响输出：组按 GroupID 升序，成员按
-// (StartedAt, CallID) 升序，组 ID 恒取组内最早起始的通话。
+// (StartedAt, CallID) 升序，组 ID 恒取组内字典序最小的 Call-ID。
 func TestGroupsDeterministic(t *testing.T) {
 	calls := []Summary{
 		{CallID: "b1", From: "sip:200@10.0.0.2", To: "sip:100@10.0.0.1", StartedAt: 1200, Hops: []string{"fs1"}},
@@ -63,5 +63,25 @@ func TestGroupsDeterministic(t *testing.T) {
 	}
 	if g1[0].GroupID != "a1" || g1[0].Members[0].CallID != "a1" || g1[0].Members[1].CallID != "b1" {
 		t.Fatalf("最早起始者应为组 ID 且成员有序：%+v", g1[0])
+	}
+}
+
+// TestGroupsIDLexicographic F3：组 ID 取组内字典序最小的 Call-ID，与起始时间
+// 无关；这样候选集组成变化（例如窗口外成员缺席）不会改变同一组件的组 ID。
+func TestGroupsIDLexicographic(t *testing.T) {
+	calls := []Summary{
+		{CallID: "z9", From: "sip:100@10.0.0.1", To: "sip:200@10.0.0.2", StartedAt: 1000, Hops: []string{"kam1"}},
+		{CallID: "a1", From: "sip:200@10.0.0.2", To: "sip:100@10.0.0.1", StartedAt: 1100, Hops: []string{"fs1"}},
+	}
+	gs := Groups(calls, 2000)
+	if len(gs) != 1 {
+		t.Fatalf("应合并为 1 组，got %+v", gs)
+	}
+	if gs[0].GroupID != "a1" {
+		t.Fatalf("组 ID 应取字典序最小（a1），got %q", gs[0].GroupID)
+	}
+	// 成员仍按 (StartedAt, CallID) 输出：z9 起始更早。
+	if len(gs[0].Members) != 2 || gs[0].Members[0].CallID != "z9" || gs[0].Members[1].CallID != "a1" {
+		t.Fatalf("成员顺序=%+v", gs[0].Members)
 	}
 }

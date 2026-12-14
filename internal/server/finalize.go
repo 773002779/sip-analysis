@@ -85,7 +85,7 @@ func (r *Runtime) FinalizeNow(callID string) error {
 		perMember[m] = views
 		groupViews = append(groupViews, toHopViews(views)...)
 	}
-	sort.Slice(groupViews, func(i, j int) bool { return groupViews[i].Hop < groupViews[j].Hop })
+	sortHopViews(groupViews)
 	for _, m := range members {
 		if err := r.finalizeMember(m, gid, perMember[m], groupViews); err != nil {
 			return err
@@ -97,6 +97,9 @@ func (r *Runtime) FinalizeNow(callID string) error {
 // correlate 以该通话为种子，在 ±B2BUAWindowMs 内找候选，跑启发式分组并把
 // 映射写库（幂等）。候选 hop 集合取全部已登记 agent 的 hop：B2BUA 的 A/B 腿
 // 分别落在不同 hop，只按种子自身 hop 查询永远找不到对端腿。
+//
+// 既有组映射与新鲜启发式结果都按等价关系合并（并查集），组 ID 统一取组内
+// 字典序最小的 Call-ID：候选集只覆盖组的一部分时，也不会把成员降级成单例。
 func (r *Runtime) correlate(callID string) error {
 	msgs, err := r.st.ListMsgsByCall(callID)
 	if err != nil || len(msgs) == 0 {
@@ -124,34 +127,125 @@ func (r *Runtime) correlate(callID string) error {
 	if err != nil {
 		return err
 	}
+
 	sums := []correlate.Summary{self}
-	for _, id := range ids {
-		if id == callID {
-			continue
+	present := map[string]bool{callID: true}
+	add := func(id string) error {
+		if present[id] {
+			return nil
 		}
-		cms, err := r.st.ListMsgsByCall(id)
-		if err != nil || len(cms) == 0 {
-			continue
+		cms, cerr := r.st.ListMsgsByCall(id)
+		if cerr != nil {
+			return cerr
 		}
+		if len(cms) == 0 {
+			return nil
+		}
+		present[id] = true
 		sums = append(sums, summaryOf(id, cms))
+		return nil
+	}
+	for _, id := range ids {
+		if err := add(id); err != nil {
+			return err
+		}
+	}
+
+	// 已分组成员必须进入候选集：只按时间窗查询会漏掉窗口外的同组成员，
+	// 重算时把它从组里静默丢掉。逐个扩展（组成员关系可传递）。
+	oldGroups := map[string][]string{}
+	for i := 0; i < len(sums); i++ {
+		id := sums[i].CallID
+		_, mem, gerr := r.st.GroupOf(id)
+		if gerr != nil {
+			return gerr
+		}
+		oldGroups[id] = mem
+		for _, m := range mem {
+			if err := add(m); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 并查集：新鲜启发式组与既有组映射都是等价关系；合并后统一取组内
+	// 字典序最小成员为组 ID（稳定，不依赖候选集组成）。
+	parent := make(map[string]string, len(sums))
+	allIDs := make([]string, 0, len(sums))
+	for _, s := range sums {
+		if _, ok := parent[s.CallID]; !ok {
+			parent[s.CallID] = s.CallID
+			allIDs = append(allIDs, s.CallID)
+		}
+	}
+	// 旧组成员即使没有信令（无法生成 Summary）也要保留在等价类中。
+	for _, mem := range oldGroups {
+		for _, m := range mem {
+			if _, ok := parent[m]; !ok {
+				parent[m] = m
+				allIDs = append(allIDs, m)
+			}
+		}
+	}
+	var find func(string) string
+	find = func(x string) string {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b string) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[rb] = ra
+		}
+	}
+	for _, g := range correlate.Groups(sums, r.cfg.B2BUAWindowMs) {
+		for _, m := range g.Members {
+			union(g.Members[0].CallID, m.CallID)
+		}
+	}
+	for id, mem := range oldGroups {
+		for _, m := range mem {
+			union(id, m)
+		}
+	}
+
+	components := map[string][]string{}
+	for _, id := range allIDs {
+		root := find(id)
+		components[root] = append(components[root], id)
+	}
+	roots := make([]string, 0, len(components))
+	for root := range components {
+		roots = append(roots, root)
+	}
+	sort.Strings(roots)
+
+	seedGroup, _, err := r.st.GroupOf(callID)
+	if err != nil {
+		return err
 	}
 	pairs := map[string]string{}
-	for _, g := range correlate.Groups(sums, r.cfg.B2BUAWindowMs) {
-		if len(g.Members) == 1 {
-			// 单例组：只为种子自身兜底写映射，且不得把已在别的组里的通话降级为
-			// 自成一组的单例（候选集可能只是组的一部分，见报告风险说明）。
-			if g.Members[0].CallID != callID {
-				continue
+	for _, root := range roots {
+		ms := components[root]
+		sort.Strings(ms) // 组 ID 取字典序最小成员
+		gid := ms[0]
+		if len(ms) > 1 {
+			for _, id := range ms {
+				pairs[id] = gid
 			}
-			if existing, _, gerr := r.st.GroupOf(callID); gerr == nil && existing != callID {
-				continue
-			}
+			continue
 		}
-		for _, m := range g.Members {
-			pairs[m.CallID] = g.GroupID
+		// 单例组：只为种子自身兜底写映射；种子已有非自身组映射时不得降级
+		// 为自成一组的单例（候选集可能只覆盖组的一部分）。
+		if ms[0] != callID || seedGroup != callID {
+			continue
 		}
+		pairs[callID] = callID
 	}
-	if len(pairs) == 0 {
+	if len(pairs) == 0 && seedGroup == callID {
 		pairs[callID] = callID
 	}
 	return r.st.SaveGroups(pairs)
@@ -175,12 +269,21 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	}
 	var views []hopView
 	for _, hop := range hopsOf(msgs) {
-		hc := rebuildCall(filterHop(msgs, hop))
+		hopMsgs := filterHop(msgs, hop) // ListMsgsByCall 已按 (ts,id) 升序
+		hc := rebuildCall(hopMsgs)
 		reg := media.NewRegistry()
-		for _, row := range filterHop(msgs, hop) {
-			if sess, serr := sdp.FromSIP(row.Raw); serr == nil {
-				reg.OnSDP(callID, sess, row.Ts)
+		// 每个成员、每个 hop 使用独立的 SDP 守卫：同一 hop 的视图不能共享
+		// seen/offerAddr，否则跨成员/跨 hop 先见 INVITE 的视图会让后见 INVITE
+		// 的视图丢掉 offer（B2BUA 的两条腿可能落在相同的观测 hop）。
+		seen := map[string]struct{}{}
+		offerAddr := map[string]string{}
+		for _, row := range hopMsgs {
+			m, perr := sip.Parse([]byte(row.Raw))
+			if perr != nil {
+				continue
 			}
+			// 与 M2 管线共享同一套候选/首见规则（重传 INVITE 不得成为 answer）。
+			media.RegisterSDP(reg, callID, m, row.Ts, seen, offerAddr)
 		}
 		ruleLegs := reg.LegsOf(callID)
 		hopStats := hopStatsOf(r.st, hop)
@@ -272,6 +375,9 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		if err := r.st.UpdateDiagSummary(callID, rules.Summarize(findings)); err != nil {
 			log.Printf("回写通话 %s 诊断摘要失败: %v", callID, err)
 		}
+	} else if err := r.st.UpdateDiagSummary(callID, ""); err != nil {
+		// 二次收尾结论被清空时同步清摘要，避免旧摘要继续声称已删除的结论。
+		log.Printf("清空通话 %s 诊断摘要失败: %v", callID, err)
 	}
 	return nil
 }
@@ -367,6 +473,24 @@ func toHopViews(views []hopView) []rules.HopView {
 		out = append(out, rules.HopView{Hop: v.hop, Call: v.call, Legs: v.ruleLegs, Streams: v.streams})
 	}
 	return out
+}
+
+// sortHopViews 按 (Hop, Call.CallID) 稳定排序整组视图：同一 Hop 可能有多条
+// 视图（B2BUA 组内每个成员在该 hop 各一条），规则侧不能依赖追加顺序。
+func sortHopViews(views []rules.HopView) {
+	sort.SliceStable(views, func(i, j int) bool {
+		if views[i].Hop != views[j].Hop {
+			return views[i].Hop < views[j].Hop
+		}
+		return hopViewCallID(views[i]) < hopViewCallID(views[j])
+	})
+}
+
+func hopViewCallID(v rules.HopView) string {
+	if v.Call == nil {
+		return ""
+	}
+	return v.Call.CallID
 }
 
 func callRow(c *dialog.Call, gid string) store.CallRow {
