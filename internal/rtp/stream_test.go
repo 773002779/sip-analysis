@@ -73,6 +73,26 @@ func TestTableJitterPerfectStream(t *testing.T) {
 	}
 }
 
+func TestTableDrainResets(t *testing.T) {
+	tb := NewTable()
+	base := time.Now()
+	for i := 0; i < 3; i++ {
+		tb.Feed("a", "b", 1, 2, mkHdr(uint16(i), uint32(i)*160), base.Add(time.Duration(i)*20*time.Millisecond))
+	}
+	first := tb.Drain()
+	if len(first) != 1 || first[0].Packets != 3 {
+		t.Fatalf("首次 Drain=%+v，应 1 条 3 包", first)
+	}
+	if got := tb.Drain(); len(got) != 0 {
+		t.Fatalf("Drain 后应清空，got %+v", got)
+	}
+	// 清空后首包重新建立基线：上一窗口的末 seq/ts 不得参与丢包/抖动计算
+	tb.Feed("a", "b", 1, 2, mkHdr(50, 99999), base.Add(time.Second))
+	if ss := tb.Snapshot(); len(ss) != 1 || ss[0].Lost != 0 || ss[0].MaxJitterMs != 0 {
+		t.Fatalf("Drain 后新流不应继承旧基线, got %+v", ss)
+	}
+}
+
 // TestTableJitterPerturbed 钉住换算后的一次大迟到：预期 20ms、实际 1000ms，
 // 平滑抖动应超过 50ms（R-MEDIA-02 阈值量级）。
 func TestTableJitterPerturbed(t *testing.T) {

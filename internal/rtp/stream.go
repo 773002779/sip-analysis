@@ -104,4 +104,18 @@ func (t *Table) Snapshot() []StreamStats {
 	return out
 }
 
+// Drain 返回当前流统计并清空流表：agent 每 5s 增量上报用。
+// 清空即丢弃 seq/时间戳基线——下一窗口首包重新建立基线，不跨窗口计算丢包/抖动。
+// 取快照与清空在同一把锁内完成，避免与并发 Feed 之间丢窗口。
+func (t *Table) Drain() []StreamStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]StreamStats, 0, len(t.streams))
+	for _, s := range t.streams {
+		out = append(out, s.stats)
+	}
+	t.streams = make(map[streamKey]*streamState)
+	return out
+}
+
 func ep(ip string, port int) string { return ip + ":" + strconv.Itoa(port) }
