@@ -1,0 +1,164 @@
+siptrace 实验室场景验证
+LAB=/opt/lab/huawu/lab API=http://127.0.0.1:8080 UA_A=siplab-ua-a-1 UA_B=siplab-ua-b-1
+日志：/opt/siptrace/reports/scenarios-20261215-012015.log
+
+==================================================================
+场景 f2：F2 ACK 丢失：约 32s 后 FreeSWITCH 拆链
+开始时间：2026-12-15 01:20:52
+F2 已注入：终端 A 的 ACK 被丢弃，等待约 32 秒观察断线
+F2 已恢复
+--- siptrace 诊断（StartedAt >= 1797268852793）
+通话数：2
+
+CALL 47303c9debf3803e
+  state=ended group=47303c9debf3803e from=sip:1001@172.20.0.10 to=sip:1002@172.20.0.10 started=1797268853112 ended=1797268888748 problem=False
+  hops=ua-a legs=2 streams=2 msgs=27
+  [提示] R-INT-02 (通话中断) 由 sip:1002@172.20.0.10 发起 BYE
+        evidence=[{"type":"msg","ref":"i:25","ts":1797268888748}]
+  [提示] R-SIG-03 (信令) 信令重传 11 次
+        evidence=[{"type":"msg","ref":"i:3","ts":1797268856745},{"type":"msg","ref":"i:5","ts":1797268857246},{"type":"msg","ref":"i:7","ts":1797268858247},{"type":"msg","ref":"i:9","ts":1797268860255},{"type":"msg","ref":"i:11","ts":1797268864254},{"type":"msg","ref":"i:13","ts":1797268868261},{"type":"msg","ref":"i:15","ts":1797268872259},{"type":"msg","ref":"i:17","ts":1797268876268},{"type":"msg","ref":"i:19","ts":1797268880269},{"type":"msg","ref":"i:21","ts":1797268884273},{"type":"msg","ref":"i:23","ts":1797268888274}]
+  [提示] R-SIG-04 (信令) 呼叫建立耗时 3.6s
+        evidence=[{"type":"msg","ref":"i:0","ts":1797268853112},{"type":"msg","ref":"i:3","ts":1797268856745}]
+
+CALL 8e6f26ed-7285-1240-db86-0242ac140014
+  state=ended group=8e6f26ed-7285-1240-db86-0242ac140014 from=sip:1001@172.20.0.20 to=sip:1002@172.20.0.10:5060 started=1797268853122 ended=1797268888790 problem=False
+  hops=ua-b legs=2 streams=2 msgs=6
+  [提示] R-INT-02 (通话中断) 由 sip:1001@172.20.0.20 发起 BYE
+        evidence=[{"type":"msg","ref":"i:4","ts":1797268888790}]
+  [重要] R-NAT-01 (NAT/SDP) SDP 连接地址 172.20.0.30 与信令源 IP 172.20.0.10 不一致
+        evidence=[{"type":"msg","ref":"i:0","ts":1797268853122}]
+  [提示] R-SIG-04 (信令) 呼叫建立耗时 3.6s
+        evidence=[{"type":"msg","ref":"i:0","ts":1797268853122},{"type":"msg","ref":"i:2","ts":1797268856677}]
+
+==================================================================
+场景 f3：F3 488：Kamailio 剥离全部编解码
+开始时间：2026-12-15 01:21:57
+ Container siplab-kamailio-1  Restarting
+ Container siplab-kamailio-1  Started
+F3 已注入：所有编解码被剥离，呼叫应收到 488 Not Acceptable Here
+ Container siplab-kamailio-1  Recreate
+ Container siplab-kamailio-1  Recreated
+ Container siplab-kamailio-1  Starting
+ Container siplab-kamailio-1  Started
+F3 已恢复
+--- siptrace 诊断（StartedAt >= 1797268917414）
+通话数：2
+
+CALL 12179b052a7bc0eb
+  state=ended group=12179b052a7bc0eb from=sip:1001@172.20.0.10 to=sip:1002@172.20.0.10 started=1797268961477 ended=1797268968076 problem=False
+  hops=ua-a legs=1 streams=0 msgs=7
+  findings: 无
+
+CALL cf0643da-7285-1240-db86-0242ac140014
+  state=ended group=cf0643da-7285-1240-db86-0242ac140014 from=sip:1001@172.20.0.20 to=sip:1002@172.20.0.10:5060 started=1797268961486 ended=1797268968104 problem=False
+  hops=ua-b legs=1 streams=0 msgs=6
+  [重要] R-NAT-01 (NAT/SDP) SDP 连接地址 172.20.0.30 与信令源 IP 172.20.0.10 不一致
+        evidence=[{"type":"msg","ref":"i:0","ts":1797268961486}]
+
+==================================================================
+场景 f4：F4 DTMF：SDP 剥离 telephone-event
+开始时间：2026-12-15 01:23:53
+ Container siplab-kamailio-1  Restarting
+ Container siplab-kamailio-1  Started
+F4 已注入：SDP 里的 telephone-event 被剥掉，RFC2833 协商不上，IVR 收不到按键
+--- FreeSWITCH LAB_DTMF_DIGITS
+41f1906a-c248-4b12-9114-3da1a7e234cd 2026-12-14 17:24:35.913694 87.27% [WARNING] mod_dptools.c:1865 LAB_DTMF_DIGITS=
+ Container siplab-kamailio-1  Recreate
+ Container siplab-kamailio-1  Recreated
+ Container siplab-kamailio-1  Starting
+ Container siplab-kamailio-1  Started
+F4 已恢复
+--- siptrace 诊断（StartedAt >= 1797269033837）
+通话数：1
+
+CALL 6d65b5030fb3d205
+  state=ended group=6d65b5030fb3d205 from=sip:1001@172.20.0.10 to=sip:6000@172.20.0.10 started=1797269069251 ended=1797269076322 problem=False
+  hops=ua-a legs=2 streams=2 msgs=6
+  [提示] R-INT-02 (通话中断) 由 sip:6000@172.20.0.10 发起 BYE
+        evidence=[{"type":"msg","ref":"i:4","ts":1797269076322}]
+
+==================================================================
+场景 f5：F5 503：FreeSWITCH max-sessions=2
+开始时间：2026-12-15 01:25:42
+ Container siplab-freeswitch-1  Restarting
+ Container siplab-freeswitch-1  Started
+F5 已注入：FreeSWITCH 最多 2 个会话（一通 A→B 呼叫就占满），第二通应收到 503
+ Container siplab-freeswitch-1  Recreate
+ Container siplab-freeswitch-1  Recreated
+ Container siplab-freeswitch-1  Starting
+ Container siplab-freeswitch-1  Started
+F5 已恢复
+--- siptrace 诊断（StartedAt >= 1797269142458）
+通话数：3
+
+CALL a4939e5066c11b8c
+  state=ended group=a4939e5066c11b8c from=sip:1001@172.20.0.10 to=sip:1002@172.20.0.10 started=1797269158472 ended=1797269173146 problem=False
+  hops=ua-a legs=2 streams=2 msgs=7
+  [提示] R-INT-02 (通话中断) 由 sip:1001@172.20.0.10 发起 BYE
+        evidence=[{"type":"msg","ref":"i:5","ts":1797269173146}]
+  [提示] R-SIG-04 (信令) 呼叫建立耗时 3.7s
+        evidence=[{"type":"msg","ref":"i:0","ts":1797269158472},{"type":"msg","ref":"i:3","ts":1797269162144}]
+
+CALL 44729131-7286-1240-55b6-0242ac140014
+  state=ended group=44729131-7286-1240-55b6-0242ac140014 from=sip:1001@172.20.0.20 to=sip:1002@172.20.0.10:5060 started=1797269158490 ended=1797269173164 problem=False
+  hops=ua-b legs=2 streams=2 msgs=6
+  [提示] R-INT-02 (通话中断) 由 sip:1001@172.20.0.20 发起 BYE
+        evidence=[{"type":"msg","ref":"i:4","ts":1797269173164}]
+  [重要] R-NAT-01 (NAT/SDP) SDP 连接地址 172.20.0.30 与信令源 IP 172.20.0.10 不一致
+        evidence=[{"type":"msg","ref":"i:0","ts":1797269158490}]
+  [提示] R-SIG-04 (信令) 呼叫建立耗时 3.6s
+        evidence=[{"type":"msg","ref":"i:0","ts":1797269158490},{"type":"msg","ref":"i:2","ts":1797269162056}]
+
+CALL 2f39f8eb64a451a8
+  state=ended group=2f39f8eb64a451a8 from=sip:1001@172.20.0.10 to=sip:9196@172.20.0.10 started=1797269167638 ended=1797269167664 problem=True
+  hops=ua-a legs=1 streams=0 msgs=4
+  [重要] R-SIG-02 (信令) 呼叫被 503 拒绝
+        evidence=[{"type":"msg","ref":"i:2","ts":1797269167664}]
+
+==================================================================
+场景 f6：F6 NAT 老化：15s 后 B 入向 RTP 被丢
+开始时间：2026-12-15 01:26:50
+F6 已注入：15 秒后 B 侧入向 RTP 永久丢弃，模拟 NAT 表项失效
+F6 已恢复
+--- siptrace 诊断（StartedAt >= 1797269210918）
+通话数：2
+
+CALL b2062f6e0045ab6e
+  state=ended group=b2062f6e0045ab6e from=sip:1001@172.20.0.10 to=sip:1002@172.20.0.10 started=1797269210951 ended=1797269243611 problem=False
+  hops=ua-a legs=2 streams=2 msgs=7
+  [提示] R-INT-02 (通话中断) 由 sip:1001@172.20.0.10 发起 BYE
+        evidence=[{"type":"msg","ref":"i:5","ts":1797269243611}]
+  [提示] R-SIG-04 (信令) 呼叫建立耗时 3.7s
+        evidence=[{"type":"msg","ref":"i:0","ts":1797269210951},{"type":"msg","ref":"i:3","ts":1797269214618}]
+
+CALL 63baf24b-7286-1240-6abd-0242ac140014
+  state=ended group=63baf24b-7286-1240-6abd-0242ac140014 from=sip:1001@172.20.0.20 to=sip:1002@172.20.0.10:5060 started=1797269210973 ended=1797269243627 problem=False
+  hops=ua-b legs=2 streams=2 msgs=6
+  [提示] R-INT-02 (通话中断) 由 sip:1001@172.20.0.20 发起 BYE
+        evidence=[{"type":"msg","ref":"i:4","ts":1797269243627}]
+  [重要] R-NAT-01 (NAT/SDP) SDP 连接地址 172.20.0.30 与信令源 IP 172.20.0.10 不一致
+        evidence=[{"type":"msg","ref":"i:0","ts":1797269210973}]
+  [提示] R-SIG-04 (信令) 呼叫建立耗时 3.6s
+        evidence=[{"type":"msg","ref":"i:0","ts":1797269210973},{"type":"msg","ref":"i:2","ts":1797269214542}]
+
+==================================================================
+场景 f7：F7 注册掉线：max_expires=30 + 丢 REGISTER
+开始时间：2026-12-15 01:27:43
+ Container siplab-kamailio-1  Restarting
+ Container siplab-kamailio-1  Started
+F7 已注入：注册有效期 30 秒 + 续注册被丢弃，30 秒后呼叫应 404
+ Container siplab-kamailio-1  Recreate
+ Container siplab-kamailio-1  Recreated
+ Container siplab-kamailio-1  Starting
+ Container siplab-kamailio-1  Started
+F7 已恢复
+--- siptrace 诊断（StartedAt >= 1797269263808）
+通话数：1
+
+CALL 1371e6c38200e0c0
+  state=ended group=1371e6c38200e0c0 from=sip:1001@172.20.0.10 to=sip:1002@172.20.0.10 started=1797269305059 ended=1797269305091 problem=True
+  hops=ua-a legs=1 streams=0 msgs=4
+  [重要] R-SIG-02 (信令) 呼叫被 404 拒绝
+        evidence=[{"type":"msg","ref":"i:2","ts":1797269305091}]
+
+全部场景结束。日志：/opt/siptrace/reports/scenarios-20261215-012015.log

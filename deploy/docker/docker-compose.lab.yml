@@ -1,0 +1,68 @@
+# siptrace 实验室部署（与 /opt/lab/huawu/lab 的 siplab compose 共存）
+#
+# 用法（宿主机上，仓库根目录）：
+#   bash deploy/docker/install-lab.sh
+# 或手动：
+#   docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
+#   docker compose -f deploy/docker/docker-compose.lab.yml up -d
+#
+# 关键点：
+#   - server 与 agent 都用 host 网络：agent 要抓宿主 veth，server 端口
+#     （9090/8080）直接暴露在虚拟机网卡上；
+#   - agent 用“目标容器名 → host 侧 veth”动态解析，kamailio/FS 被
+#     fault.sh 重启后自动跟随，不中断采集；
+#   - 不改动 siplab 的 compose/网络，只读 docker.sock 与 veth。
+
+name: siptrace
+
+services:
+  server:
+    image: ${SIPTRACE_IMAGE:-siptrace:lab}
+    container_name: siptrace-server
+    network_mode: host
+    restart: unless-stopped
+    command: ["server", "-config", "/etc/siptrace/server.yaml"]
+    volumes:
+      - ${SIPTRACE_CONFIG_DIR:-/opt/siptrace/config}:/etc/siptrace:ro
+      - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
+
+  # A 侧采集点：ua-a 的 veth。能看到 A 的 REGISTER/INVITE/ACK/BYE 与 A 腿 RTP。
+  agent-ua-a:
+    image: ${SIPTRACE_IMAGE:-siptrace:lab}
+    container_name: siptrace-agent-ua-a
+    network_mode: host
+    restart: unless-stopped
+    depends_on: [server]
+    entrypoint: ["/usr/local/bin/agent-entrypoint.sh"]
+    environment:
+      AGENT_ID: ua-a
+      TARGET_CONTAINER: ${UA_A_CONTAINER:-siplab-ua-a-1}
+      SERVER_ADDR: 127.0.0.1:9090
+      METRICS_ADDR: :9101
+      RING_DIR: /var/lib/siptrace/pcap/ua-a
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${SIPTRACE_DOCKER_CLI:-/usr/bin/docker}:/usr/local/bin/docker:ro
+      - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
+    cap_add: ["NET_RAW", "NET_ADMIN"]
+
+  # B 侧采集点：ua-b 的 veth。B 在 natsim 之后，F1/F6 这类“中间设备丢媒体”
+  # 只有在 B 侧才能看到“只发不收”；A 侧和其它 hop 都看到 RTP 正常。
+  agent-ua-b:
+    image: ${SIPTRACE_IMAGE:-siptrace:lab}
+    container_name: siptrace-agent-ua-b
+    network_mode: host
+    restart: unless-stopped
+    depends_on: [server]
+    entrypoint: ["/usr/local/bin/agent-entrypoint.sh"]
+    environment:
+      AGENT_ID: ua-b
+      TARGET_CONTAINER: ${UA_B_CONTAINER:-siplab-ua-b-1}
+      SERVER_ADDR: 127.0.0.1:9090
+      METRICS_ADDR: :9102
+      RING_DIR: /var/lib/siptrace/pcap/ua-b
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${SIPTRACE_DOCKER_CLI:-/usr/bin/docker}:/usr/local/bin/docker:ro
+      - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
+    cap_add: ["NET_RAW", "NET_ADMIN"]

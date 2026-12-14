@@ -1,0 +1,16 @@
+# siptrace server（实验室配置）
+# 严格字段校验：多一个未知键会启动失败，改配置时只动这里列出的键。
+listen_addr: :9090
+db: /var/lib/siptrace/sip.db
+web_addr: :8080
+web: true
+
+# 实验室把空闲收尾缩短到 10s：一通电话挂断后 10~15s 就能在 Web/API 看到诊断，
+# 不必等默认的 60s。生产按话务模型调大。
+idle_timeout_sec: 10
+
+# 证据保留 7 天（演示环境磁盘只有 36G）。
+retention_days: 7
+
+# B2BUA 两条腿的 From/To 互换时间窗。
+b2bua_window_ms: 2000

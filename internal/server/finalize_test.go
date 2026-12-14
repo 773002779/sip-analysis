@@ -644,3 +644,44 @@ func TestFinalizeKeepsExistingGroupOutsideWindow(t *testing.T) {
 		t.Fatalf("两成员 calls.group_id 都应 a1：a=%q b=%q", ca.GroupID, cb.GroupID)
 	}
 }
+
+// TestFinalizeSkipsNonInviteDialog：REGISTER 等非 INVITE 开局的消息保留在
+// signaling_msgs（证据），但不得生成 calls 行/诊断，避免通话列表出现
+// From/To 为空、state=null 的伪通话。
+func TestFinalizeSkipsNonInviteDialog(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	regRaw := "REGISTER sip:172.20.0.10 SIP/2.0\r\n" +
+		"Call-ID: reg-1\r\nCSeq: 1 REGISTER\r\n" +
+		"From: <sip:1001@172.20.0.10>;tag=1\r\nTo: <sip:1001@172.20.0.10>\r\n" +
+		"Content-Length: 0\r\n\r\n"
+	okRaw := "SIP/2.0 200 OK\r\n" +
+		"Call-ID: reg-1\r\nCSeq: 1 REGISTER\r\n" +
+		"From: <sip:1001@172.20.0.10>;tag=1\r\nTo: <sip:1001@172.20.0.10>;tag=2\r\n" +
+		"Content-Length: 0\r\n\r\n"
+	msgs := []store.MsgRow{
+		{CallID: "reg-1", Ts: 100, Method: "REGISTER", IsRequest: true, Raw: regRaw},
+		{CallID: "reg-1", Ts: 110, Status: "200 OK", Raw: okRaw},
+	}
+	if err := rt.Ingest("ua-a", msgs, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("reg-1"); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(store.CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("REGISTER 不应生成通话行：%+v", calls)
+	}
+	saved, err := st.ListMsgsByCall("reg-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 2 {
+		t.Fatalf("REGISTER 信令应保留作证据，got %d 条", len(saved))
+	}
+}

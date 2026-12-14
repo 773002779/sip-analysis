@@ -5,6 +5,8 @@ package rules
 
 import (
 	"strconv"
+	"strings"
+	"time"
 
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
@@ -26,6 +28,8 @@ func init() {
 	register(Rule{ID: "R-MEDIA-04", Run: ruleMedia04})
 	register(Rule{ID: "R-MEDIA-05", Run: ruleMedia05})
 	register(Rule{ID: "R-MEDIA-06", Run: ruleMedia06})
+	register(Rule{ID: "R-MEDIA-07", Run: ruleMedia07})
+	register(Rule{ID: "R-MEDIA-08", Run: ruleMedia08})
 }
 
 // ruleMedia01 高丢包：任一流丢包率 >5% 且包数 ≥50；比率 >15% 升为严重。
@@ -168,6 +172,84 @@ func ruleMedia06(in Input) *Finding {
 		}
 	}
 	return nil
+}
+
+// ruleMedia07 媒体提前中断：通话已正常结束（StateEnded 且有 EndedAt），某条
+// 曾经活跃的流（≥50 包）在通话结束前超过 5s 就停止收包——"通了但中途没声"，
+// 典型成因是 NAT 表项老化 / 防火墙 UDP 会话超时 / 单侧媒体路径中断。
+//
+// 只判结束后的完整流：通话中的实时告警不在规则引擎职责内（收尾时才有完整
+// 统计）。短于 10s 的通话不判，避免挂断抖动。与 R-MEDIA-03 的区分：R-MEDIA-03
+// 指某方向从未有过包（单向），本规则指双向都曾有过、但其中一条提前停。
+func ruleMedia07(in Input) *Finding {
+	if in.Call == nil || in.Call.State != dialog.StateEnded || in.Call.EndedAt.IsZero() {
+		return nil
+	}
+	if in.Call.EndedAt.Sub(in.Call.StartedAt) < 10*time.Second {
+		return nil
+	}
+	endMs := in.Call.EndedAt.UnixMilli()
+	for i, s := range in.Streams {
+		if s.Packets < 50 || s.LastTs <= 0 {
+			continue
+		}
+		gap := endMs - s.LastTs
+		if gap <= 5000 {
+			continue
+		}
+		return &Finding{
+			RuleID: "R-MEDIA-07", Category: categoryMedia,
+			Severity: SeverityImportant, Confidence: 0.8,
+			Text: "RTP 流 " + s.SrcIP + ":" + strconv.Itoa(s.SrcPort) + "→" +
+				s.DstIP + ":" + strconv.Itoa(s.DstPort) + " 在通话结束前 " + fmtSecs(gap) + " 停止",
+			Evidence: []Evidence{streamEvidence(s, i)},
+		}
+	}
+	return nil
+}
+
+// ruleMedia08 DTMF 协商缺失：offer 的 SDP 带 telephone-event，但同一通话
+// 对 INVITE 的 2xx answer SDP 不带——RFC2833/telephone-event 没协商上，
+// IVR/按键类业务可能收不到 DTMF。只判 offer 有、answer 无的方向：终端本来
+// 就不支持 telephone-event 时不应报。级别取提示：DTMF 也可能走带内或 SIP INFO。
+func ruleMedia08(in Input) *Finding {
+	inv := firstInvite(in.Msgs)
+	if inv < 0 {
+		return nil
+	}
+	if !strings.Contains(sdpBody(in.Msgs[inv].Raw), "telephone-event") {
+		return nil
+	}
+	for i, m := range in.Msgs[inv+1:] {
+		if m.IsRequest || m.CSeqMethod != "INVITE" || statusCode(m.Status)/100 != 2 {
+			continue
+		}
+		body := sdpBody(m.Raw)
+		if body == "" {
+			continue
+		}
+		if strings.Contains(body, "telephone-event") {
+			return nil
+		}
+		return &Finding{
+			RuleID: "R-MEDIA-08", Category: categoryMedia,
+			Severity: SeverityInfo, Confidence: 0.8,
+			Text:     "SDP 未协商 telephone-event（RFC2833/DTMF 可能失效）",
+			Evidence: []Evidence{msgEvidence(m, inv+1+i)},
+		}
+	}
+	return nil
+}
+
+// sdpBody 取 SIP 消息体（首个空行之后）；无空行/无体返回空串。
+func sdpBody(raw string) string {
+	if i := strings.Index(raw, "\r\n\r\n"); i >= 0 {
+		return raw[i+4:]
+	}
+	if i := strings.Index(raw, "\n\n"); i >= 0 {
+		return raw[i+2:]
+	}
+	return ""
 }
 
 // streamTouchesAnyLeg 流端点是否触碰任一腿端点：src 或 dst 等于腿的

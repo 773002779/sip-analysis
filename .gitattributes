@@ -9,3 +9,7 @@ web/package.json text eol=lf
 web/package-lock.json text eol=lf
 web/dist/index.html text eol=lf
 web/dist/** text eol=lf
+
+# Dockerfile 与容器内执行脚本必须 LF：CRLF 的 shebang/续行在 Linux 镜像里
+# 会直接报 "$'\r': command not found" 或让 docker build 解析失败。
+deploy/docker/** text eol=lf

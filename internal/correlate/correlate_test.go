@@ -75,8 +75,77 @@ func TestGroupsDeterministic(t *testing.T) {
 	}
 }
 
-// TestGroupsIDLexicographic F3：组 ID 取组内字典序最小的 Call-ID，与起始时间
-// 无关；这样候选集组成变化（例如窗口外成员缺席）不会改变同一组件的组 ID。
+// TestGroupsB2BUASameDirectionFSRewrite 覆盖 FreeSWITCH B2BUA：B 腿保留
+// 主被叫用户，只把 From 的 host 改成 FS 自己的地址、To 加注册端口。
+// 这不是 URI 互换，但属于同一呼叫的两条腿。
+func TestGroupsB2BUASameDirectionFSRewrite(t *testing.T) {
+	calls := []Summary{
+		{CallID: "a-leg", From: "sip:1001@172.20.0.10", To: "sip:1002@172.20.0.10", StartedAt: 1000, Hops: []string{"ua-a"}},
+		{CallID: "b-leg", From: "sip:1001@172.20.0.20", To: "sip:1002@172.20.0.10:5060", StartedAt: 1300, Hops: []string{"ua-b"}},
+	}
+	gs := Groups(calls, 2000)
+	if len(gs) != 1 || len(gs[0].Members) != 2 {
+		t.Fatalf("FS B2BUA 同向改写应合组：%+v", gs)
+	}
+	if gs[0].GroupID != "a-leg" { // 字典序最小
+		t.Fatalf("GroupID=%q", gs[0].GroupID)
+	}
+}
+
+// TestGroupsSameDirectionSameHostNotGrouped：同一终端对同一被叫的快速重试
+// 用户部分相同、host 也相同，不能当成 B2BUA 合组。
+func TestGroupsSameDirectionSameHostNotGrouped(t *testing.T) {
+	calls := []Summary{
+		{CallID: "try1", From: "sip:1001@172.20.0.10", To: "sip:1002@172.20.0.10", StartedAt: 1000, Hops: []string{"ua-a"}},
+		{CallID: "try2", From: "sip:1001@172.20.0.10", To: "sip:1002@172.20.0.10", StartedAt: 1500, Hops: []string{"ua-a"}},
+	}
+	if gs := Groups(calls, 2000); len(gs) != 2 {
+		t.Fatalf("同 host 重试不应合组：%+v", gs)
+	}
+}
+
+// TestGroupsSameDirectionToHostOnly：只有 To 的 host 被改写（例如被叫注册在
+// 另一个网段/端口）也应能合组。
+func TestGroupsSameDirectionToHostOnly(t *testing.T) {
+	calls := []Summary{
+		{CallID: "a", From: "sip:1001@fs.example", To: "sip:1002@fs.example", StartedAt: 1000},
+		{CallID: "b", From: "sip:1001@fs.example", To: "sip:1002@172.21.0.3:5060", StartedAt: 1100},
+	}
+	if gs := Groups(calls, 2000); len(gs) != 1 {
+		t.Fatalf("To host 改写应合组：%+v", gs)
+	}
+}
+
+// TestGroupsSameDirectionAmbiguous：一个 A 腿同时能配两条同向 B 腿时，
+// 不满足“互为唯一伙伴”，保守不并。
+func TestGroupsSameDirectionAmbiguous(t *testing.T) {
+	calls := []Summary{
+		{CallID: "a", From: "sip:1@10.0.0.1", To: "sip:2@10.0.0.2", StartedAt: 1000},
+		{CallID: "b", From: "sip:1@10.0.0.9", To: "sip:2@10.0.0.2", StartedAt: 1100},
+		{CallID: "c", From: "sip:1@10.0.0.8", To: "sip:2@10.0.0.2", StartedAt: 1200},
+	}
+	if gs := Groups(calls, 2000); len(gs) != 3 {
+		t.Fatalf("多候选同向腿不应合组：%+v", gs)
+	}
+}
+
+func TestSplitURI(t *testing.T) {
+	cases := []struct{ in, user, host string }{
+		{"sip:1001@172.20.0.10", "1001", "172.20.0.10"},
+		{"sip:1001@172.20.0.10:5060", "1001", "172.20.0.10"},
+		{"sip:1002@172.21.0.3:5060;transport=udp", "1002", "172.21.0.3"},
+		{"sips:Alice@EXAMPLE.com", "alice", "example.com"},
+		{"tel:+8613800000000", "", "+8613800000000"},
+		{"sip:[::1]:5060", "", "::1"},
+	}
+	for _, c := range cases {
+		u, h := splitURI(c.in)
+		if u != c.user || h != c.host {
+			t.Errorf("splitURI(%q)=(%q,%q)，期望 (%q,%q)", c.in, u, h, c.user, c.host)
+		}
+	}
+}
+
 func TestGroupsIDLexicographic(t *testing.T) {
 	calls := []Summary{
 		{CallID: "z9", From: "sip:100@10.0.0.1", To: "sip:200@10.0.0.2", StartedAt: 1000, Hops: []string{"kam1"}},

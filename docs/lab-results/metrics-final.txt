@@ -1,0 +1,38 @@
+siptrace_active_streams 0
+siptrace_agent_batches_total 0
+siptrace_agent_dropped_batches_total 0
+siptrace_agent_queue_depth 0
+siptrace_agent_send_errors_total 0
+siptrace_flush_batch_size_bucket{le="0"} 0
+siptrace_flush_batch_size_bucket{le="1"} 0
+siptrace_flush_batch_size_bucket{le="2"} 0
+siptrace_flush_batch_size_bucket{le="4"} 0
+siptrace_flush_batch_size_bucket{le="8"} 0
+siptrace_flush_batch_size_bucket{le="16"} 0
+siptrace_flush_batch_size_bucket{le="32"} 0
+siptrace_flush_batch_size_bucket{le="64"} 0
+siptrace_flush_batch_size_bucket{le="128"} 0
+siptrace_flush_batch_size_bucket{le="+Inf"} 0
+siptrace_flush_batch_size_sum 0
+siptrace_flush_batch_size_count 0
+siptrace_rule_hits_total{rule_id="R-INT-02",severity="提示"} 21
+siptrace_rule_hits_total{rule_id="R-MEDIA-03",severity="严重"} 2
+siptrace_rule_hits_total{rule_id="R-MEDIA-07",severity="重要"} 2
+siptrace_rule_hits_total{rule_id="R-MEDIA-08",severity="提示"} 1
+siptrace_rule_hits_total{rule_id="R-NAT-01",severity="重要"} 15
+siptrace_rule_hits_total{rule_id="R-SIG-02",severity="重要"} 3
+siptrace_rule_hits_total{rule_id="R-SIG-03",severity="提示"} 3
+siptrace_rule_hits_total{rule_id="R-SIG-04",severity="提示"} 30
+== agent ua-a (:9101) ==
+siptrace_active_streams 0
+siptrace_agent_batches_total 94
+siptrace_agent_dropped_batches_total 0
+siptrace_agent_queue_depth 0
+siptrace_agent_send_errors_total 0
+
+== agent ua-b (:9102) ==
+siptrace_active_streams 0
+siptrace_agent_batches_total 1
+siptrace_agent_dropped_batches_total 0
+siptrace_agent_queue_depth 0
+siptrace_agent_send_errors_total 0
