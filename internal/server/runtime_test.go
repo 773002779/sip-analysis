@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"siptrace/internal/config"
+	"siptrace/internal/ingestpb"
 	"siptrace/internal/store"
 )
 
@@ -70,5 +72,12 @@ func TestIngestIgnoresRowsWithoutCallID(t *testing.T) {
 	}
 	if got := rt.Dirty(); len(got) != 0 {
 		t.Fatalf("无 Call-ID 不应进脏表：%v", got)
+	}
+}
+
+func TestLocalSinkRejectsEmptyAgent(t *testing.T) {
+	rt := NewRuntime(openTestStore(t), testServerConfig())
+	if err := NewLocalSink(rt).Ingest(context.Background(), &ingestpb.Batch{}); err == nil {
+		t.Fatal("空 agent_id 应报错（与 gRPC Send 对齐）")
 	}
 }

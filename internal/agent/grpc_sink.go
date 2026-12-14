@@ -30,6 +30,8 @@ type GRPCSink struct {
 
 // DialSink 创建到 server 的 gRPC 客户端。grpc.NewClient 惰性建连，
 // 首次 RPC 时才真正拨号（连接错误在 Ingest 中暴露并走重试）。
+// 明文传输：M3 为内网部署，客户端使用 insecure 凭据且不做 TLS 校验；
+// 生产环境应依赖网络隔离，或在后续版本引入 TLS/mTLS。
 func DialSink(addr string) (*GRPCSink, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {

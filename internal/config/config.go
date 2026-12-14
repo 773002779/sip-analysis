@@ -54,10 +54,35 @@ func LoadAgent(path string) (AgentConfig, error) {
 	if c.ServerAddr == "" {
 		return c, errors.New("配置缺少 server_addr")
 	}
-	if c.BatchMs <= 0 || c.QueueSize <= 0 || c.StreamIntervalSec <= 0 || c.RingBytes <= 0 {
-		return c, fmt.Errorf("取值非法：batch_ms/queue_size/stream_interval_sec/ring_bytes 必须为正数")
+	if err := validateAgentValues(c); err != nil {
+		return c, err
 	}
 	return c, nil
+}
+
+// LoadStandalone 加载 standalone（单机）配置：与 LoadAgent 相同的解码与默认值，
+// 但只要求 agent_id——单机不经 gRPC，无需 server_addr。取值校验保持一致。
+func LoadStandalone(path string) (AgentConfig, error) {
+	var c AgentConfig
+	if err := decode(path, &c); err != nil {
+		return c, err
+	}
+	setAgentDefaults(&c)
+	if c.AgentID == "" {
+		return c, errors.New("配置缺少 agent_id")
+	}
+	if err := validateAgentValues(c); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// validateAgentValues 校验 agent 侧数值项必须为正数（零值已由默认值填充）。
+func validateAgentValues(c AgentConfig) error {
+	if c.BatchMs <= 0 || c.QueueSize <= 0 || c.StreamIntervalSec <= 0 || c.RingBytes <= 0 {
+		return fmt.Errorf("取值非法：batch_ms/queue_size/stream_interval_sec/ring_bytes 必须为正数")
+	}
+	return nil
 }
 
 // LoadServer 加载并校验 server 配置。

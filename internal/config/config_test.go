@@ -43,6 +43,34 @@ func TestLoadAgentValidation(t *testing.T) {
 	}
 }
 
+func TestLoadStandaloneAllowsMissingServerAddr(t *testing.T) {
+	cfg, err := LoadStandalone(writeTemp(t, "agent_id: local\nreplay_pcap: call.pcap\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentID != "local" || cfg.ReplayPcap != "call.pcap" {
+		t.Fatalf("cfg=%+v", cfg)
+	}
+	if cfg.ServerAddr != "" {
+		t.Fatalf("standalone 不应要求/填充 server_addr，cfg=%+v", cfg)
+	}
+	if cfg.BatchMs != 200 || cfg.QueueSize != 4096 || cfg.StreamIntervalSec != 5 || cfg.RingBytes != 2<<30 {
+		t.Fatalf("默认值=%+v", cfg)
+	}
+}
+
+func TestLoadStandaloneValidation(t *testing.T) {
+	if _, err := LoadStandalone(writeTemp(t, "replay_pcap: call.pcap\n")); err == nil {
+		t.Fatal("缺 agent_id 应报错")
+	}
+	if _, err := LoadStandalone(writeTemp(t, "agent_id: local\nqueue_size: -1\n")); err == nil {
+		t.Fatal("负数 queue_size 应报错")
+	}
+	if _, err := LoadStandalone(writeTemp(t, "agent_id: local\nring_bytes: -1\n")); err == nil {
+		t.Fatal("负数 ring_bytes 应报错")
+	}
+}
+
 func TestLoadServerDefaultsAndValidation(t *testing.T) {
 	cfg, err := LoadServer(writeTemp(t, "db: /var/lib/siptrace/sip.db\n"))
 	if err != nil {

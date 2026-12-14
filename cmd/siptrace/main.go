@@ -165,6 +165,9 @@ func openSource(cfg config.AgentConfig) (gopacket.PacketDataSource, func() error
 // runAgent 采集侧：抓包/回放 → agent.Run（解析 + 有界队列 + gRPC 上报）。
 // Ctrl+C/SIGTERM 取消 ctx，Run 收尾后返回；回放则在文件 EOF 自然返回。
 func runAgent(cfg config.AgentConfig) error {
+	if cfg.Iface == "" && cfg.ReplayPcap == "" {
+		return errors.New("agent 需要 iface 或 replay_pcap")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	src, closeSrc, err := openSource(cfg)
@@ -187,7 +190,8 @@ func runAgent(cfg config.AgentConfig) error {
 }
 
 // runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / retention 24h）。
-// SIGINT/SIGTERM → GracefulStop（drain 在途 RPC）→ 有界 Web 停机 → FinalizeAll。
+// SIGINT/SIGTERM → 停维护协程（等待退出）→ 有界 GracefulStop（drain 在途 RPC）
+// → FinalizeAll → 有界 Web 停机 → 关库。
 func runServer(cfg config.ServerConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -201,6 +205,8 @@ func runServer(cfg config.ServerConfig) error {
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", cfg.ListenAddr, err)
 	}
+	// 明文 gRPC：M3 为内网部署，不启用 TLS，服务端与 agent 均使用 insecure
+	// 凭据。生产环境应依赖网络隔离，或在后续版本引入 TLS/mTLS。
 	gs := grpc.NewServer()
 	ingestpb.RegisterIngestServer(gs, server.NewGRPC(rt))
 	go func() {
@@ -219,25 +225,30 @@ func runServer(cfg config.ServerConfig) error {
 		}()
 	}
 
-	go runMaintenance(ctx, rt, st, cfg) // Sweep 5s + retention 24h
+	// Sweep 5s + retention 24h；退出时必须先等它停下，避免 Sweep 写库与
+	// FinalizeAll / st.Close 并发。
+	stopMaint := startMaintenance(ctx, rt, st, cfg)
+	defer stopMaint()
 	if cfg.WebEnabled() {
 		fmt.Printf("server 启动：gRPC=%s Web=%s（Ctrl+C 退出）\n", cfg.ListenAddr, webURL(cfg.WebAddr))
 	} else {
 		fmt.Printf("server 启动：gRPC=%s Web 已禁用（Ctrl+C 退出）\n", cfg.ListenAddr)
 	}
 	<-ctx.Done()
-	gs.GracefulStop()
+	stopMaint()
+	stopGRPC(gs)
+	ferr := rt.FinalizeAll(time.Now())
 	shutdownWeb(httpSrv)
-	return rt.FinalizeAll(time.Now())
+	return ferr
 }
 
-// loadStandalone 组装单机配置：-config（agent 格式）可选，另有
-// -iface/-bpf/-ring 覆盖采集项、-db/-web 覆盖 server 侧存储与 UI。
+// loadStandalone 组装单机配置：-config（standalone 格式，可选）只要求
+// agent_id；-iface/-bpf/-ring 覆盖采集项、-db/-web 覆盖 server 侧存储与 UI。
 // 必须能确定采集来源（iface 或 replay_pcap），否则报中文错误。
 func loadStandalone(cfgPath, iface, bpf, addr, dbPath, ringDir string) (config.AgentConfig, config.ServerConfig, error) {
 	var cfg config.AgentConfig
 	if cfgPath != "" {
-		c, err := config.LoadAgent(cfgPath)
+		c, err := config.LoadStandalone(cfgPath)
 		if err != nil {
 			return cfg, config.ServerConfig{}, err
 		}
@@ -247,6 +258,7 @@ func loadStandalone(cfgPath, iface, bpf, addr, dbPath, ringDir string) (config.A
 	}
 	if iface != "" {
 		cfg.Iface = iface
+		cfg.ReplayPcap = "" // 命令行指定网卡优先于配置：按 live 抓包
 	}
 	if bpf != "" {
 		cfg.BPF = bpf
@@ -293,45 +305,75 @@ func standaloneServerConfig(dbPath, webAddr string) config.ServerConfig {
 }
 
 // runStandalone 单机：抓包/回放 + 本进程 Runtime（LocalSink 直连）+ Web。
-// agent.Run 返回（EOF 或 ctx 取消）后先有界停 Web，再 FinalizeAll 收尾脏通话。
+// agent.Run 返回（EOF 或 ctx 取消）后按序：停维护协程 → FinalizeAll →
+// 有界停 Web → 关库；维护协程在所有错误返回路径上也会先取消并等待退出。
 func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// 先开采集源再开库：live 打开失败（如 Windows 无 Npcap）时不留下空 DB 文件。
+	src, closeSrc, err := openSource(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeSrc()
+	ring, err := pcapring.New(cfg.RingDir, cfg.RingBytes)
+	if err != nil {
+		return err
+	}
+	defer ring.Close()
+
+	// Web 先绑定端口：失败直接报错退出，不静默降级为无 Web 的后台采集。
+	lis, err := net.Listen("tcp", scfg.WebAddr)
+	if err != nil {
+		return fmt.Errorf("Web 监听 %s 失败: %w", scfg.WebAddr, err)
+	}
+	defer lis.Close()
+
 	st, err := store.Open(scfg.DBPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 	rt := server.NewRuntime(st, scfg)
-	httpSrv := &http.Server{Addr: scfg.WebAddr, Handler: web.New(st)}
+	httpSrv := &http.Server{Handler: web.New(st)}
 	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(lis); err != nil && err != http.ErrServerClosed {
 			log.Printf("Web 服务退出: %v", err)
 		}
 	}()
-	go runMaintenance(ctx, rt, st, scfg) // Sweep 5s + retention 24h（与 runServer 共用）
-
-	src, closeSrc, err := openSource(cfg)
-	if err != nil {
-		shutdownWeb(httpSrv)
-		return err
-	}
-	defer closeSrc()
-	ring, err := pcapring.New(cfg.RingDir, cfg.RingBytes)
-	if err != nil {
-		shutdownWeb(httpSrv)
-		return err
-	}
-	defer ring.Close()
+	stopMaint := startMaintenance(ctx, rt, st, scfg) // Sweep 5s + retention 24h
+	defer stopMaint()
 
 	fmt.Printf("standalone 启动：agent=%s 源=%s Web=%s（Ctrl+C 退出）\n",
 		cfg.AgentID, sourceDesc(cfg), webURL(scfg.WebAddr))
 	err = agent.Run(ctx, cfg, src, ring, server.NewLocalSink(rt))
-	shutdownWeb(httpSrv)
+	stopMaint() // 先停维护，避免 Sweep 写库与 FinalizeAll/Close 竞争
 	if ferr := rt.FinalizeAll(time.Now()); err == nil {
 		err = ferr
 	}
+	shutdownWeb(httpSrv)
 	return err
+}
+
+// startMaintenance 启动周期维护协程，返回幂等的停止函数：取消子 ctx 并在
+// 5s 内等待其退出（超时记日志后继续停机，避免挂死）。done channel 保证
+// 调用方在关库/收尾前不会与 Sweep 并发写。
+func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig) func() {
+	mctx, mcancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runMaintenance(mctx, rt, st, scfg)
+	}()
+	return func() {
+		mcancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			log.Printf("维护协程 5s 内未退出，继续停机")
+		}
+	}
 }
 
 // runMaintenance 是 server/standalone 共用的周期维护：每 5s 对空闲通话收尾，
@@ -355,6 +397,22 @@ func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, sc
 				log.Printf("保留清理失败: %v", err)
 			}
 		}
+	}
+}
+
+// stopGRPC 在 5s 内优雅停机（drain 在途 RPC）；超时则强制 Stop，避免
+// 挂住的连接拖住进程退出。
+func stopGRPC(gs *grpc.Server) {
+	done := make(chan struct{})
+	go func() {
+		gs.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		log.Printf("gRPC 优雅停机超时（5s），强制停止")
+		gs.Stop()
 	}
 }
 
