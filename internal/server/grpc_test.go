@@ -60,7 +60,8 @@ func TestGRPCSendIngests(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Hop != "kam1" || msgs[0].SrcIP != "10.0.0.1" {
 		t.Fatalf("msgs=%+v", msgs)
 	}
-	if hs, err := st.ListHopStreams("kam1"); err != nil || len(hs) != 1 || hs[0].Packets != 3 {
+	if hs, err := st.ListHopStreams("kam1"); err != nil || len(hs) != 1 || hs[0].Packets != 3 ||
+		hs[0].SrcIP != "10.0.0.1" || hs[0].DstIP != "10.0.0.2" || hs[0].SSRC != 5 {
 		t.Fatalf("hs=%+v err=%v", hs, err)
 	}
 	ags, err := st.ListAgents()
