@@ -177,14 +177,14 @@ func setupWithHops(t *testing.T) http.Handler {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.ReplaceLegs("w1", "fs1", []store.LegRow{{
-		CallID: "w1", Hop: "fs1", LocalEP: "10.0.0.1:16384", RemoteEP: "10.0.0.2:20000",
+	if err := st.ReplaceLegs("w1", "sbc1", []store.LegRow{{
+		CallID: "w1", Hop: "sbc1", LocalEP: "10.0.0.1:16384", RemoteEP: "10.0.0.2:20000",
 		Codec: "PCMA/8000", Direction: "forward",
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.ReplaceStreams("w1", "kam1", []store.StreamRow{{
-		CallID: "w1", Hop: "kam1", SrcIP: "10.0.0.1", SrcPort: 16384,
+	if err := st.ReplaceStreams("w1", "rtp1", []store.StreamRow{{
+		CallID: "w1", Hop: "rtp1", SrcIP: "10.0.0.1", SrcPort: 16384,
 		DstIP: "10.0.0.2", DstPort: 20000, SSRC: 1, Packets: 10,
 	}}); err != nil {
 		t.Fatal(err)
@@ -216,11 +216,11 @@ func TestCallDetailReturnsHops(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
 		t.Fatalf("解码详情 JSON 失败: %v", err)
 	}
-	if len(d.Hops) != 2 || d.Hops[0] != "fs1" || d.Hops[1] != "kam1" {
-		t.Fatalf("hops=%v 应为 [fs1 kam1]", d.Hops)
+	if len(d.Hops) != 4 || d.Hops[0] != "fs1" || d.Hops[1] != "kam1" || d.Hops[2] != "rtp1" || d.Hops[3] != "sbc1" {
+		t.Fatalf("hops=%v 应为 [fs1 kam1 rtp1 sbc1]（仅腿/仅流的 hop 也要出现）", d.Hops)
 	}
-	if len(d.Legs) == 0 || d.Legs[0].Hop == "" {
-		t.Fatalf("腿缺 hop：%+v", d.Legs)
+	if len(d.Legs) == 0 || d.Legs[0].Hop != "sbc1" {
+		t.Fatalf("腿 hop 应为 sbc1：%+v", d.Legs)
 	}
 	if d.Call.GroupID != "g1" {
 		t.Fatalf("call.GroupID=%q 应为 g1", d.Call.GroupID)
