@@ -25,6 +25,10 @@ func TestRegistryExposed(t *testing.T) {
 	IncPackets("sip")
 	IncRuleHits("R-TEST", "提示")
 	ObserveFlushBatchSize(1)
+	SetAgentQueueDepth(1)
+	IncAgentBatches()
+	IncAgentDroppedBatches()
+	IncAgentSendErrors()
 	mfs, err := prometheus.DefaultGatherer.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -38,9 +42,31 @@ func TestRegistryExposed(t *testing.T) {
 		"siptrace_rule_hits_total",
 		"siptrace_active_streams",
 		"siptrace_flush_batch_size",
+		"siptrace_agent_queue_depth",
+		"siptrace_agent_batches_total",
+		"siptrace_agent_dropped_batches_total",
+		"siptrace_agent_send_errors_total",
 	} {
 		if !names[want] {
 			t.Errorf("缺少指标 %s", want)
+		}
+	}
+}
+
+func TestAgentMetrics(t *testing.T) {
+	SetAgentQueueDepth(3)
+	IncAgentBatches()
+	IncAgentDroppedBatches()
+	IncAgentSendErrors()
+	out := dumpMetrics()
+	for _, want := range []string{
+		"siptrace_agent_queue_depth 3",
+		"siptrace_agent_batches_total",
+		"siptrace_agent_dropped_batches_total",
+		"siptrace_agent_send_errors_total",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("缺少指标输出 %q", want)
 		}
 	}
 }

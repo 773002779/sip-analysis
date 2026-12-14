@@ -35,10 +35,35 @@ var (
 			Buckets: []float64{0, 1, 2, 4, 8, 16, 32, 64, 128},
 		},
 	)
+	agentQueueDepth = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "siptrace_agent_queue_depth",
+			Help: "agent 发送队列当前深度",
+		},
+	)
+	agentBatches = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "siptrace_agent_batches_total",
+			Help: "agent 已入队批次总数",
+		},
+	)
+	agentDroppedBatches = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "siptrace_agent_dropped_batches_total",
+			Help: "agent 队列满丢弃批次总数",
+		},
+	)
+	agentSendErrors = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "siptrace_agent_send_errors_total",
+			Help: "agent 上报失败（重试耗尽）总数",
+		},
+	)
 )
 
 func init() {
-	prometheus.MustRegister(packetsTotal, ruleHitsTotal, activeStreams, flushBatchSize)
+	prometheus.MustRegister(packetsTotal, ruleHitsTotal, activeStreams, flushBatchSize,
+		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors)
 }
 
 // IncPackets 递增 siptrace_packets_total{kind}（kind: sip|rtp|other|dropped_parse）。
@@ -59,4 +84,24 @@ func SetActiveStreams(n int) {
 // ObserveFlushBatchSize 观测一次信令攒批入库的批大小。
 func ObserveFlushBatchSize(n int) {
 	flushBatchSize.Observe(float64(n))
+}
+
+// SetAgentQueueDepth 设置 agent 发送队列当前深度（入队/丢弃后刷新）。
+func SetAgentQueueDepth(n int) {
+	agentQueueDepth.Set(float64(n))
+}
+
+// IncAgentBatches 递增 agent 已入队批次总数。
+func IncAgentBatches() {
+	agentBatches.Inc()
+}
+
+// IncAgentDroppedBatches 递增 agent 因队列满丢弃的批次总数。
+func IncAgentDroppedBatches() {
+	agentDroppedBatches.Inc()
+}
+
+// IncAgentSendErrors 递增 agent 上报失败（重试耗尽）总数。
+func IncAgentSendErrors() {
+	agentSendErrors.Inc()
 }
