@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/google/gopacket/pcapgo"
 
@@ -102,14 +104,16 @@ func runReplay(pcapPath, dbPath, addr, ringDir string) error {
 
 // runLive 在指定网卡常驻抓包并驱动同一套流水线/存储/Web。
 // 与 replay 的差异：live 无 EOF，Run 永不自然返回——流水线放独立 goroutine，
-// Web 在主流程常驻；Ctrl+C（signal.NotifyContext）取消 ctx 并关闭抓包句柄以
-// 唤醒阻塞读，让 RunWith 完成收尾（腿/流/诊断入库）后返回，再经 defer
-// 关证据环与存储干净退出。非 Linux 平台 capture.Open 直接报中文错误退出。
+// Web 在主流程常驻；Ctrl+C/SIGTERM（signal.NotifyContext）取消 ctx，读循环在
+// ≤500ms 的读超时唤醒后于取消检查点 flush+finalize 返回，再经 defer 关抓包
+// 句柄/证据环与存储干净退出。关闭句柄只是纯清理，不再用于唤醒阻塞读。
+// 非 Linux 平台 capture.Open 直接报中文错误退出。
 func runLive(iface, bpf, dbPath, addr, ringDir string) error {
 	src, closeSrc, err := capture.Open(iface, bpf)
 	if err != nil {
 		return err
 	}
+	defer closeSrc() // 纯清理：停机由读超时+取消检查点驱动
 	st, err := store.Open(dbPath)
 	if err != nil {
 		return err
@@ -121,12 +125,8 @@ func runLive(iface, bpf, dbPath, addr, ringDir string) error {
 	}
 	defer ring.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() { // 取消时关句柄唤醒阻塞读（live 读循环无 ctx 检查点）
-		<-ctx.Done()
-		closeSrc()
-	}()
 	plErr := make(chan error, 1)
 	go func() {
 		plErr <- pipeline.RunWith(ctx, src, pipeline.DefaultDeps(st, dialog.NewTracker(), ring))
@@ -138,9 +138,15 @@ func runLive(iface, bpf, dbPath, addr, ringDir string) error {
 	fmt.Printf("live 抓包运行中（%s，BPF: %s），Web 服务：http://127.0.0.1%s（Ctrl+C 退出）\n",
 		iface, bpf, addr)
 
+	shutdown := func() { // 限时优雅停机，避免挂住的连接拖住退出
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(sctx)
+	}
+
 	select {
-	case <-ctx.Done(): // Ctrl+C：停 Web、等流水线收尾，随后 defer 关环/库退出
-		srv.Shutdown(context.Background())
+	case <-ctx.Done(): // Ctrl+C/SIGTERM：停 Web、等流水线收尾，随后 defer 关环/库退出
+		shutdown()
 		<-plErr
 		return nil
 	case err := <-webErr: // Web 侧失败（如端口占用）：取消抓包并收尾后返回
@@ -148,7 +154,7 @@ func runLive(iface, bpf, dbPath, addr, ringDir string) error {
 		<-plErr
 		return err
 	case err := <-plErr: // 流水线侧失败（读错误）：停 Web 后返回
-		srv.Shutdown(context.Background())
+		shutdown()
 		return err
 	}
 }

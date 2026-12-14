@@ -3,14 +3,18 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 
+	"siptrace/internal/capture"
 	"siptrace/internal/dialog"
 	"siptrace/internal/store"
 	"siptrace/internal/testutil"
@@ -292,6 +296,112 @@ func TestRunPropagatesReadError(t *testing.T) {
 	if err == nil || err.Error() != "boom" {
 		t.Fatalf("err=%v 应为 boom", err)
 	}
+}
+
+// sipFrame 把一条 SIP 消息编成 Ethernet/IPv4/UDP 帧（fake 包源用，跨平台）。
+func sipFrame(payload string) []byte {
+	eth := &layers.Ethernet{
+		SrcMAC: net.HardwareAddr{0x02, 0, 0, 0, 0, 1},
+		DstMAC: net.HardwareAddr{0x02, 0, 0, 0, 0, 2},
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip := &layers.IPv4{
+		Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP,
+		SrcIP: net.ParseIP("10.0.0.1").To4(), DstIP: net.ParseIP("10.0.0.2").To4(),
+	}
+	udp := &layers.UDP{SrcPort: 5060, DstPort: 5060}
+	udp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
+	if err := gopacket.SerializeLayers(buf, opts, eth, ip, udp, gopacket.Payload([]byte(payload))); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+// timeoutSource 模拟 live 抓包超时窗口：先按序返回给定帧，耗尽后恒返回
+// capture.ErrReadTimeout；首次读超时时触发 onTimeout（用于"超时已出现后取消"）。
+type timeoutSource struct {
+	frames    [][]byte
+	n         int
+	onTimeout func()
+	once      sync.Once
+}
+
+func (s *timeoutSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+	if s.n < len(s.frames) {
+		f := s.frames[s.n]
+		s.n++
+		return f, gopacket.CaptureInfo{
+			Timestamp:     time.Date(2026, 12, 13, 11, 0, 0, 0, time.UTC),
+			CaptureLength: len(f), Length: len(f),
+		}, nil
+	}
+	if s.onTimeout != nil {
+		s.once.Do(s.onTimeout)
+	}
+	s.n++
+	return nil, gopacket.CaptureInfo{}, capture.ErrReadTimeout
+}
+
+// runWithin 在 2s 内等待 RunWith 返回，防止读超时被误当致命错误/死循环时挂住测试。
+func runWithin(t *testing.T, ctx context.Context, src gopacket.PacketDataSource, deps Deps) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- RunWith(ctx, src, deps) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunWith 未在 2s 内返回（读超时未被当作非致命唤醒）")
+		return nil
+	}
+}
+
+// TestRunWithReadTimeoutCancellation 证明读超时是非致命唤醒、且取消检查点会
+// flush+finalize 后干净返回：live 停机不再依赖并发 pcap_close 唤醒阻塞读。
+func TestRunWithReadTimeoutCancellation(t *testing.T) {
+	openStore := func(t *testing.T) *store.Store {
+		st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return st
+	}
+
+	t.Run("预取消上下文立即返回", func(t *testing.T) {
+		st := openStore(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // 进入循环前已取消：首个检查点即 flush+finalize 返回
+		if err := runWithin(t, ctx, &timeoutSource{}, DefaultDeps(st, dialog.NewTracker(), nil)); err != nil {
+			t.Fatalf("err=%v 应为 nil", err)
+		}
+	})
+
+	t.Run("读超时后取消并落库待收尾通话", func(t *testing.T) {
+		st := openStore(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		src := &timeoutSource{frames: [][]byte{sipFrame(invite)}, onTimeout: cancel}
+		if err := runWithin(t, ctx, src, DefaultDeps(st, dialog.NewTracker(), nil)); err != nil {
+			t.Fatalf("err=%v 应为 nil（读超时非致命）", err)
+		}
+		calls, err := st.ListCalls(store.CallFilter{Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 || calls[0].CallID != "e2e-1" {
+			t.Fatalf("calls=%+v 收尾应落库待收尾通话", calls)
+		}
+		_, msgs, err := st.CallDetail("e2e-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) != 1 {
+			t.Fatalf("msgs=%d 应为 1（flush 应落待入库消息）", len(msgs))
+		}
+	})
 }
 
 func mustOpen(p string) *os.File {

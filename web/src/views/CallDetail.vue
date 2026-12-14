@@ -5,6 +5,23 @@ const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 onMounted(async () => { data.value = await callDetail(props.id) })
+
+// evidenceText 把 EvidenceJSON 渲染为 "type:ref, ..." 证据引用；
+// 空/无效/缺省一律显示 —，单行坏数据不影响整表渲染。
+function evidenceText(f) {
+  if (!f || !f.EvidenceJSON) return '—'
+  try {
+    const ev = JSON.parse(f.EvidenceJSON)
+    if (!Array.isArray(ev) || ev.length === 0) return '—'
+    const text = ev
+      .filter(e => e && e.Type && e.Ref)
+      .map(e => `${e.Type}:${e.Ref}`)
+      .join(', ')
+    return text || '—'
+  } catch {
+    return '—'
+  }
+}
 </script>
 
 <template>
@@ -13,10 +30,11 @@ onMounted(async () => { data.value = await callDetail(props.id) })
     <h2>{{ data.call.CallID }}（{{ data.call.From }} → {{ data.call.To }}）</h2>
     <h3>诊断结论</h3>
     <table v-if="data.findings && data.findings.length">
-      <tr><th>规则</th><th>类别</th><th>严重度</th><th>置信度</th><th>结论</th></tr>
+      <tr><th>规则</th><th>类别</th><th>严重度</th><th>置信度</th><th>结论</th><th>证据</th></tr>
       <tr v-for="(f, i) in data.findings" :key="'f' + i">
         <td>{{ f.RuleID }}</td><td>{{ f.Category }}</td>
         <td>{{ f.Severity }}</td><td>{{ f.Confidence }}</td><td>{{ f.Text }}</td>
+        <td>{{ evidenceText(f) }}</td>
       </tr>
     </table>
     <p v-else>无诊断结论</p>

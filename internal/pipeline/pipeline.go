@@ -7,6 +7,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"sort"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 
+	"siptrace/internal/capture"
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
 	"siptrace/internal/metrics"
@@ -216,7 +218,19 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 	}()
 
 	for {
+		// 取消检查点：live 读超时唤醒后在此收尾退出（replay 的 ctx 仅在
+		// Run 返回后取消，故回放语义不变）。
+		select {
+		case <-ctx.Done():
+			flush()
+			finalize()
+			return nil
+		default:
+		}
 		data, ci, err := src.ReadPacketData()
+		if errors.Is(err, capture.ErrReadTimeout) { // 超时窗口内无包：非致命，继续读
+			continue
+		}
 		if err == io.EOF { // 干净读尽（pcapgo 经 io.ReadFull 返回裸 io.EOF 哨兵）
 			flush()
 			finalize()
