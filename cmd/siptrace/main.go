@@ -1,5 +1,6 @@
 // Command siptrace 是流程抓包诊断入口，同一二进制四种用法：
-//   - replay：pcap 回放进 M2 单机流水线（守护回归锚，hop="local"）；
+//   - replay：pcap 回放进 M2 单机流水线（守护回归锚；replay/legacy 行 hop 为
+//     空字符串 ""，详情 API 的 hops 对这类行为 []）；
 //   - agent：抓包/回放 → 解析 → 有界队列 → gRPC 上报 server，不落库；
 //   - server：gRPC 接收 agent 上报、按 hop 落库、空闲收尾 + Web；
 //   - standalone：抓包/回放 + 本进程 Runtime + Web（单机集群一体化，live 为别名）。
@@ -21,6 +22,7 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcapgo"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 
 	"siptrace/internal/agent"
@@ -170,6 +172,14 @@ func runAgent(cfg config.AgentConfig) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// 指标端口先绑定：被占用时直接报错退出（与 standalone 的 Web 端口同策略），
+	// 避免 agent 在无法抓取健康指标的状态下“带病”运行。
+	metricsSrv, err := startAgentMetrics(cfg.MetricsAddr)
+	if err != nil {
+		return err
+	}
+	defer shutdownHTTP(metricsSrv, "agent metrics")
+	fmt.Printf("agent %s 指标：%s/metrics（Prometheus）\n", cfg.AgentID, webURL(cfg.MetricsAddr))
 	src, closeSrc, err := openSource(cfg)
 	if err != nil {
 		return err
@@ -187,6 +197,22 @@ func runAgent(cfg config.AgentConfig) error {
 	defer sink.Close()
 	fmt.Printf("agent %s 启动：server=%s 源=%s（Ctrl+C 退出）\n", cfg.AgentID, cfg.ServerAddr, sourceDesc(cfg))
 	return agent.Run(ctx, cfg, src, ring, sink)
+}
+
+// startAgentMetrics 绑定 metrics_addr 并在后台提供 /metrics（默认注册表）。
+// 绑定失败立即返回错误：指标是 agent 的可观测性前置条件，不静默降级。
+func startAgentMetrics(addr string) (*http.Server, error) {
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("metrics 监听 %s 失败: %w", addr, err)
+	}
+	srv := &http.Server{Handler: promhttp.Handler()}
+	go func() {
+		if err := srv.Serve(lis); err != nil && err != http.ErrServerClosed {
+			log.Printf("metrics 服务退出: %v", err)
+		}
+	}()
+	return srv, nil
 }
 
 // runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / retention 24h）。
@@ -238,7 +264,7 @@ func runServer(cfg config.ServerConfig) error {
 	stopMaint()
 	stopGRPC(gs)
 	ferr := rt.FinalizeAll(time.Now())
-	shutdownWeb(httpSrv)
+	shutdownHTTP(httpSrv, "Web")
 	return ferr
 }
 
@@ -285,6 +311,7 @@ func defaultAgentConfig() config.AgentConfig {
 	return config.AgentConfig{
 		AgentID:           "local",
 		Host:              host,
+		MetricsAddr:       ":9100",
 		BPF:               capture.BPFSIPRTP,
 		RingDir:           "data/pcap",
 		RingBytes:         2 << 30,
@@ -310,6 +337,10 @@ func standaloneServerConfig(dbPath, webAddr string) config.ServerConfig {
 func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// 注意：standalone 不启动独立的 agent metrics 监听。web.New 已在 Web 端口
+	// （scfg.WebAddr）暴露 /metrics，且本进程同时包含采集与收尾逻辑，
+	// 所有指标都在同一注册表中；再开 metrics_addr 只会产生重复监听。
 
 	// 先开采集源再开库：live 打开失败（如 Windows 无 Npcap）时不留下空 DB 文件。
 	src, closeSrc, err := openSource(cfg)
@@ -352,7 +383,7 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 	if ferr := rt.FinalizeAll(time.Now()); err == nil {
 		err = ferr
 	}
-	shutdownWeb(httpSrv)
+	shutdownHTTP(httpSrv, "Web")
 	return err
 }
 
@@ -416,15 +447,16 @@ func stopGRPC(gs *grpc.Server) {
 	}
 }
 
-// shutdownWeb 在 5s 内优雅关闭 Web，避免挂住的连接拖住退出。
-func shutdownWeb(srv *http.Server) {
+// shutdownHTTP 在 5s 内优雅关闭 HTTP 服务（Web 或 agent metrics），
+// 避免挂住的连接拖住进程退出。
+func shutdownHTTP(srv *http.Server, label string) {
 	if srv == nil {
 		return
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
-		log.Printf("Web 停机失败: %v", err)
+		log.Printf("%s 停机失败: %v", label, err)
 	}
 }
 

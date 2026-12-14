@@ -8,21 +8,28 @@ RTP/RTCP 媒体统计 → 规则诊断 → Web 上屏。面向 kamailio / FreeSW
 
 | 角色 | 命令 | 职责 |
 |---|---|---|
-| agent | `siptrace agent -config agent.yaml` | 抓包/回放 → 解析 → 有界队列 → gRPC 批量上报；不落库、不跑规则，本地只保留 pcap 证据环 |
+| agent | `siptrace agent -config agent.yaml` | 抓包/回放 → 解析 → 有界队列 → gRPC 批量上报；不落库、不跑规则，本地保留 pcap 证据环并提供 `/metrics` |
 | server | `siptrace server -config server.yaml` | 接收上报、按 hop 落库、跨机关联合组、规则诊断、SQLite 存储、Web 与 `/metrics` |
 | standalone | `siptrace standalone -config agent.yaml` | 单机一体化（agent + server 同进程直连），`live` 为别名 |
 
 另有回放入口 `siptrace replay -pcap <文件>`：沿用 M2 单机流水线，是规则与入库的回归锚
-（hop 恒为 `local`）。
+（replay/legacy 行的 hop 为空字符串 `""`，详情 API 的 `hops` 对这类行为 `[]`）。
 
 ## 集群拓扑
 
 ```
-┌─ kamailio 机 ─┐        ┌─ freeswitch 机 ─┐            ┌──── 分析服务器 ────┐
-│ siptrace agent│        │ siptrace agent  │            │ siptrace server    │
-│ 抓包+解析+统计 │──gRPC─→│ 抓包+解析+统计   │────gRPC────→│ 跨机关联+诊断引擎   │
-│ 本地 pcap 环   │        │ 本地 pcap 环     │            │ SQLite + Web UI    │
-└──────────────┘        └────────────────┘            └────────────────────┘
+┌─ kamailio 机 ─┐        ┌─ freeswitch 机 ─┐
+│ siptrace agent│        │ siptrace agent  │
+│ 抓包+解析+统计 │        │ 抓包+解析+统计   │
+└───────┬───────┘        └────────┬────────┘
+        │ gRPC                    │ gRPC
+        └───────────┬─────────────┘
+                    ▼
+          ┌──── 分析服务器 ────┐
+          │ siptrace server    │
+          │ 跨机关联+诊断引擎   │
+          │ SQLite + Web UI    │
+          └────────────────────┘
 ```
 
 - 每台 kamailio / FreeSWITCH 旁部署一个 agent，`agent_id` 即该采集点的 **hop 名**；
@@ -95,6 +102,7 @@ server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `Final
 | `agent_id` | 必填 | 采集点标识，即落库的 hop 名（standalone 缺省 `local`） |
 | `host` | 机器名 | 主机描述，随上报写入 `agents` 表 |
 | `server_addr` | agent 必填 | server gRPC 地址 `host:port`（standalone 不经过网络，可不填） |
+| `metrics_addr` | `:9100` | 独立 agent 的 Prometheus `/metrics` 监听地址（standalone 不额外监听） |
 | `iface` | 空 | live 抓包网卡（与 `replay_pcap` 二选一） |
 | `bpf` | `udp and (port 5060 or (portrange 10000-65535))` | BPF 过滤表达式 |
 | `replay_pcap` | 空 | 回放文件；设置后优先于 live |
@@ -136,8 +144,22 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 
 ## `/metrics` 指标
 
-`/metrics` 挂在 Web 端口（`web_addr`，默认 `:8080`），暴露默认注册表中的全部指标。
-指标均为低基数标签（规格 §9：禁止 Call-ID 类每通话标签）。
+指标均注册在默认注册表、使用低基数标签（规格 §9：禁止 Call-ID 类每通话标签）。
+暴露点随角色不同：
+
+- **server** `/metrics`（Web 端口 `web_addr`）：通话收尾评估规则时累计
+  `siptrace_rule_hits_total`，另有 `go_*`/`process_*`。server 不做本地采集，
+  `siptrace_packets_total` 与 `siptrace_agent_*` 为 0（指标已注册，便于统一抓取配置）。
+- **独立 agent** `/metrics`（`metrics_addr`，默认 `:9100`）：采集侧健康指标——
+  `siptrace_agent_queue_depth`、`siptrace_agent_batches_total`、
+  `siptrace_agent_dropped_batches_total`、`siptrace_agent_send_errors_total`，
+  以及 `siptrace_packets_total`；规则命中为 0（规则只在 server 收尾时运行）。
+- **standalone** `/metrics`（Web 端口 `web_addr`）：agent 与 server 同进程，
+  `siptrace_agent_*`、`siptrace_packets_total`、规则命中等均有真实值，单机排障
+  直接可用；不再额外监听 `metrics_addr`（避免重复监听）。
+- 包级计数（`siptrace_packets_total` 等）由采集/流水线侧写入，独立 server 端
+  不产生；`siptrace_flush_batch_size`/`siptrace_active_streams` 属于单机流水线。
+  规格 §9 的完整话务 KPI（`calls_total`、时延直方图、成功率/丢包率比值等）列入 M4。
 
 | 指标 | 类型 | 含义 |
 |---|---|---|
@@ -149,16 +171,6 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 | `siptrace_agent_batches_total` | counter | agent 已入队批次总数 |
 | `siptrace_agent_dropped_batches_total` | counter | agent 队列满丢弃批次总数 |
 | `siptrace_agent_send_errors_total` | counter | agent 上报失败（重试耗尽）总数 |
-
-角色与暴露点的关系：
-
-- **server** `/metrics`：管线/规则指标 + `go_*`/`process_*`。独立 server 进程没有本地
-  采集，`siptrace_agent_*` 为 0（指标已注册，可供统一抓取配置）。
-- **standalone** `/metrics`：agent 与 server 同进程，`siptrace_agent_*`、
-  `siptrace_packets_total`、规则命中等均有真实值，单机排障直接可用。
-- **独立 agent**：M3 在 agent 进程内维护上述健康指标（队列深度/丢批/发送错误），
-  但不额外监听 HTTP；独立 agent 的指标端口列入后续里程碑。分裂部署时以 server
-  侧话务指标与 agent 日志为主，standalone 用于验证采集侧指标。
 
 ## 规则与诊断（19 条）
 
@@ -248,7 +260,8 @@ sudo systemctl enable --now siptrace-agent      # 每台 kamailio/FS 机
 sudo systemctl status siptrace-agent
 ```
 
-- 端口：server gRPC `9090/tcp`（agent → server），Web `8080/tcp`（浏览器）。
+- 端口：server gRPC `9090/tcp`（agent → server），Web `8080/tcp`（浏览器），
+  agent metrics `9100/tcp`（Prometheus 抓取，可选）。
 - live 抓包需要 root 或 `CAP_NET_RAW`/`CAP_NET_ADMIN`；样例单元以 `siptrace` 用户运行，
   生产可按需授予 capability 或用镜像口 + 权限调整。
 - 停机：`systemctl stop` 发送 SIGTERM，agent 收尾上报、server 优雅停 gRPC 后收尾。
@@ -270,20 +283,24 @@ SQLite（WAL）表：`calls`、`signaling_msgs`、`media_legs`、`rtp_streams`�
 ```bash
 go build ./...
 go test ./...
-grep -rho "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u | wc -l   # 业务规则 19 条
+grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u | wc -l   # 业务规则 19 条
 ```
 
 - 依赖拉取：`GOPROXY=https://goproxy.cn,direct`；纯 Go 依赖，无 CGO（live 抓包文件
   用 `//go:build linux` 隔离，Windows 只编译不执行 live）。
+- 构建外部依赖：Go 模块镜像（goproxy.cn）与 npm 镜像（`web/.npmrc` 的
+  npmmirror）均为第三方服务；镜像不可用/限流时构建会失败，CI 与离线部署需预置缓存
+  或改用可达镜像。
 - proto 生成物 `internal/ingestpb/*.pb.go` 已入库，日常构建不需要 protoc。重新生成
   需 `protoc 36.2` 与 `protoc-gen-go@v1.36.12`、`protoc-gen-go-grpc@v1.5.1`：
   `./scripts/gen-proto.sh`（Windows Git Bash 的 PATH 说明见脚本头注释）。
 - CI（`.github/workflows/ci.yml`）三个作业：
   - `linux`：安装 libpcap-dev，`arduino/setup-protoc@v3` 固定 protoc 36.2，
-    校验 `gen-proto.sh` 后 `internal/ingestpb` 无 diff，`go build ./...`，
-    `CGO_ENABLED=1 go test -race ./...`；
+    `gen-proto.sh` 后 `git status --porcelain -- internal/ingestpb` 必须为空（含未跟踪
+    文件），`go build ./...`，`CGO_ENABLED=1 go test -race ./...`；
   - `windows`：`go build ./...` + `go test ./...`；
-  - `web`：Node 24 `npm ci && npm run build`，校验 `web/dist` 无 diff（产物与源码同步）。
+  - `web`：Node 24 `npm ci && npm run build`，`git status --porcelain -- web/dist`
+    必须为空（产物与源码同步；`.gitattributes` 固定 web 源码与 dist 文本为 LF）。
 
 ## 里程碑
 

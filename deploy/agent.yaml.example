@@ -1,6 +1,7 @@
 agent_id: kamailio-1
 host: kamailio-1
 server_addr: 10.0.0.50:9090
+metrics_addr: :9100
 iface: eth0
 bpf: udp and (port 5060 or (portrange 10000-65535))
 ring_dir: /var/lib/siptrace/pcap

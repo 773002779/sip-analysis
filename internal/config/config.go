@@ -15,6 +15,7 @@ type AgentConfig struct {
 	AgentID           string `yaml:"agent_id"`
 	Host              string `yaml:"host"`
 	ServerAddr        string `yaml:"server_addr"`
+	MetricsAddr       string `yaml:"metrics_addr"`
 	Iface             string `yaml:"iface"`
 	BPF               string `yaml:"bpf"`
 	ReplayPcap        string `yaml:"replay_pcap"`
@@ -120,6 +121,9 @@ func decode(path string, out any) error {
 }
 
 func setAgentDefaults(c *AgentConfig) {
+	if c.MetricsAddr == "" {
+		c.MetricsAddr = ":9100"
+	}
 	if c.BPF == "" {
 		c.BPF = "udp and (port 5060 or (portrange 10000-65535))"
 	}

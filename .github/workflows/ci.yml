@@ -28,7 +28,10 @@ jobs:
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: 校验 proto 生成物与 proto 同步
-        run: ./scripts/gen-proto.sh && git diff --exit-code internal/ingestpb
+        run: |
+          ./scripts/gen-proto.sh
+          git status --porcelain -- internal/ingestpb
+          test -z "$(git status --porcelain -- internal/ingestpb)"
       - name: 构建
         run: go build ./...
       - name: 测试（race）
@@ -60,4 +63,6 @@ jobs:
         working-directory: web
         run: npm ci && npm run build
       - name: 校验 web/dist 与源码同步
-        run: git diff --exit-code web/dist
+        run: |
+          git status --porcelain -- web/dist
+          test -z "$(git status --porcelain -- web/dist)"

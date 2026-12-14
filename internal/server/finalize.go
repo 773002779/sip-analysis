@@ -9,6 +9,7 @@ import (
 	"siptrace/internal/correlate"
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
+	"siptrace/internal/metrics"
 	"siptrace/internal/rtp"
 	"siptrace/internal/rules"
 	"siptrace/internal/sip"
@@ -348,6 +349,12 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		Hops:         groupViews,
 	}
 	findings := rules.Evaluate(inp)
+	// server 侧没有本地采集管线，规则命中计数在这里补齐（与 pipeline 同口径：
+	// 每条 finding 一次，低基数 rule_id × severity）。重复收尾会重复计数，
+	// 与幂等落库不同——计数器语义是“评估次数”而非“去重后的结论数”。
+	for _, f := range findings {
+		metrics.IncRuleHits(f.RuleID, f.Severity)
+	}
 
 	for _, v := range views {
 		if err := r.st.ReplaceLegs(callID, v.hop, v.dbLegs); err != nil {

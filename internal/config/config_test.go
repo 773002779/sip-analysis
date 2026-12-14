@@ -29,6 +29,19 @@ func TestLoadAgentDefaultsAndOverride(t *testing.T) {
 	if cfg.BPF == "" || cfg.RingBytes != 2<<30 {
 		t.Fatalf("默认 BPF/环大小=%+v", cfg)
 	}
+	if cfg.MetricsAddr != ":9100" {
+		t.Fatalf("默认 metrics_addr=%q，应为 :9100", cfg.MetricsAddr)
+	}
+}
+
+func TestLoadAgentMetricsAddrOverride(t *testing.T) {
+	cfg, err := LoadAgent(writeTemp(t, "agent_id: kam1\nserver_addr: 10.0.0.5:9090\nmetrics_addr: 127.0.0.1:19100\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MetricsAddr != "127.0.0.1:19100" {
+		t.Fatalf("metrics_addr 覆盖失败：%q", cfg.MetricsAddr)
+	}
 }
 
 func TestLoadAgentValidation(t *testing.T) {
@@ -56,6 +69,9 @@ func TestLoadStandaloneAllowsMissingServerAddr(t *testing.T) {
 	}
 	if cfg.BatchMs != 200 || cfg.QueueSize != 4096 || cfg.StreamIntervalSec != 5 || cfg.RingBytes != 2<<30 {
 		t.Fatalf("默认值=%+v", cfg)
+	}
+	if cfg.MetricsAddr != ":9100" {
+		t.Fatalf("standalone 默认 metrics_addr=%q，应为 :9100", cfg.MetricsAddr)
 	}
 }
 

@@ -7,6 +7,10 @@ ExecStart=/usr/local/bin/siptrace agent -config /etc/siptrace/agent.yaml
 Restart=always
 User=siptrace
 StateDirectory=siptrace
+# live 抓包需要 CAP_NET_RAW（个别内核/发行版还需要 CAP_NET_ADMIN）。
+# 以非 root 的 siptrace 用户运行时，取消下面两行注释授予最小能力：
+# AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+# CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 
 [Install]
 WantedBy=multi-user.target
