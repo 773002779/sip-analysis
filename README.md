@@ -122,7 +122,7 @@ server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `Final
 | `web` | `true` | 是否启用 Web（`false` 只收上报） |
 | `idle_timeout_sec` | `60` | 通话空闲多久后收尾 |
 | `retention_days` | `7` | 通话数据保留天数（pcap 环独立滚动） |
-| `b2bua_window_ms` | `2000` | B2BUA A/B 腿合组时间窗（From/To URI 互换启发式） |
+| `b2bua_window_ms` | `2000` | B2BUA A/B 腿合组时间窗（URI 互换，或同向用户对 + host 改写） |
 
 P0 校验：agent 侧 `batch_ms/queue_size/stream_interval_sec/ring_bytes` 必须为正；
 server 侧 `idle_timeout_sec/retention_days/b2bua_window_ms` 必须为正。
@@ -192,6 +192,8 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 | R-MEDIA-04 | 媒体质量 | 严重 | 已应答且有 SDP 腿，但通话没有任何 RTP 流 |
 | R-MEDIA-05 | 媒体质量 | 重要 | offer/answer 编解码不一致（两侧均非空才判） |
 | R-MEDIA-06 | 媒体质量 | 提示 | RTP 流不触碰任何 SDP 腿端点（未知流） |
+| R-MEDIA-07 | 媒体质量 | 重要 | 曾活跃（≥50 包）的流在通话结束前 >5s 停止（通话中途断媒体） |
+| R-MEDIA-08 | 媒体质量 | 提示 | offer 有 telephone-event 而 answer 没有（RFC2833/DTMF 可能失效） |
 | R-NAT-01 | NAT/SDP | 重要 | offer SDP 会话级地址与承载 INVITE 的实际源 IP 不一致 |
 | R-NAT-02 | NAT/SDP | 重要 | RTP 实际源 IP 不在 SDP 声明端点集合中 |
 | R-NAT-03 | NAT/SDP | 提示 | SDP 腿端点端口为 0（对端拒收媒体） |
@@ -267,6 +269,28 @@ sudo systemctl status siptrace-agent
   生产可按需授予 capability 或用镜像口 + 权限调整。
 - 停机：`systemctl stop` 发送 SIGTERM，agent 收尾上报、server 优雅停 gRPC 后收尾。
 
+### Docker 与实验室部署
+
+`deploy/docker/` 提供单镜像（server/agent 共用）与实验室编排：
+
+```
+deploy/docker/
+├── Dockerfile                 # 多阶段：golang+libpcap-dev 构建，debian-slim 运行
+├── docker-compose.lab.yml     # server + ua-a/ua-b 两个 agent（host 网络）
+├── agent-entrypoint.sh        # 目标容器名 → host 侧 veth 动态解析，跟随重启
+├── config/server.yaml         # 实验室 server 配置（idle 10s）
+├── install-lab.sh             # 构建 + 启动 + 健康检查
+├── lab-scenarios.sh           # F1–F7 一键故障验证（调 fault.sh + baresip）
+└── lab_report.py              # 按时间点打印通话与诊断
+```
+
+抓包点选择：Linux bridge 不把同桥容器间的单播转发到 bridge 主设备，
+`tcpdump -i br-xxx` 看不到容器互访；agent 以 host 网络挂到目标容器的 host 侧
+veth 上，才能拿到该容器的全部 SIP/RTP。目标容器被 `fault.sh` 重启/重建后
+veth 名会变，入口脚本每 5s 复核并自动重启 agent。
+
+完整步骤与实测结果见 [docs/05-siptrace-lab-deployment.md](docs/05-siptrace-lab-deployment.md)。
+
 ## 数据与保留
 
 SQLite（WAL）表：`calls`、`signaling_msgs`、`media_legs`、`rtp_streams`、`events`、
@@ -289,7 +313,7 @@ SQLite（WAL）表：`calls`、`signaling_msgs`、`media_legs`、`rtp_streams`�
 ```bash
 go build ./...
 go test ./...
-grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u | wc -l   # 业务规则 19 条
+grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u | wc -l   # 业务规则 21 条
 ```
 
 - 依赖拉取：`GOPROXY=https://goproxy.cn,direct`。**非 live 构建**（replay/server/
@@ -319,4 +343,7 @@ grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u 
 - M3（完成）：agent/server 分离、gRPC 批量上报、跨机关联（含 B2BUA A/B 腿）、
   按 hop 的出现/缺失定位（R-HOP-01/02，共 19 条规则）、详情页 hop 链、双平台 CI、
   部署样例。
+- 实验室部署验证（完成）：Docker 单镜像 + 容器 veth 采集，F1–F7 实测；补充
+  R-MEDIA-07（中途断媒体）、R-MEDIA-08（telephone-event 未协商）与 FreeSWITCH
+  同向改写 B2BUA 合组，共 21 条规则。部署物见 `deploy/docker/`。
 - 后续：LLM 诊断层 + LLM Wiki、server 话务指标聚合与拓扑页、性能压测与样本库回归。

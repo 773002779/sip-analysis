@@ -331,6 +331,12 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	var allRuleLegs []media.LegRow
 	var allStreams []rtp.StreamStats
 	merged := rebuildCall(msgs)
+	// 非 INVITE 开局（REGISTER/OPTIONS/MESSAGE 等）没有通话语义：信令照常入库
+	// 供证据使用，但不建 calls 行、不跑诊断。否则每个终端的 REGISTER Call-ID
+	// 都会在列表里留下 From/To 为空、state=null 的“伪通话”。
+	if merged.StartedAt.IsZero() && merged.From == "" && merged.To == "" {
+		return nil
+	}
 	// offer 地址与 pipeline.onSDP 同口径：取首个 SDP（请求或响应）的会话级
 	// 地址。每个 hop 的守卫独立，按确定性 hop 顺序取首个非空值。
 	var offerAddr string

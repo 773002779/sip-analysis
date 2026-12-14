@@ -2,7 +2,9 @@ package rules
 
 import (
 	"testing"
+	"time"
 
+	"siptrace/internal/dialog"
 	"siptrace/internal/media"
 	"siptrace/internal/rtp"
 	"siptrace/internal/sip"
@@ -116,6 +118,112 @@ func TestMediaRules(t *testing.T) {
 				if got[i].RuleID != id {
 					t.Errorf("got[%d]=%s want %s", i, got[i].RuleID, id)
 				}
+			}
+		})
+	}
+}
+
+// TestRuleMedia07 媒体提前中断：双向曾活跃、其中一条在通话结束前 >5s 停止。
+func TestRuleMedia07(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ended := func(start, end time.Time) *dialog.Call {
+		return &dialog.Call{CallID: "m7", State: dialog.StateEnded, StartedAt: start, EndedAt: end}
+	}
+	stream := func(last time.Time, packets int) rtp.StreamStats {
+		return rtp.StreamStats{
+			SrcIP: "10.0.0.1", SrcPort: 1000, DstIP: "10.0.0.2", DstPort: 2000,
+			Packets: packets, LastTs: last.UnixMilli(),
+		}
+	}
+	tests := []struct {
+		name string
+		in   Input
+		want bool
+	}{
+		{"结束前 15s 停止", Input{
+			Call:    ended(base, base.Add(30*time.Second)),
+			Streams: []rtp.StreamStats{stream(base.Add(15*time.Second), 100)},
+		}, true},
+		{"结束前 4s 停止不报", Input{
+			Call:    ended(base, base.Add(30*time.Second)),
+			Streams: []rtp.StreamStats{stream(base.Add(26*time.Second), 100)},
+		}, false},
+		{"短通话不报", Input{
+			Call:    ended(base, base.Add(8*time.Second)),
+			Streams: []rtp.StreamStats{stream(base.Add(1*time.Second), 100)},
+		}, false},
+		{"未结束不报", Input{
+			Call:    &dialog.Call{CallID: "m7", State: dialog.StateAnswered, StartedAt: base},
+			Streams: []rtp.StreamStats{stream(base.Add(1*time.Second), 100)},
+		}, false},
+		{"包数不足不报", Input{
+			Call:    ended(base, base.Add(30*time.Second)),
+			Streams: []rtp.StreamStats{stream(base.Add(1*time.Second), 40)},
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := evalSubset(tt.in, "R-MEDIA-07")
+			if tt.want != (len(got) == 1) {
+				t.Fatalf("命中=%v want %v: %+v", len(got) == 1, tt.want, got)
+			}
+			if !tt.want {
+				return
+			}
+			if got[0].Severity != SeverityImportant || got[0].Confidence != 0.8 {
+				t.Errorf("severity/confidence=%s/%v", got[0].Severity, got[0].Confidence)
+			}
+			if got[0].Evidence[0].Type != "stream" || got[0].Evidence[0].Ref != "s:0" {
+				t.Errorf("evidence=%+v", got[0].Evidence)
+			}
+		})
+	}
+}
+
+// TestRuleMedia08 DTMF 协商：offer 有 telephone-event、answer 无才报；
+// 两边都有或 offer 本来就没有时不报。
+func TestRuleMedia08(t *testing.T) {
+	inviteWith := &sip.Message{
+		Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "m8",
+		Raw: "INVITE sip:1002@x SIP/2.0\r\nContent-Type: application/sdp\r\n\r\n" +
+			"v=0\r\nm=audio 1000 RTP/AVP 0 101\r\na=rtpmap:101 telephone-event/8000\r\n",
+	}
+	inviteWithout := &sip.Message{
+		Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "m8",
+		Raw: "INVITE sip:1002@x SIP/2.0\r\nContent-Type: application/sdp\r\n\r\n" +
+			"v=0\r\nm=audio 1000 RTP/AVP 0\r\n",
+	}
+	answerWith := &sip.Message{
+		Status: "200 OK", CSeqMethod: "INVITE", CallID: "m8",
+		Raw: "SIP/2.0 200 OK\r\nContent-Type: application/sdp\r\n\r\n" +
+			"v=0\r\nm=audio 2000 RTP/AVP 0 101\r\na=rtpmap:101 telephone-event/8000\r\n",
+	}
+	answerWithout := &sip.Message{
+		Status: "200 OK", CSeqMethod: "INVITE", CallID: "m8",
+		Raw: "SIP/2.0 200 OK\r\nContent-Type: application/sdp\r\n\r\n" +
+			"v=0\r\nm=audio 2000 RTP/AVP 0\r\n",
+	}
+	tests := []struct {
+		name string
+		msgs []*sip.Message
+		want bool
+	}{
+		{"answer 缺 telephone-event", []*sip.Message{inviteWith, answerWithout}, true},
+		{"双方都有", []*sip.Message{inviteWith, answerWith}, false},
+		{"offer 本来就没有", []*sip.Message{inviteWithout, answerWithout}, false},
+		{"没有 answer", []*sip.Message{inviteWith}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := evalSubset(Input{Msgs: tt.msgs}, "R-MEDIA-08")
+			if tt.want != (len(got) == 1) {
+				t.Fatalf("命中=%v want %v: %+v", len(got) == 1, tt.want, got)
+			}
+			if !tt.want {
+				return
+			}
+			if got[0].Severity != SeverityInfo || got[0].Evidence[0].Type != "msg" {
+				t.Errorf("finding=%+v", got[0])
 			}
 		})
 	}
