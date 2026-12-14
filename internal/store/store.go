@@ -39,18 +39,32 @@ type CallFilter struct {
 
 type Store struct{ db *sql.DB }
 
+// connPragmas 是每条 SQLite 连接都必须具备的 PRAGMA。
+// journal_mode=WAL 是数据库文件的持久属性，但仍写进连接参数：新连接首次
+// 打开时确认/切换一次，避免旧库（DELETE 模式）在首次连接之外的路径上不一致。
+const connPragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+
+// dsnWithPragmas 把连接级 PRAGMA 追加到 SQLite DSN。
+//
+// modernc.org/sqlite 对不以 "file:" 开头的 DSN 只把 '?' 之后当查询参数，
+// 前半段原样作为文件路径交给 sqlite3_open_v2，因此 Windows 绝对路径
+// （如 C:/data/sip.db）和 ":memory:" 都能直接拼接。_pragma 由驱动在每条新
+// 物理连接建立时执行（连接池扩容时同样生效），解决了此前用 db.Exec 只作用
+// 于第一条连接、并发写者拿到的额外连接没有 busy_timeout 的问题。
+//
+// 调用方若已自带查询串（本项目不这样用），用 '&' 续接以避免 DSN 语法错误。
+func dsnWithPragmas(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + connPragmas
+}
+
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", dsnWithPragmas(path))
 	if err != nil {
 		return nil, err
-	}
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000",
-		"PRAGMA synchronous=NORMAL",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			return nil, fmt.Errorf("pragma %q: %w", pragma, err)
-		}
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		return nil, fmt.Errorf("建表: %w", err)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,7 +83,7 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			return
 		}
 		b := &ingestpb.Batch{
-			AgentId: cfg.AgentID, Host: cfg.Host,
+			AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
 			SentAtMs: time.Now().UnixMilli(), Sip: pending, Streams: streams,
 		}
 		pending = nil
@@ -188,15 +189,23 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			srcIP = nl.NetworkFlow().Src().String()
 		}
 		pending = append(pending, &ingestpb.SipRecord{
-			CallId: m.CallID, TsMs: ci.Timestamp.UnixMilli(),
-			Method: m.Method, Status: m.Status, IsRequest: m.IsRequest,
-			SrcIp: srcIP, Raw: m.Raw,
+			CallId: toValidUTF8(m.CallID), TsMs: ci.Timestamp.UnixMilli(),
+			Method: toValidUTF8(m.Method), Status: toValidUTF8(m.Status), IsRequest: m.IsRequest,
+			SrcIp: toValidUTF8(srcIP), Raw: toValidUTF8(m.Raw),
 		})
 		if len(pending) >= sipBatchFlush {
 			enqueue(nil) // 满 100 条立即发一批，不等 ticker
 		}
 	}
 }
+
+// toValidUTF8 把任意字节串规整为合法 UTF-8。proto3 的 string 字段在
+// proto.Marshal 时校验 UTF-8：GBK/Latin-1 的 From 显示名等原始 SIP 字节会让
+// 整批 marshal 失败，从而连累同批的流增量被重试后丢弃。无效字节替换为
+// U+FFFD，其余可读内容保留；server 侧仍按 TEXT 存清洗后的原文。
+// 清洗点放在 agent（wire 的生产侧）即可：server 收到的一定是合法 UTF-8，
+// 无需在 grpc.go 再做防御性清洗。
+func toValidUTF8(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
 
 // feedRTPAgent 是媒体路径分流，口径与 pipeline.feedRTP 一致：
 // RTCP 计入 other，解析失败计 dropped_parse，成功计 rtp 并喂流表。

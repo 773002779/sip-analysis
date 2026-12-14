@@ -12,10 +12,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcapgo"
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/protobuf/proto"
 
 	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
@@ -129,6 +131,66 @@ func TestRunSendsSIPAndStreams(t *testing.T) {
 	}
 	if !strings.Contains(rec.Raw, "INVITE") {
 		t.Fatalf("Raw 应包含 INVITE: %q", rec.Raw)
+	}
+}
+
+// TestRunSanitizesNonUTF8SIP C2 回归：GBK 的 From 显示名（无效 UTF-8）不得
+// 让整批 proto.Marshal 失败。agent 必须清洗所有字符串字段，记录仍会上报。
+func TestRunSanitizesNonUTF8SIP(t *testing.T) {
+	// GBK「赵」= 0xD5 0xD4；放在 From 显示名里，Call-ID 保持 ASCII。
+	payload := []byte("INVITE sip:200@10.0.0.2 SIP/2.0\r\n" +
+		"From: \"\xd5\xd4\" <sip:100@10.0.0.1>;tag=a\r\n" +
+		"To: <sip:200@10.0.0.2>\r\nCall-ID: c-gbk\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n")
+	if utf8.Valid(payload) {
+		t.Fatal("夹具必须包含非法 UTF-8 字节")
+	}
+	// 先证明未清洗的原始字段确实会让 proto.Marshal 失败（问题存在）。
+	if _, err := proto.Marshal(&ingestpb.Batch{AgentId: "kam1", Sip: []*ingestpb.SipRecord{{
+		CallId: "c-gbk", Raw: string(payload), SrcIp: "10.0.0.1",
+	}}}); err == nil {
+		t.Fatal("未清洗的原始 SIP 应无法 marshal（夹具未覆盖 C2 场景）")
+	}
+
+	dir := t.TempDir()
+	pcapPath := filepath.Join(dir, "gbk.pcap")
+	if err := testutil.WriteSIPPCAP(pcapPath, []testutil.UDPPacket{{
+		SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 5060, DstPort: 5060,
+		Payload: payload, Ts: time.Unix(1700000000, 0),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	h := openPCAP(t, pcapPath)
+	ring, err := pcapring.New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Close()
+	sink := &fakeSink{}
+	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
+		t.Fatal(err)
+	}
+
+	var rec *ingestpb.SipRecord
+	for _, b := range sink.all() {
+		if _, err := proto.Marshal(b); err != nil {
+			t.Fatalf("清洗后批次仍无法 marshal: %v", err)
+		}
+		for _, r := range b.Sip {
+			rec = r
+		}
+	}
+	if rec == nil {
+		t.Fatal("清洗后记录仍应上报，got 0 条 SIP")
+	}
+	if rec.CallId != "c-gbk" || rec.Method != "INVITE" || rec.SrcIp != "10.0.0.1" {
+		t.Fatalf("ASCII 字段不应被破坏: %+v", rec)
+	}
+	if !utf8.ValidString(rec.Raw) {
+		t.Fatal("Raw 应为合法 UTF-8")
+	}
+	if !strings.Contains(rec.Raw, "\uFFFD") {
+		t.Fatalf("非法字节应替换为 U+FFFD: %q", rec.Raw)
 	}
 }
 
