@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,15 +76,28 @@ func TestRunSendsSIPAndStreams(t *testing.T) {
 	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
 		t.Fatal(err)
 	}
-	var sipRecords int
+	var sipRecords []*ingestpb.SipRecord
 	for _, b := range sink.all() {
 		if b.AgentId != "kam1" {
 			t.Fatalf("batch agent=%q", b.AgentId)
 		}
-		sipRecords += len(b.Sip)
+		if b.SentAtMs <= 0 {
+			t.Fatalf("批次 SentAtMs 应为正数，got %d", b.SentAtMs)
+		}
+		sipRecords = append(sipRecords, b.Sip...)
 	}
-	if sipRecords != 1 {
-		t.Fatalf("应上报 1 条 SIP，got %d", sipRecords)
+	if len(sipRecords) != 1 {
+		t.Fatalf("应上报 1 条 SIP，got %d", len(sipRecords))
+	}
+	rec := sipRecords[0]
+	if rec.CallId != "c1" || rec.Method != "INVITE" || !rec.IsRequest {
+		t.Fatalf("SIP 记录字段不符: %+v", rec)
+	}
+	if rec.SrcIp != "10.0.0.1" {
+		t.Fatalf("SrcIp=%q，应为 10.0.0.1", rec.SrcIp)
+	}
+	if !strings.Contains(rec.Raw, "INVITE") {
+		t.Fatalf("Raw 应包含 INVITE: %q", rec.Raw)
 	}
 }
 
@@ -146,4 +160,111 @@ type blockingSource struct{}
 func (blockingSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
 	time.Sleep(5 * time.Millisecond)
 	return nil, gopacket.CaptureInfo{}, io.EOF
+}
+
+// ctxErrSink 记录每次上报时 ctx.Err()，用于验证收尾批次未使用已取消的 ctx。
+type ctxErrSink struct {
+	mu      sync.Mutex
+	errs    []error
+	batches []*ingestpb.Batch
+}
+
+func (s *ctxErrSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errs = append(s.errs, ctx.Err())
+	s.batches = append(s.batches, b)
+	return nil
+}
+
+// eofCancelSource 首次返回一条 SIP 包，第二次读取时取消 ctx 并返回 io.EOF，
+// 模拟“收尾时父 ctx 已被取消”的停机路径。
+type eofCancelSource struct {
+	data   []byte
+	ci     gopacket.CaptureInfo
+	cancel context.CancelFunc
+	n      int
+}
+
+func (s *eofCancelSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+	s.n++
+	if s.n == 1 {
+		return s.data, s.ci, nil
+	}
+	s.cancel()
+	return nil, gopacket.CaptureInfo{}, io.EOF
+}
+
+// TestShutdownSendUsesLiveContext 验证收尾批次用脱离取消的 ctx 发送：
+// 即使读尽时父 ctx 已被取消，sink 观察到的 ctx.Err() 也必须为 nil。
+func TestShutdownSendUsesLiveContext(t *testing.T) {
+	dir := t.TempDir()
+	pcapPath := filepath.Join(dir, "in.pcap")
+	if err := testutil.WriteSIPPCAP(pcapPath, []testutil.UDPPacket{{
+		SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 5060, DstPort: 5060,
+		Payload: []byte("INVITE sip:200@10.0.0.2 SIP/2.0\r\nCall-ID: c1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"),
+		Ts:      time.Unix(1700000000, 0),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	h := openPCAP(t, pcapPath)
+	data, ci, err := h.ReadPacketData()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ring, err := pcapring.New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	src := &eofCancelSource{data: data, ci: ci, cancel: cancel}
+	sink := &ctxErrSink{}
+	// BatchMs 取大值，确保只有收尾时的一批，避免 ticker 提前发批。
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 1000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
+	if err := Run(ctx, cfg, src, ring, sink); err != nil {
+		t.Fatalf("EOF 收尾应返回 nil，got %v", err)
+	}
+
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.batches) != 1 {
+		t.Fatalf("应上报 1 批（收尾批），got %d", len(sink.batches))
+	}
+	if len(sink.batches[0].Sip) != 1 {
+		t.Fatalf("收尾批应含 1 条 SIP，got %d", len(sink.batches[0].Sip))
+	}
+	for i, e := range sink.errs {
+		if e != nil {
+			t.Fatalf("第 %d 批上报 ctx 已失效: %v（收尾必须脱离取消）", i, e)
+		}
+	}
+}
+
+// TestRunValidatesConfig 验证 BatchMs/QueueSize/StreamIntervalSec 非正数时
+// 在启动前返回中文错误，避免 time.NewTicker 崩溃或无缓冲队列静默丢弃。
+func TestRunValidatesConfig(t *testing.T) {
+	base := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1}
+	cases := []struct {
+		name string
+		cfg  config.AgentConfig
+		want string
+	}{
+		{"batch_ms", func() config.AgentConfig { c := base; c.BatchMs = 0; return c }(), "batch_ms"},
+		{"queue_size", func() config.AgentConfig { c := base; c.QueueSize = 0; return c }(), "queue_size"},
+		{"stream_interval_sec", func() config.AgentConfig { c := base; c.StreamIntervalSec = 0; return c }(), "stream_interval_sec"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Run(context.Background(), tc.cfg, &blockingSource{}, nil, &fakeSink{})
+			if err == nil {
+				t.Fatalf("%s=0 应返回错误", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("错误应包含 %q，got %v", tc.want, err)
+			}
+		})
+	}
 }

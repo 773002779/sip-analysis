@@ -25,6 +25,15 @@ import (
 // sipBatchFlush 是 SIP 攒批的即时触发阈值：一满即发，不等 BatchMs ticker。
 const sipBatchFlush = 100
 
+const (
+	// sendTimeout 是单批上报的时间上限。收尾时父 ctx 已被取消（或读尽），
+	// 上报必须使用脱离取消但仍有界的 ctx，否则 Send 会立即 Canceled 丢批；
+	// 正常运行时也能避免单次发送永久阻塞停机。
+	sendTimeout = 5 * time.Second
+	// shutdownWait 是收尾等待发送 goroutine 的上限，避免停机无限阻塞。
+	shutdownWait = 5 * time.Second
+)
+
 // Sink 是上报出口：gRPC 客户端或 standalone 的本进程直连。
 type Sink interface {
 	Ingest(ctx context.Context, b *ingestpb.Batch) error
@@ -41,6 +50,9 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 	if cfg.AgentID == "" {
 		return errors.New("agent_id 为空")
 	}
+	if cfg.BatchMs <= 0 || cfg.StreamIntervalSec <= 0 || cfg.QueueSize <= 0 {
+		return errors.New("取值非法：batch_ms/stream_interval_sec/queue_size 必须为正数")
+	}
 	tbl := rtp.NewTable()
 	queue := make(chan *ingestpb.Batch, cfg.QueueSize)
 	var wg sync.WaitGroup
@@ -48,8 +60,14 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 	go func() {
 		defer wg.Done()
 		// 单批上报失败只计数并丢弃该批，不终止抓包/后续批次。
+		// 每批都用脱离取消的 ctx：收尾时父 ctx 已取消，仍要把最后一批送达；
+		// 同时保留 5s 上限，挂死的发送不会无限阻塞。
 		for b := range queue {
-			if err := sink.Ingest(ctx, b); err != nil {
+			metrics.SetAgentQueueDepth(len(queue))
+			bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+			err := sink.Ingest(bctx, b)
+			cancel()
+			if err != nil {
 				metrics.IncAgentSendErrors()
 				log.Printf("agent 上报失败（已丢弃该批 %d 条）: %v", len(b.Sip)+len(b.Streams), err)
 			}
@@ -93,11 +111,24 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		enqueue(ds)
 	}
 	// shutdown 统一收尾：Drain 流表并连同残留 SIP 发最后一批，关闭队列后
-	// 等发送 goroutine 退出（单批重试耗尽即返回，不会无限等待）。
-	shutdown := func() {
+	// 等发送 goroutine 退出。等待有 5s 上限，超时返回错误由调用方记录；
+	// 正常收尾返回 nil。
+	shutdown := func() error {
 		drainStreams()
 		close(queue)
-		wg.Wait()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			metrics.SetAgentQueueDepth(0)
+			return nil
+		case <-time.After(shutdownWait):
+			log.Printf("agent 上报收尾超时（%s）：部分批次可能未送达", shutdownWait)
+			return errors.New("上报收尾超时（部分批次可能未送达）")
+		}
 	}
 
 	batchTicker := time.NewTicker(time.Duration(cfg.BatchMs) * time.Millisecond)
@@ -109,8 +140,7 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		// 非阻塞检查点：live 读超时唤醒后在此响应取消与定时上报。
 		select {
 		case <-ctx.Done():
-			shutdown()
-			return nil
+			return shutdown()
 		case <-batchTicker.C:
 			enqueue(nil) // 定时把全部待发 SIP 发一批
 		case <-streamTicker.C:
@@ -123,11 +153,12 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			continue // live 读超时：回到 select 检查取消
 		}
 		if errors.Is(err, io.EOF) { // 回放读尽
-			shutdown()
-			return nil
+			return shutdown()
 		}
 		if err != nil { // 截断/损坏等读错误：收尾后如实返回
-			shutdown()
+			if serr := shutdown(); serr != nil {
+				return errors.Join(err, serr)
+			}
 			return err
 		}
 		if ring != nil {

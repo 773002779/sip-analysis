@@ -16,6 +16,9 @@ import (
 const (
 	sinkAttempts    = 3
 	sinkBaseBackoff = 200 * time.Millisecond
+	// sinkAttemptTimeout 是单次 RPC 的上限：server 接受 TCP 却不应答时，
+	// 单次尝试也不会挂死（整批仍由调用方的 5s 脱离取消 ctx 兜底）。
+	sinkAttemptTimeout = 2 * time.Second
 )
 
 // GRPCSink 把批次发给 server。某批失败时按 200ms→400ms 退避重试（最多 3 次），
@@ -41,7 +44,10 @@ func (s *GRPCSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
 	var err error
 	backoff := sinkBaseBackoff
 	for attempt := 0; attempt < sinkAttempts; attempt++ {
-		if _, err = s.cli.Send(ctx, b); err == nil {
+		actx, cancel := context.WithTimeout(ctx, sinkAttemptTimeout)
+		_, err = s.cli.Send(actx, b)
+		cancel()
+		if err == nil {
 			return nil
 		}
 		if attempt == sinkAttempts-1 {
