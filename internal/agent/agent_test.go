@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcapgo"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
@@ -39,6 +41,28 @@ func (f *fakeSink) all() []*ingestpb.Batch {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]*ingestpb.Batch(nil), f.batches...)
+}
+
+// counterValue 从默认注册表读取指定 Counter 的当前值。agent 指标是进程级
+// 全局状态，测试只能断言运行前后的增量，不能假设绝对初值。
+func counterValue(t *testing.T, name string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("采集指标失败: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if c := m.GetCounter(); c != nil {
+				return c.GetValue()
+			}
+		}
+	}
+	t.Fatalf("未找到 Counter %s", name)
+	return 0
 }
 
 // openPCAP 打开测试生成的 pcap 并返回 pcapgo 读源。
@@ -75,8 +99,13 @@ func TestRunSendsSIPAndStreams(t *testing.T) {
 	defer ring.Close()
 	sink := &fakeSink{}
 	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	batchesBefore := counterValue(t, "siptrace_agent_batches_total")
 	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
 		t.Fatal(err)
+	}
+	// F3：收尾批经 enqueue 入队时必须调用 IncAgentBatches。
+	if delta := counterValue(t, "siptrace_agent_batches_total") - batchesBefore; delta < 1 {
+		t.Fatalf("正常入队应递增 siptrace_agent_batches_total，delta=%v", delta)
 	}
 	var sipRecords []*ingestpb.SipRecord
 	for _, b := range sink.all() {
@@ -137,6 +166,77 @@ func TestRunSendsStreamDeltas(t *testing.T) {
 	d := deltas[0]
 	if d.SrcIp != "10.0.0.1" || d.DstIp != "10.0.0.2" || d.SrcPort != 40000 || d.DstPort != 40002 || d.Ssrc != 1 || d.Packets != 1 {
 		t.Fatalf("流增量字段不符: %+v", d)
+	}
+}
+
+// makeRTPPayload 构造 12 字节 RTP 固定头（V=2/PT=8）+ 1 字节载荷。
+func makeRTPPayload(seq uint16, ts, ssrc uint32) []byte {
+	b := make([]byte, 13)
+	b[0] = 0x80 // V=2
+	b[1] = 0x08 // PT=8（PCMA）
+	binary.BigEndian.PutUint16(b[2:4], seq)
+	binary.BigEndian.PutUint32(b[4:8], ts)
+	binary.BigEndian.PutUint32(b[8:12], ssrc)
+	b[12] = 0xaa
+	return b
+}
+
+// timestampSource 按固定步长补齐捕获时间戳。testutil.WriteRTPPCAP 不暴露
+// Ts 字段，包间隔只能在这里模拟（RTP 头时间戳已同步按 20ms 步进）。
+type timestampSource struct {
+	inner gopacket.PacketDataSource
+	base  time.Time
+	step  time.Duration
+	n     int
+}
+
+func (s *timestampSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+	data, ci, err := s.inner.ReadPacketData()
+	if err == nil {
+		ci.Timestamp = s.base.Add(time.Duration(s.n) * s.step)
+		s.n++
+	}
+	return data, ci, err
+}
+
+// TestRunSendsMultiPacketStreamDelta 覆盖多包流增量：10 个 20ms 间隔、
+// 同 SSRC 的 RTP 包必须在收尾时聚合成 1 条 Packets=10 的 StreamDelta。
+func TestRunSendsMultiPacketStreamDelta(t *testing.T) {
+	dir := t.TempDir()
+	pcapPath := filepath.Join(dir, "rtp10.pcap")
+	const ssrc = 0x11223344
+	pkts := make([]testutil.RTPPacket, 0, 10)
+	for i := 0; i < 10; i++ {
+		pkts = append(pkts, testutil.RTPPacket{
+			SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000,
+			Payload: makeRTPPayload(uint16(i+1), uint32(i*160), ssrc),
+		})
+	}
+	if err := testutil.WriteRTPPCAP(pcapPath, pkts); err != nil {
+		t.Fatal(err)
+	}
+	src := &timestampSource{inner: openPCAP(t, pcapPath), base: time.Unix(1700000000, 0), step: 20 * time.Millisecond}
+
+	ring, err := pcapring.New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Close()
+	sink := &fakeSink{}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	if err := Run(context.Background(), cfg, src, ring, sink); err != nil {
+		t.Fatal(err)
+	}
+	var deltas []*ingestpb.StreamDelta
+	for _, b := range sink.all() {
+		deltas = append(deltas, b.Streams...)
+	}
+	if len(deltas) != 1 {
+		t.Fatalf("应上报 1 条流增量，got %d", len(deltas))
+	}
+	d := deltas[0]
+	if d.Packets != 10 || d.SrcPort != 16384 || d.DstPort != 20000 || d.Ssrc != ssrc {
+		t.Fatalf("多包流增量字段不符: %+v", d)
 	}
 }
 
@@ -285,8 +385,9 @@ func manyInvites(n int) []testutil.UDPPacket {
 	return out
 }
 
-// countingSource 统计成功读取的包数，读满 total 后关闭 all，
-// 供测试确认主循环已消费完全部包（即没有卡在入队处）。
+// countingSource 统计成功读取的包数：第 total 次成功读取后关闭 all。
+// 信号只表示主循环已从源读到第 total 个包（尚未保证处理完），
+// 用于证明入队路径没有把读循环阻塞住。
 type countingSource struct {
 	inner gopacket.PacketDataSource
 	total int
@@ -330,13 +431,14 @@ func (s *blockingSink) all() []*ingestpb.Batch {
 	return append([]*ingestpb.Batch(nil), s.batches...)
 }
 
-// TestRunDropsWhenQueueFull 钉住“队列满不阻塞抓包”语义：
-// 慢 Sink 占住唯一队列槽后，主循环仍须读完全部包（否则会卡在入队），
-// 阈值路径产生的多余批次被丢弃，最终至少有一批送达且送达批数受限。
+// TestRunDropsWhenQueueFull 钉住“队列满不阻塞抓包、丢弃走计数”语义：
+// 慢 Sink 占住首批 Ingest 后，主循环仍须读完全部包（否则会卡在入队）；
+// 期间多余批次进入丢弃路径并递增 siptrace_agent_dropped_batches_total，
+// 最终送达记录数必然少于总包数。
 func TestRunDropsWhenQueueFull(t *testing.T) {
 	dir := t.TempDir()
 	pcapPath := filepath.Join(dir, "many.pcap")
-	const total = 500 // 5 个满 100 条的阈值批
+	const total = 500
 	if err := testutil.WriteSIPPCAP(pcapPath, manyInvites(total)); err != nil {
 		t.Fatal(err)
 	}
@@ -344,8 +446,10 @@ func TestRunDropsWhenQueueFull(t *testing.T) {
 
 	release := make(chan struct{})
 	slow := &blockingSink{release: release}
-	// QueueSize=1：1 个在途 + 1 个槽位，其余批次必被丢弃。
+	// QueueSize=1：1 个在途 + 1 个缓冲槽，其余批次必被丢弃。
 	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 1, QueueSize: 1, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
+
+	droppedBefore := counterValue(t, "siptrace_agent_dropped_batches_total")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -355,10 +459,23 @@ func TestRunDropsWhenQueueFull(t *testing.T) {
 	select {
 	case <-src.all:
 		// 全部包已读入：入队未阻塞主循环（阻塞时不可能读满 total 个包）。
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Second):
 		close(release)
 		t.Fatal("队列满时 Run 主循环被阻塞：未能读完全部包")
 	}
+
+	// 慢 Sink 仍阻塞在首批 Ingest 上：此刻已送达（进入 Ingest）的批数至多 1。
+	// 队列里等待的批次不算送达，因此这是真实的瞬时在途上界。
+	if delivered := len(slow.all()); delivered > 1 {
+		close(release)
+		t.Fatalf("慢 Sink 阻塞期间已送达批数应 ≤1，got %d", delivered)
+	}
+	// 读满 total 个包期间，阈值/ticker 入队必然已撞上满队列：丢弃计数必须增长。
+	if delta := counterValue(t, "siptrace_agent_dropped_batches_total") - droppedBefore; delta <= 0 {
+		close(release)
+		t.Fatalf("队列满应递增 siptrace_agent_dropped_batches_total，delta=%v", delta)
+	}
+
 	close(release) // 放行慢 Sink，让收尾完成
 
 	select {
@@ -366,17 +483,17 @@ func TestRunDropsWhenQueueFull(t *testing.T) {
 		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("队列满不应导致非超时错误：%v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("释放慢 Sink 后 Run 仍未返回")
 	}
 
-	got := len(slow.all())
-	if got == 0 {
-		t.Fatal("慢 Sink 至少应收到一批（满队列的首批不能被丢弃）")
+	// 至少一批非空批次被丢弃，送达记录数必然小于总包数。
+	delivered := 0
+	for _, b := range slow.all() {
+		delivered += len(b.Sip)
 	}
-	// 1 个在途 + 1 个缓冲槽：送达批数不可能超过 2，其余 3 批必须走丢弃路径。
-	if got > 2 {
-		t.Fatalf("QueueSize=1 时送达批数应 ≤2，got %d（丢弃路径未生效）", got)
+	if delivered >= total {
+		t.Fatalf("应有批次被丢弃，送达记录数=%d，应 < %d", delivered, total)
 	}
 }
 
@@ -424,12 +541,16 @@ func (s *signalSink) all() []*ingestpb.Batch {
 }
 
 // TestRunFlushesOnSIPThreshold 验证满 100 条 SIP 立即发批，不依赖 BatchMs。
-// BatchMs=60s 使 ticker 在测试时间内不可能触发；source 在第 100 个包处理后
-// 阻塞，此时 sink 若已收到 100 条批次，就只能是阈值路径。
+// 夹具用字面量 100 条（不引用 sipBatchFlush）并把常量本身也钉住，任何一侧
+// 改动都会失败。BatchMs=60s 使 ticker 不可能触发；source 在读完第 100 个包后、
+// 第 101 次读取（EOF）前阻塞，此时收到的批次只可能来自阈值路径。
 func TestRunFlushesOnSIPThreshold(t *testing.T) {
+	if sipBatchFlush != 100 {
+		t.Fatalf("sipBatchFlush=%d，测试钉住阈值为 100", sipBatchFlush)
+	}
 	dir := t.TempDir()
 	pcapPath := filepath.Join(dir, "hundred.pcap")
-	if err := testutil.WriteSIPPCAP(pcapPath, manyInvites(sipBatchFlush)); err != nil {
+	if err := testutil.WriteSIPPCAP(pcapPath, manyInvites(100)); err != nil {
 		t.Fatal(err)
 	}
 	hold := make(chan struct{})
@@ -437,7 +558,7 @@ func TestRunFlushesOnSIPThreshold(t *testing.T) {
 	open := func() { holdOnce.Do(func() { close(hold) }) }
 	defer open()
 
-	src := &holdAfterSource{inner: openPCAP(t, pcapPath), at: sipBatchFlush, hold: hold}
+	src := &holdAfterSource{inner: openPCAP(t, pcapPath), at: 100, hold: hold}
 	sink := &signalSink{ch: make(chan *ingestpb.Batch, 8)}
 	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 60000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
 
@@ -446,8 +567,8 @@ func TestRunFlushesOnSIPThreshold(t *testing.T) {
 
 	select {
 	case b := <-sink.ch:
-		if got := len(b.Sip); got != sipBatchFlush {
-			t.Fatalf("阈值批应含 %d 条 SIP，got %d", sipBatchFlush, got)
+		if got := len(b.Sip); got != 100 {
+			t.Fatalf("阈值批应恰含 100 条 SIP，got %d", got)
 		}
 	case <-time.After(2 * time.Second):
 		open()
@@ -518,5 +639,11 @@ func TestRunPropagatesReadError(t *testing.T) {
 	}
 	if len(recs) != 2 {
 		t.Fatalf("读错误前缓冲的 2 条 SIP 应在收尾批送达，got %d", len(recs))
+	}
+	if recs[0].CallId != "c0" || recs[1].CallId != "c1" {
+		t.Fatalf("收尾批应保留读入顺序 c0/c1，got %q/%q", recs[0].CallId, recs[1].CallId)
+	}
+	if n := len(sink.all()); n != 1 {
+		t.Fatalf("读错误收尾应只发 1 批，got %d", n)
 	}
 }

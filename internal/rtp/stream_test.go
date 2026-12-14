@@ -1,6 +1,7 @@
 package rtp
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
@@ -16,11 +17,19 @@ func TestTableBasics(t *testing.T) {
 	tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000, mkHdr(2, 1200), base.Add(20*time.Millisecond))
 	tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000, mkHdr(4, 1400), base.Add(40*time.Millisecond)) // 缺 seq 3 → Lost=1
 	ss := tb.Snapshot()
-	if len(ss) != 1 { t.Fatalf("流数=%d", len(ss)) }
+	if len(ss) != 1 {
+		t.Fatalf("流数=%d", len(ss))
+	}
 	s := ss[0]
-	if s.Packets != 3 { t.Errorf("Packets=%d", s.Packets) }
-	if s.Lost != 1 { t.Errorf("Lost=%d 应为 1（seq 3 缺口）", s.Lost) }
-	if s.SSRC != 1 { t.Errorf("SSRC=%d", s.SSRC) }
+	if s.Packets != 3 {
+		t.Errorf("Packets=%d", s.Packets)
+	}
+	if s.Lost != 1 {
+		t.Errorf("Lost=%d 应为 1（seq 3 缺口）", s.Lost)
+	}
+	if s.SSRC != 1 {
+		t.Errorf("SSRC=%d", s.SSRC)
+	}
 }
 
 func TestTableTwoDirections(t *testing.T) {
@@ -39,9 +48,13 @@ func TestTableReorder(t *testing.T) {
 	tb.Feed("a", "b", 1, 2, mkHdr(10, 0), now)
 	tb.Feed("a", "b", 1, 2, mkHdr(9, 0), now) // 乱序：seq 回退
 	ss := tb.Snapshot()
-	if ss[0].Reordered != 1 { t.Errorf("Reordered=%d 应为 1", ss[0].Reordered) }
+	if ss[0].Reordered != 1 {
+		t.Errorf("Reordered=%d 应为 1", ss[0].Reordered)
+	}
 	// 回退不新增 Lost（10 已收到，9 补上）
-	if ss[0].Lost != 0 { t.Errorf("Lost=%d 应为 0", ss[0].Lost) }
+	if ss[0].Lost != 0 {
+		t.Errorf("Lost=%d 应为 0", ss[0].Lost)
+	}
 }
 
 func TestTableJitter(t *testing.T) {
@@ -53,7 +66,9 @@ func TestTableJitter(t *testing.T) {
 	}
 	tb.Feed("a", "b", 1, 2, mkHdr(5, 800), base.Add(140*time.Millisecond)) // 预期 100ms，实际 140ms
 	ss := tb.Snapshot()
-	if ss[0].MaxJitterMs <= 0 { t.Errorf("MaxJitterMs=%v 应 >0", ss[0].MaxJitterMs) }
+	if ss[0].MaxJitterMs <= 0 {
+		t.Errorf("MaxJitterMs=%v 应 >0", ss[0].MaxJitterMs)
+	}
 }
 
 // TestTableJitterPerfectStream 钉住单位换算：8kHz 时间戳步进与到达间隔完全
@@ -122,6 +137,7 @@ func TestTableConcurrentFeedDrain(t *testing.T) {
 		for i := 0; i < fed; i++ {
 			tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000,
 				mkHdr(uint16(i), uint32(i)*160), base.Add(time.Duration(i)*20*time.Millisecond))
+			runtime.Gosched() // 提高与 Drain 交错的概率：去掉互斥锁时更易暴露数据竞争
 		}
 	}()
 
