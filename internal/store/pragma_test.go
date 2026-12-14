@@ -4,9 +4,32 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 )
+
+// TestOpenForwardSlashAbsolutePath 覆盖 Windows 常见配置形式 C:/data/sip.db：
+// DSN 追加 "?_pragma=..." 后必须仍按普通文件路径打开（modernc 对非 file:
+// 前缀只截取查询串，不做 URI 解析），不能把 "C:/..." 当成 URI scheme。
+func TestOpenForwardSlashAbsolutePath(t *testing.T) {
+	p := filepath.ToSlash(filepath.Join(t.TempDir(), "fwd.db"))
+	if !filepath.IsAbs(p) {
+		t.Fatalf("夹具路径应为绝对路径: %q", p)
+	}
+	st, err := Open(p)
+	if err != nil {
+		t.Fatalf("正斜杠绝对路径打开失败: %v", err)
+	}
+	defer st.Close()
+	if err := st.UpsertCall(CallRow{CallID: "c1", StartedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(CallFilter{Limit: 1})
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("正斜杠路径库读写失败: calls=%+v err=%v", calls, err)
+	}
+}
 
 // TestPragmasApplyToEveryPooledConnection C1 回归：PRAGMA 必须是连接级设置，
 // 而不只是 Open 时第一条连接。同时持有两条 *sql.Conn 强制两个物理连接，
