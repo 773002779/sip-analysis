@@ -8,8 +8,13 @@
 //
 // 视图作用域：跨 hop 比较只在同一 Call-ID 的视图之间进行。B2BUA 组内的
 // 对端腿是另一通通话（不同 Call-ID），其信令/媒体本就不会在本通话的 hop
-// 上出现，若混入比较会对每个 B2BUA 通话产出假阳性。仅当视图未携带
-// Call-ID（裸构造/旧数据）时退回全量视图。
+// 上出现，若混入比较会对每个 B2BUA 通话产出假阳性。仅当视图全部未携带
+// Call-ID（裸构造/旧数据）时退回全量视图；有 Call-ID 但无匹配时返回空，
+// 绝不跨成员归属。
+//
+// 证据约定：跨 hop 证据 Ref 统一为 "hop:A→B"，表示"在 A 观测到、在 B 未
+// 观测到"（观测侧/缺失侧 hop 名各自按字典序取首个），用于定位故障段；
+// 箭头不表示信令/媒体流向。
 package rules
 
 import (
@@ -28,20 +33,41 @@ func init() {
 // （方法+CSeq 方法）只在一部分 hop 出现 → 该请求在这些 hop 之间丢失/未转发。
 // 取第一个（按方法+CSeq 排序）命中项；Text 点名观测到与未观测到的 hop，
 // 便于直接定位故障网段。
+//
+// "预期 hop"只取含至少一条已解析 REQUEST 的视图所在 hop：收尾引擎对最早
+// 消息不是 INVITE 请求（仅响应/空 Msgs）的 hop 仍会产出非空 Call，这类视图
+// 是采集可见性产物，不是"请求在该 hop 丢失"的证据，必须从比较两侧同时排除，
+// 否则会对该类 hop 报出每个请求都缺失。
+//
+// 已知局限：请求键只取（Method, CSeqMethod），忽略 CSeq 序号与方向——同向
+// 多个 re-INVITE 合并为一个键，反方向的同方法请求（如对端 BYE）也可能掩盖
+// 本方向该请求的缺失。M4 可按 CSeq 号/方向细化。
 func ruleHop01(in Input) *Finding {
 	views := hopViewsForCall(in)
-	hops := distinctHops(views)
+
+	// 只保留含已解析请求的视图："有请求的 hop"既是预期 hop 集，也是观测集
+	// 的来源；无请求视图（仅响应/空 Msgs）不参与本规则任何一侧。
+	reqViews := make([]HopView, 0, len(views))
+	for _, v := range views {
+		if v.Call == nil {
+			continue
+		}
+		for _, m := range v.Call.Msgs {
+			if m != nil && m.IsRequest && m.Method != "" {
+				reqViews = append(reqViews, v)
+				break
+			}
+		}
+	}
+	hops := distinctHops(reqViews)
 	if len(hops) < 2 {
-		return nil // 单 hop 无"段间"可比
+		return nil // 少于 2 个"有请求"的 hop：无段间可比
 	}
 
 	type reqKey struct{ method, cseq string }
 	seen := map[reqKey]map[string]bool{} // 请求 → 观测到它的 DISTINCT hop 集
 	firstTs := map[reqKey]int64{}        // 请求在观测 hop 上的最早时间戳（证据用）
-	for _, v := range views {
-		if v.Call == nil {
-			continue // 无对话视图的 hop 不贡献请求（但计入 hops，见 distinctHops）
-		}
+	for _, v := range reqViews {
 		for _, m := range v.Call.Msgs {
 			if m == nil || !m.IsRequest || m.Method == "" {
 				continue
@@ -102,6 +128,9 @@ func ruleHop01(in Input) *Finding {
 // ruleHop02 媒体 hop 缺失：某条 RTP 流（五元组同向）在 hop A 观测到、
 // hop B 未观测到，且 B 也观测到了该通话信令 → A↔B 媒体段故障
 // （单向/丢包/路由）。
+//
+// 已知局限：在"仅信令节点 + 媒体旁路（RTP bypass）"的拓扑里，正常通话也会
+// 因该 hop 没有媒体而被报成严重；M4 的拓扑角色（hop 角色）将为该判定加门控。
 //
 // 先按 DISTINCT hop 归并流（同一 hop 的多条视图取并集、按五元组去重），
 // 再对 hop 两两比较；因此同一 hop 的多条视图不会自比出"hop X→hop X"的
@@ -205,23 +234,32 @@ func hopStreamFinding(from, to string, s rtp.StreamStats) *Finding {
 	}
 }
 
-// hopViewsForCall 取参与本通话跨 hop 比较的视图。Call 带 Call-ID 时只保留
-// 同 Call-ID 的视图（B2BUA 对端腿是另一通话，不参与比较）；无 Call-ID
-// 可用（裸构造/旧数据）时退回全量视图。
+// hopViewsForCall 取参与本通话跨 hop 比较的视图。
+//
+// 作用域（避免 B2BUA 组跨腿误归属）：
+//   - 通话无 Call-ID（裸构造/旧数据）→ 无法收敛，返回全部视图；
+//   - 所有视图都无 Call-ID（ID-less 旧数据/测试输入）→ 保留全量回退；
+//   - 视图带 Call-ID 但没有一条匹配 → 返回 nil。绝不回退全量：对端腿是
+//     另一通话，其信令/媒体不属于本通话，混入比较会产出假阳性。
 func hopViewsForCall(in Input) []HopView {
 	if in.Call == nil || in.Call.CallID == "" {
 		return in.Hops
 	}
-	matched := make([]HopView, 0, len(in.Hops))
+	var matched []HopView
+	anyID := false
 	for _, v := range in.Hops {
-		if v.Call != nil && v.Call.CallID == in.Call.CallID {
+		if v.Call == nil || v.Call.CallID == "" {
+			continue
+		}
+		anyID = true
+		if v.Call.CallID == in.Call.CallID {
 			matched = append(matched, v)
 		}
 	}
-	if len(matched) == 0 {
-		return in.Hops
+	if !anyID {
+		return in.Hops // 全部视图无 Call-ID：保留全量回退
 	}
-	return matched
+	return matched // 可能为 nil：有 Call-ID 但无匹配，不做跨成员归属
 }
 
 // distinctHops 返回视图的 DISTINCT hop 名（升序；同 hop 多条视图只计一次）。
