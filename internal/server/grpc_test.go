@@ -110,3 +110,34 @@ func TestGRPCSendRejectsEmptyAgent(t *testing.T) {
 		t.Fatalf("错误信息应为中文且含 agent_id：%v", err)
 	}
 }
+
+// TestGRPCSendValidatesAgentID I5：agent_id 必须是 [A-Za-z0-9._-]、非空且
+// 不超过 64 字节；非法值在落库前拒绝并返回中文错误。
+func TestGRPCSendValidatesAgentID(t *testing.T) {
+	rt := NewRuntime(openTestStore(t), testServerConfig())
+	svc := NewGRPC(rt)
+	cases := map[string]string{
+		"超长":   strings.Repeat("a", maxAgentIDLen+1),
+		"斜杠":   "kam/1",
+		"空格":   "kam 1",
+		"中文":   "采集点",
+		"控制字符": "kam\t1",
+	}
+	for name, id := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := svc.Send(context.Background(), &ingestpb.Batch{AgentId: id}); err == nil {
+				t.Fatalf("非法 agent_id %q 应返回错误", id)
+			} else if !strings.Contains(err.Error(), "agent_id") {
+				t.Fatalf("错误信息应为中文且含 agent_id：%v", err)
+			}
+		})
+	}
+	// 合法字符集（大写字母、数字、点、下划线、连字符）应接受；空批次仍登记 agent。
+	ack, err := svc.Send(context.Background(), &ingestpb.Batch{AgentId: "FS1.kam_1-a"})
+	if err != nil {
+		t.Fatalf("合法 agent_id 不应被拒绝: %v", err)
+	}
+	if ack.GetAccepted() != 0 {
+		t.Fatalf("空批 accepted=%d，应为 0", ack.GetAccepted())
+	}
+}
