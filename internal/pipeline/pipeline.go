@@ -170,7 +170,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 				Streams:      statsByCall[callID],
 				Msgs:         c.Msgs,
 				SDPOfferAddr: offerAddr[callID],
-				StreamIPs:    streamIPs(statsByCall[callID]),
+				StreamIPs:    rules.StreamIPs(statsByCall[callID]),
 			}
 			findings := rulesEngine.Evaluate(inp)
 			if len(findings) == 0 {
@@ -202,7 +202,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 				// 存储错误沿用流水线宽松策略：丢这一批结论但不中断其余收尾；
 				// 此时不回写摘要——摘要不得声称未入库的结论。
 				log.Printf("落库诊断结论失败（Call-ID=%s）：%v", callID, err)
-			} else if err := st.UpdateDiagSummary(callID, summarizeFindings(findings)); err != nil {
+			} else if err := st.UpdateDiagSummary(callID, rules.Summarize(findings)); err != nil {
 				log.Printf("回写诊断摘要失败（Call-ID=%s）：%v", callID, err)
 			}
 		}
@@ -326,15 +326,7 @@ func onSDP(reg *media.Registry, m *sip.Message, pktTs time.Time,
 	if !isSdpCandidate(m) {
 		return
 	}
-	i := strings.Index(m.Raw, "\r\n\r\n")
-	if i < 0 {
-		return
-	}
-	body := m.Raw[i+4:]
-	if !strings.HasPrefix(body, "v=0") {
-		return
-	}
-	sess, err := sdp.Parse([]byte(body))
+	sess, err := sdp.FromSIP(m.Raw)
 	if err != nil {
 		return
 	}
@@ -431,25 +423,6 @@ func sortedKeys(m map[string]struct{}) []string {
 	return out
 }
 
-// streamIPs 汇总流端去重 IP（保持出现顺序），供规则输入 StreamIPs。
-func streamIPs(stats []rtp.StreamStats) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, s := range stats {
-		for _, ip := range []string{s.SrcIP, s.DstIP} {
-			if ip == "" {
-				continue
-			}
-			if _, ok := seen[ip]; ok {
-				continue
-			}
-			seen[ip] = struct{}{}
-			out = append(out, ip)
-		}
-	}
-	return out
-}
-
 // findingsTs 取诊断入库时间戳：优先通话结束时刻（EndedAt），未结束的通话
 // 退回末条消息时刻（msg.Ts 已在喂包时赋值），均无则 0。
 func findingsTs(c *dialog.Call) int64 {
@@ -462,27 +435,10 @@ func findingsTs(c *dialog.Call) int64 {
 	return 0
 }
 
-// summarizeFindings 构造 calls.diag_summary 的摘要文本（分级计数）。
-func summarizeFindings(fs []rules.Finding) string {
-	var crit, imp, info int
-	for _, f := range fs {
-		switch f.Severity {
-		case rules.SeverityCritical:
-			crit++
-		case rules.SeverityImportant:
-			imp++
-		case rules.SeverityInfo:
-			info++
-		}
-	}
-	return strconv.Itoa(len(fs)) + " 条诊断（" +
-		strconv.Itoa(crit) + " 严重 / " + strconv.Itoa(imp) + " 重要 / " + strconv.Itoa(info) + " 提示）"
-}
-
 func toCallRow(c *dialog.Call) store.CallRow {
 	r := store.CallRow{
 		CallID: c.CallID, From: c.From, To: c.To,
-		State: c.State.String(),
+		State:     c.State.String(),
 		StartedAt: c.StartedAt.UnixMilli(), EndedAt: c.EndedAt.UnixMilli(),
 		HasProblem: c.HasProblem,
 	}

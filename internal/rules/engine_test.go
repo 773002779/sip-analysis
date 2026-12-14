@@ -68,3 +68,37 @@ func TestEvaluateRunsRegisteredRules(t *testing.T) {
 		t.Fatalf("got=%+v", got)
 	}
 }
+
+func TestSummarize(t *testing.T) {
+	if got := Summarize(nil); got != "" {
+		t.Fatalf("空结论摘要应为空，got %q", got)
+	}
+	fs := []Finding{
+		{Severity: SeverityCritical},
+		{Severity: SeverityImportant},
+		{Severity: SeverityInfo},
+		{Severity: SeverityInfo},
+	}
+	want := "4 条诊断（1 严重 / 1 重要 / 2 提示）"
+	if got := Summarize(fs); got != want {
+		t.Fatalf("Summarize=%q 应为 %q（M2 文本格式）", got, want)
+	}
+}
+
+func TestStreamIPs(t *testing.T) {
+	stats := []rtp.StreamStats{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2"},
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1"},
+		{SrcIP: "", DstIP: "10.0.0.3"},
+	}
+	got := StreamIPs(stats)
+	want := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+	if len(got) != len(want) {
+		t.Fatalf("StreamIPs=%v 应为 %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("StreamIPs=%v 应为 %v（去重且按出现顺序）", got, want)
+		}
+	}
+}

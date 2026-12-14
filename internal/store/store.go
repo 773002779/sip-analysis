@@ -709,6 +709,35 @@ func (s *Store) SaveGroups(pairs map[string]string) error {
 	return tx.Commit()
 }
 
+// ListCallIDsByHopsTime 返回在给定 hop 集合、时间窗内出现过信令的通话 ID（关联候选）。
+func (s *Store) ListCallIDsByHopsTime(hops []string, fromMs, toMs int64) ([]string, error) {
+	if len(hops) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(hops))
+	args := make([]any, 0, len(hops)+2)
+	for i, h := range hops {
+		ph[i] = "?"
+		args = append(args, h)
+	}
+	q := "SELECT DISTINCT call_id FROM signaling_msgs WHERE hop IN (" + strings.Join(ph, ",") + ") AND ts BETWEEN ? AND ? ORDER BY call_id"
+	args = append(args, fromMs, toMs)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // GroupOf 返回通话所属组 ID 与全部成员；未分组的通话自成一组。
 func (s *Store) GroupOf(callID string) (string, []string, error) {
 	var gid string

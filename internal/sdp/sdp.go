@@ -18,6 +18,19 @@ type MediaDesc struct {
 	Rtpmap string // "PCMA/8000"（无 a=rtpmap 时为空）
 }
 
+// FromSIP 从 SIP 原文提取消息体并解析 SDP（无消息体或非 v=0 开头返回错误）。
+func FromSIP(raw string) (*Session, error) {
+	i := strings.Index(raw, "\r\n\r\n")
+	if i < 0 {
+		return nil, errors.New("SIP 消息无消息体")
+	}
+	body := raw[i+4:]
+	if !strings.HasPrefix(body, "v=0") {
+		return nil, errors.New("消息体不是 SDP")
+	}
+	return Parse([]byte(body))
+}
+
 // Parse 解析 SDP 文本体。
 func Parse(raw []byte) (*Session, error) {
 	s := string(raw)
@@ -28,7 +41,9 @@ func Parse(raw []byte) (*Session, error) {
 	var pending *MediaDesc
 	for _, ln := range strings.Split(s, "\n") {
 		ln = strings.TrimRight(ln, "\r")
-		if len(ln) < 2 || ln[1] != '=' { continue }
+		if len(ln) < 2 || ln[1] != '=' {
+			continue
+		}
 		key, val := ln[0], ln[2:]
 		switch key {
 		case 'c':
@@ -38,7 +53,9 @@ func Parse(raw []byte) (*Session, error) {
 			}
 		case 'm':
 			fields := strings.Fields(val)
-			if len(fields) < 2 { break }
+			if len(fields) < 2 {
+				break
+			}
 			p, _ := strconv.Atoi(fields[1])
 			avp := 0
 			if len(fields) >= 4 {

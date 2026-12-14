@@ -4,6 +4,8 @@
 package rules
 
 import (
+	"fmt"
+
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
 	"siptrace/internal/rtp"
@@ -25,6 +27,54 @@ type Input struct {
 	Msgs         []*sip.Message    // 信令消息原文
 	SDPOfferAddr string            // offer SDP 会话级地址（媒体地址类规则用，Task 12）
 	StreamIPs    []string          // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
+	Hops         []HopView         // 各 hop 的观测视图（跨 hop 规则用，M3 Task 7）
+}
+
+// HopView 是单 hop 的一次观测视图（跨 hop 规则用，M3 Task 7 规则消费）。
+type HopView struct {
+	Hop     string
+	Call    *dialog.Call
+	Legs    []media.LegRow
+	Streams []rtp.StreamStats
+}
+
+// Summarize 构造诊断摘要文本（分级计数），供 calls.diag_summary。
+// 文本格式与 M2 一致；无结论返回空串（空摘要即"无诊断"）。
+func Summarize(fs []Finding) string {
+	var crit, imp, info int
+	for _, f := range fs {
+		switch f.Severity {
+		case SeverityCritical:
+			crit++
+		case SeverityImportant:
+			imp++
+		case SeverityInfo:
+			info++
+		}
+	}
+	if len(fs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d 条诊断（%d 严重 / %d 重要 / %d 提示）", len(fs), crit, imp, info)
+}
+
+// StreamIPs 汇总流端去重 IP（保持出现顺序），供规则输入 StreamIPs。
+func StreamIPs(stats []rtp.StreamStats) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, s := range stats {
+		for _, ip := range []string{s.SrcIP, s.DstIP} {
+			if ip == "" {
+				continue
+			}
+			if _, ok := seen[ip]; ok {
+				continue
+			}
+			seen[ip] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // Evidence 是结论引用的证据片段（规格统一小写 JSON 键）。

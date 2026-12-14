@@ -446,3 +446,32 @@ func TestMigrateFromM2DB(t *testing.T) {
 		t.Fatalf("group_id 回写失败: %+v err=%v", c, err)
 	}
 }
+
+func TestListCallIDsByHopsTime(t *testing.T) {
+	s := open(t)
+	rows := func(call, hop string, ts int64) []MsgRow {
+		return []MsgRow{{CallID: call, Ts: ts, Method: "INVITE", IsRequest: true,
+			Raw: "INVITE sip:x SIP/2.0\r\nCall-ID: " + call + "\r\n\r\n"}}
+	}
+	if err := s.SaveMsgsHop("kam1", append(rows("a1", "kam1", 100), rows("c1", "kam1", 5000)...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMsgsHop("fs1", rows("b1", "fs1", 1200)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListCallIDsByHopsTime([]string{"kam1", "fs1"}, 0, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "a1" || got[1] != "b1" {
+		t.Fatalf("候选=%v 应为 [a1 b1]（按时间窗与 hop 过滤、按 call_id 排序）", got)
+	}
+	// 只查 kam1：c1 在窗口外，a1 命中。
+	if got, _ := s.ListCallIDsByHopsTime([]string{"kam1"}, 0, 2000); len(got) != 1 || got[0] != "a1" {
+		t.Fatalf("按 hop 过滤失败：%v", got)
+	}
+	// 空 hop 集合：无候选。
+	if got, err := s.ListCallIDsByHopsTime(nil, 0, 2000); err != nil || len(got) != 0 {
+		t.Fatalf("空 hop 应返回空：%v %v", got, err)
+	}
+}
