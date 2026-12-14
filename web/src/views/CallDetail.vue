@@ -28,6 +28,7 @@ function evidenceText(f) {
   <div v-if="data">
     <button @click="emit('back')">← 返回</button>
     <h2>{{ data.call.CallID }}（{{ data.call.From }} → {{ data.call.To }}）</h2>
+    <p v-if="data.hops && data.hops.length">hop 链：{{ data.hops.join(' → ') }}</p>
     <h3>诊断结论</h3>
     <table v-if="data.findings && data.findings.length">
       <tr><th>规则</th><th>类别</th><th>严重度</th><th>置信度</th><th>结论</th><th>证据</th></tr>
@@ -40,16 +41,17 @@ function evidenceText(f) {
     <p v-else>无诊断结论</p>
     <h3>媒体腿</h3>
     <table v-if="data.legs && data.legs.length">
-      <tr><th>本端</th><th>对端</th><th>编解码</th><th>方向</th></tr>
+      <tr><th>hop</th><th>本端</th><th>对端</th><th>编解码</th><th>方向</th></tr>
       <tr v-for="(l, i) in data.legs" :key="'l' + i">
-        <td>{{ l.LocalEP }}</td><td>{{ l.RemoteEP }}</td><td>{{ l.Codec }}</td><td>{{ l.Direction }}</td>
+        <td>{{ l.Hop }}</td><td>{{ l.LocalEP }}</td><td>{{ l.RemoteEP }}</td><td>{{ l.Codec }}</td><td>{{ l.Direction }}</td>
       </tr>
     </table>
     <p v-else>无媒体腿</p>
     <h3>RTP 流统计</h3>
     <table v-if="data.streams && data.streams.length">
-      <tr><th>源</th><th>目的</th><th>SSRC</th><th>包数</th><th>丢包</th><th>乱序</th><th>最大抖动</th><th>平均抖动</th></tr>
+      <tr><th>hop</th><th>源</th><th>目的</th><th>SSRC</th><th>包数</th><th>丢包</th><th>乱序</th><th>最大抖动</th><th>平均抖动</th></tr>
       <tr v-for="(s, i) in data.streams" :key="'s' + i">
+        <td>{{ s.Hop }}</td>
         <td>{{ s.SrcIP }}:{{ s.SrcPort }}</td>
         <td>{{ s.DstIP }}:{{ s.DstPort }}</td>
         <td>{{ s.SSRC }}</td><td>{{ s.Packets }}</td><td>{{ s.Lost }}</td><td>{{ s.Reordered }}</td>
