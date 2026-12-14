@@ -1,0 +1,297 @@
+# siptrace — SIP/RTP 通话追踪分析
+
+对一路通话做完整的网络追踪分析：实时抓包 → SIP/SDP 解析 → 对话状态机 →
+RTP/RTCP 媒体统计 → 规则诊断 → Web 上屏。面向 kamailio / FreeSWITCH 分离部署的
+话务环境，定位问题出在信令、媒体、NAT/SDP、通话中断还是某两个采集点之间的网段。
+
+同一二进制、三种运行角色：
+
+| 角色 | 命令 | 职责 |
+|---|---|---|
+| agent | `siptrace agent -config agent.yaml` | 抓包/回放 → 解析 → 有界队列 → gRPC 批量上报；不落库、不跑规则，本地只保留 pcap 证据环 |
+| server | `siptrace server -config server.yaml` | 接收上报、按 hop 落库、跨机关联合组、规则诊断、SQLite 存储、Web 与 `/metrics` |
+| standalone | `siptrace standalone -config agent.yaml` | 单机一体化（agent + server 同进程直连），`live` 为别名 |
+
+另有回放入口 `siptrace replay -pcap <文件>`：沿用 M2 单机流水线，是规则与入库的回归锚
+（hop 恒为 `local`）。
+
+## 集群拓扑
+
+```
+┌─ kamailio 机 ─┐        ┌─ freeswitch 机 ─┐            ┌──── 分析服务器 ────┐
+│ siptrace agent│        │ siptrace agent  │            │ siptrace server    │
+│ 抓包+解析+统计 │──gRPC─→│ 抓包+解析+统计   │────gRPC────→│ 跨机关联+诊断引擎   │
+│ 本地 pcap 环   │        │ 本地 pcap 环     │            │ SQLite + Web UI    │
+└──────────────┘        └────────────────┘            └────────────────────┘
+```
+
+- 每台 kamailio / FreeSWITCH 旁部署一个 agent，`agent_id` 即该采集点的 **hop 名**；
+  同一 Call-ID 在不同机器出现 = 同一对话的不同 hop 观测。
+- server 是唯一聚合点：`Call-ID + From/To` 关联对话，媒体腿模型描述
+  “1 个对话组 + N 条腿”（B2BUA 场景 caller↔FS、FS↔callee 两条腿）。
+- 跨 hop 的“报文出现/缺失”模式用于段间定位：RTP 在 A 机观测到、B 机没观测到 →
+  A↔B 媒体段故障；某请求只在部分 hop 出现 → 该段信令丢失/未转发（R-HOP-01/02）。
+- agent 与 server 之间为明文 gRPC（M3 内网部署，不启用 TLS），各机器需 NTP 同步；
+  server 以接收时间做兜底锚定。
+- live 抓包依赖 libpcap，仅在 Linux 构建/运行；Windows 开发机以离线 pcap 回放
+  （`replay_pcap`）为可测入口。
+
+## 快速开始
+
+### 构建
+
+```bash
+export PATH="$PATH:/c/Program Files/Go/bin"     # Windows Git Bash 示例
+export GOPROXY=https://goproxy.cn,direct
+go build -o siptrace ./cmd/siptrace
+```
+
+前端产物 `web/dist` 已入库（`go:embed` 内嵌），日常构建无需 Node；改前端时：
+
+```bash
+cd web && npm ci && npm run build
+```
+
+### 回放 + Web（M2 回归路径）
+
+```bash
+./siptrace replay -pcap testdata/basic_call.pcap -db data/sip.db -web :8080
+# 回放完成，Web 服务运行中：http://127.0.0.1:8080（Ctrl+C 退出）
+```
+
+### 单机 standalone（Linux live 抓包）
+
+```bash
+sudo ./siptrace standalone -config deploy/agent.yaml.example \
+  -iface eth0 -db data/sip.db -web :8080
+```
+
+standalone 也可用于回放：`replay_pcap` 指向文件时，读到 EOF 即收尾退出；
+用同一 SQLite 起一个 `server`（或回放）即可在 Web 查看结果。
+
+### 集群：server + agent
+
+```bash
+# server 机（编辑 db / listen_addr / web_addr）
+./siptrace server -config deploy/server.yaml.example
+
+# 采集机（编辑 agent_id / host / server_addr，live 用 iface 或回放用 replay_pcap）
+./siptrace agent -config deploy/agent.yaml.example
+```
+
+agent 启动横幅会打印上报地址与采集来源；server 启动后 Web 默认在
+`http://<server>:8080/`。Ctrl+C / SIGTERM 时：agent 收尾上报未发送增量；
+server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `FinalizeAll` 收尾空闲通话。
+
+## 配置
+
+配置为 YAML，`KnownFields(true)` 严格模式：未知键直接报错，避免拼写错误静默生效。
+`deploy/agent.yaml.example` 与 `deploy/server.yaml.example` 是可直接复制的样例。
+
+### agent（standalone 同格式）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `agent_id` | 必填 | 采集点标识，即落库的 hop 名（standalone 缺省 `local`） |
+| `host` | 机器名 | 主机描述，随上报写入 `agents` 表 |
+| `server_addr` | agent 必填 | server gRPC 地址 `host:port`（standalone 不经过网络，可不填） |
+| `iface` | 空 | live 抓包网卡（与 `replay_pcap` 二选一） |
+| `bpf` | `udp and (port 5060 or (portrange 10000-65535))` | BPF 过滤表达式 |
+| `replay_pcap` | 空 | 回放文件；设置后优先于 live |
+| `ring_dir` | `data/pcap` | 本地 pcap 证据环目录 |
+| `ring_bytes` | `2147483648`（2GB） | 证据环容量 |
+| `batch_ms` | `200` | 信令攒批上报周期（毫秒） |
+| `queue_size` | `4096` | 上报有界队列长度；满则丢批并计数，不阻塞抓包 |
+| `stream_interval_sec` | `5` | RTP 流增量上报周期（秒） |
+
+### server
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `listen_addr` | `:9090` | gRPC 监听地址 |
+| `db` | 必填 | SQLite 路径（WAL） |
+| `web_addr` | `:8080` | Web 监听地址 |
+| `web` | `true` | 是否启用 Web（`false` 只收上报） |
+| `idle_timeout_sec` | `60` | 通话空闲多久后收尾 |
+| `retention_days` | `7` | 通话数据保留天数（pcap 环独立滚动） |
+| `b2bua_window_ms` | `2000` | B2BUA A/B 腿合组时间窗（From/To URI 互换启发式） |
+
+P0 校验：agent 侧 `batch_ms/queue_size/stream_interval_sec/ring_bytes` 必须为正；
+server 侧 `idle_timeout_sec/retention_days/b2bua_window_ms` 必须为正。
+
+## Web UI 与 API
+
+Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
+
+- 通话列表：时间、主叫、被叫、状态、“有问题”过滤（`?problem=1`）。
+- 通话详情：摘要 → hop 链 → 诊断结论（规则/类别/严重度/置信度/文本/证据引用）→
+  媒体腿表（hop/本端/对端/编解码/方向）→ RTP 流表（hop/源/目的/SSRC/包数/丢包/
+  乱序/抖动）。
+- API：
+  - `GET /api/calls?limit=50&problem=1`：通话列表；
+  - `GET /api/calls/{callID}`：`{call, msgs, legs, streams, findings, hops}`，
+    `hops` 为信令/腿/流中出现过的 hop 去重升序数组；
+  - `GET /api/health`：`{"ok":true}`；
+  - `GET /metrics`：Prometheus 文本输出。
+
+## `/metrics` 指标
+
+`/metrics` 挂在 Web 端口（`web_addr`，默认 `:8080`），暴露默认注册表中的全部指标。
+指标均为低基数标签（规格 §9：禁止 Call-ID 类每通话标签）。
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `siptrace_packets_total{kind}` | counter | 包处理计数，`kind` ∈ `sip\|rtp\|other\|dropped_parse` |
+| `siptrace_rule_hits_total{rule_id,severity}` | counter | 规则命中累计（规则 ID × 三级严重度） |
+| `siptrace_active_streams` | gauge | 收尾时点的活跃 RTP 流数 |
+| `siptrace_flush_batch_size` | histogram | 信令攒批入库的批大小分布 |
+| `siptrace_agent_queue_depth` | gauge | agent 上报队列当前深度 |
+| `siptrace_agent_batches_total` | counter | agent 已入队批次总数 |
+| `siptrace_agent_dropped_batches_total` | counter | agent 队列满丢弃批次总数 |
+| `siptrace_agent_send_errors_total` | counter | agent 上报失败（重试耗尽）总数 |
+
+角色与暴露点的关系：
+
+- **server** `/metrics`：管线/规则指标 + `go_*`/`process_*`。独立 server 进程没有本地
+  采集，`siptrace_agent_*` 为 0（指标已注册，可供统一抓取配置）。
+- **standalone** `/metrics`：agent 与 server 同进程，`siptrace_agent_*`、
+  `siptrace_packets_total`、规则命中等均有真实值，单机排障直接可用。
+- **独立 agent**：M3 在 agent 进程内维护上述健康指标（队列深度/丢批/发送错误），
+  但不额外监听 HTTP；独立 agent 的指标端口列入后续里程碑。分裂部署时以 server
+  侧话务指标与 agent 日志为主，standalone 用于验证采集侧指标。
+
+## 规则与诊断（19 条）
+
+规则引擎在通话收尾（空闲超时或进程退出）时同步评估，产出结论并幂等落库：
+结论含 `rule_id / category / severity / confidence / text / evidence`，证据引用统一为
+`{type: pcap|msg|stream|leg, ref, ts}`（`leg` 指向媒体腿数组）。
+
+| 规则 | 类别 | 严重度 | 触发条件 |
+|---|---|---|---|
+| R-SIG-01 | 信令 | 重要 | INVITE 后除 1xx 外无任何消息，对话停在 Trying/Ringing（无最终响应） |
+| R-SIG-02 | 信令 | 重要 | 存在 ≥400 最终响应（401/407 鉴权挑战与 487 正常取消豁免） |
+| R-SIG-03 | 信令 | 提示 | 同一 hop 内同 Call-ID/CSeq/方向/方法的消息出现 ≥2 次（重传；跨 hop 各采一次不算） |
+| R-SIG-04 | 信令 | 提示 | 首 INVITE 到 INVITE 的 2xx 最终响应间隔 >3s |
+| R-SIG-05 | 信令 | 重要 | 180 之后 >30s 无最终响应（1xx 后停滞） |
+| R-MEDIA-01 | 媒体质量 | 重要/严重 | 任一流丢包率 >5%（包数 ≥50 才判；>15% 升为严重） |
+| R-MEDIA-02 | 媒体质量 | 重要 | 任一流最大抖动 >50ms |
+| R-MEDIA-03 | 媒体质量 | 严重 | 某媒体腿只有一个方向有带包流（单向语音） |
+| R-MEDIA-04 | 媒体质量 | 严重 | 已应答且有 SDP 腿，但通话没有任何 RTP 流 |
+| R-MEDIA-05 | 媒体质量 | 重要 | offer/answer 编解码不一致（两侧均非空才判） |
+| R-MEDIA-06 | 媒体质量 | 提示 | RTP 流不触碰任何 SDP 腿端点（未知流） |
+| R-NAT-01 | NAT/SDP | 重要 | offer SDP 会话级地址与承载 INVITE 的实际源 IP 不一致 |
+| R-NAT-02 | NAT/SDP | 重要 | RTP 实际源 IP 不在 SDP 声明端点集合中 |
+| R-NAT-03 | NAT/SDP | 提示 | SDP 腿端点端口为 0（对端拒收媒体） |
+| R-INT-01 | 通话中断 | 严重 | 已应答且对话结束，但没有任何 BYE 请求（异常中断） |
+| R-INT-02 | 通话中断 | 提示 | 记录 BYE 发起方 URI |
+| R-INT-03 | 通话中断 | 重要 | 已应答通话时长不足 2s |
+| R-HOP-01 | 信令 | 重要 | 同一 Call-ID 在 ≥2 个有请求的 hop 出现，但某请求只在部分 hop 被观测（段间丢失/未转发） |
+| R-HOP-02 | 媒体质量 | 严重 | 同一通话的两个信令 hop 之间，某方向 RTP 五元组流在一个 hop 观测到、另一个未观测到（媒体段缺失） |
+
+规则输入按 hop 聚合：同一 hop 的多条视图（如 B2BUA 组内不同 Call-ID）先合并，
+所有跨 hop 判定使用 DISTINCT hop 计数，不依赖切片顺序。R-HOP-01/02 只比较同一
+Call-ID 的视图，避免把 B2BUA 对端腿（另一通话）误判成“缺失”。
+
+## 多 hop 排障读数
+
+1. **hop 链**：详情页标题下方显示 `hop 链：kam1 → fs1`（API `hops` 字段）。它来自
+   该通话全部信令消息、媒体腿与 RTP 流出现过的 hop 去重；链上每个名字是一个
+   `agent_id`。链短于预期通常说明某台 agent 没抓到/没上报。
+2. **逐 hop 对读**：媒体腿表与 RTP 流表首列是 `hop`。同一条腿/流应出现在预期的
+   两个采集点；只在一边出现即段间问题。
+3. **R-HOP-01（信令段）**：文本点名“某请求在 hop A 观测到，hop B 未观测到
+   （段间丢失/未转发）”，证据 `{type:"msg", ref:"hop:A→B"}`，`A→B` 即故障段。
+   典型场景：kamailio 收到 BYE 但未转发到 FS，或 FS 的响应未回到 kamailio。
+4. **R-HOP-02（媒体段）**：文本点名某方向五元组流在 hop A 观测到、hop B 未观测到
+   （媒体段缺失），证据 `{type:"stream", ref:"hop:A→B"}`。典型场景：RTP 从 A 机
+   发出、B 机没收到——A↔B 网络段或路由问题。
+5. **读法**：先看 hop 链是否完整，再看 R-HOP-01/02 的 `hop:A→B` 指向哪一段；结合
+   该 hop 的媒体腿（SDP 协商端点）和流表（包数/丢包/抖动）区分“没协商”“协商了
+   没流”“有流但单向/高丢包”。
+6. **已知局限**：RTP 旁路拓扑中，仅信令的采集点本来就没有媒体，R-HOP-02 可能报
+   严重；R-HOP-01 的请求键为（方法, CSeq 方法），同向多个 re-INVITE 会合并。
+   两者都留待后续按 hop 角色/序号细化。
+
+## 部署（Linux + systemd）
+
+`deploy/` 提供可复制的样例：
+
+```
+deploy/
+├── agent.yaml.example          # agent 配置样例（改 agent_id/host/server_addr）
+├── server.yaml.example         # server 配置样例（改 db/listen_addr/web_addr）
+└── systemd/
+    ├── siptrace-agent.service  # ExecStart ... agent -config /etc/siptrace/agent.yaml
+    └── siptrace-server.service # ExecStart ... server -config /etc/siptrace/server.yaml
+```
+
+约定：配置在 `/etc/siptrace/`，数据在 `/var/lib/siptrace/`（SQLite `sip.db` 与
+`pcap/` 证据环）。两个单元均 `User=siptrace`、`Restart=always`，并用
+`StateDirectory=siptrace` 由 systemd 创建并授权数据目录。
+
+```bash
+# 1) 用户与目录
+sudo useradd --system --home /var/lib/siptrace --shell /usr/sbin/nologin siptrace
+sudo install -d -o siptrace -g siptrace /etc/siptrace /var/lib/siptrace
+
+# 2) 二进制与配置
+sudo install -m 0755 siptrace /usr/local/bin/siptrace
+sudo cp deploy/agent.yaml.example  /etc/siptrace/agent.yaml    # 采集机
+sudo cp deploy/server.yaml.example /etc/siptrace/server.yaml   # server 机
+
+# 3) systemd（按机器选择单元）
+sudo cp deploy/systemd/siptrace-agent.service  /etc/systemd/system/
+sudo cp deploy/systemd/siptrace-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now siptrace-server     # server 机
+sudo systemctl enable --now siptrace-agent      # 每台 kamailio/FS 机
+sudo systemctl status siptrace-agent
+```
+
+- 端口：server gRPC `9090/tcp`（agent → server），Web `8080/tcp`（浏览器）。
+- live 抓包需要 root 或 `CAP_NET_RAW`/`CAP_NET_ADMIN`；样例单元以 `siptrace` 用户运行，
+  生产可按需授予 capability 或用镜像口 + 权限调整。
+- 停机：`systemctl stop` 发送 SIGTERM，agent 收尾上报、server 优雅停 gRPC 后收尾。
+
+## 数据与保留
+
+SQLite（WAL）表：`calls`、`signaling_msgs`、`media_legs`、`rtp_streams`、`events`、
+`diagnoses`；M3 新增 `agents`（采集点心跳）、`rtp_hop_streams`（按 hop 的流增量）、
+`call_groups`（B2BUA 合组），并为消息/腿/流增加 `hop`、为 `calls` 增加 `group_id`。
+迁移一律幂等。
+
+- 通话数据默认保留 7 天（`retention_days`，维护协程每 24h 清理）。
+- pcap 证据环默认 2GB（`ring_bytes`），本地滚动、不上传；历史证据已滚掉时降级为
+  “统计数据 + 信令文本”。
+- 结论与证据幂等落库：重复收尾/重放不会产生重复行（唯一索引 + 先删同键再插）。
+
+## 开发与 CI
+
+```bash
+go build ./...
+go test ./...
+grep -rho "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u | wc -l   # 业务规则 19 条
+```
+
+- 依赖拉取：`GOPROXY=https://goproxy.cn,direct`；纯 Go 依赖，无 CGO（live 抓包文件
+  用 `//go:build linux` 隔离，Windows 只编译不执行 live）。
+- proto 生成物 `internal/ingestpb/*.pb.go` 已入库，日常构建不需要 protoc。重新生成
+  需 `protoc 36.2` 与 `protoc-gen-go@v1.36.12`、`protoc-gen-go-grpc@v1.5.1`：
+  `./scripts/gen-proto.sh`（Windows Git Bash 的 PATH 说明见脚本头注释）。
+- CI（`.github/workflows/ci.yml`）三个作业：
+  - `linux`：安装 libpcap-dev，`arduino/setup-protoc@v3` 固定 protoc 36.2，
+    校验 `gen-proto.sh` 后 `internal/ingestpb` 无 diff，`go build ./...`，
+    `CGO_ENABLED=1 go test -race ./...`；
+  - `windows`：`go build ./...` + `go test ./...`；
+  - `web`：Node 24 `npm ci && npm run build`，校验 `web/dist` 无 diff（产物与源码同步）。
+
+## 里程碑
+
+- M1（完成）：单机 standalone——抓包、SIP/SDP 解析、对话状态机、通话列表/详情、
+  pcap 环、SQLite。
+- M2（完成）：RTP/RTCP 统计、流表、媒体腿关联、17 条规则、诊断上屏、agent 级
+  `/metrics`、live 抓包入口。
+- M3（完成）：agent/server 分离、gRPC 批量上报、跨机关联（含 B2BUA A/B 腿）、
+  按 hop 的出现/缺失定位（R-HOP-01/02，共 19 条规则）、详情页 hop 链、双平台 CI、
+  部署样例。
+- 后续：LLM 诊断层 + LLM Wiki、server 话务指标聚合与拓扑页、性能压测与样本库回归。

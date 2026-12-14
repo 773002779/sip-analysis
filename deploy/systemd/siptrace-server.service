@@ -1,0 +1,12 @@
+[Unit]
+Description=siptrace server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/siptrace server -config /etc/siptrace/server.yaml
+Restart=always
+User=siptrace
+StateDirectory=siptrace
+
+[Install]
+WantedBy=multi-user.target

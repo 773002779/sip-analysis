@@ -1,0 +1,12 @@
+[Unit]
+Description=siptrace agent
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/siptrace agent -config /etc/siptrace/agent.yaml
+Restart=always
+User=siptrace
+StateDirectory=siptrace
+
+[Install]
+WantedBy=multi-user.target
