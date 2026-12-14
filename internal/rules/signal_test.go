@@ -36,6 +36,15 @@ func TestSignalRules(t *testing.T) {
 		{"重传", mkInput(
 			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x"},
 			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x"}), []string{"R-SIG-03"}},
+		// 跨 hop 采集的同一条消息不是重传：hop 不同 → 不报 R-SIG-03
+		{"跨 hop 同消息不算重传", mkInput(
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "h1", Hop: "kam1"},
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "h1", Hop: "fs1"}), nil},
+		// 同一 hop 内重复仍按原语义计重传（3 条 → 2 次重传）
+		{"同 hop 重传仍计数", mkInput(
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "h2", Hop: "kam1"},
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "h2", Hop: "kam1"},
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "h2", Hop: "kam1"}), []string{"R-SIG-03"}},
 		{"建立慢", mkInput(
 			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "r4", Ts: 0},
 			&sip.Message{Status: "200 OK", CSeqMethod: "INVITE", CallID: "r4", Ts: 4000}), []string{"R-SIG-04"}},
@@ -93,6 +102,12 @@ func TestSignalFindingDetails(t *testing.T) {
 			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x"},
 			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x"}),
 			"R-SIG-03", "信令重传 2 次", SeverityInfo, 0.8, []string{"i:0", "i:1"}},
+		// 同 hop 三次出现：仍按出现次数出结论（3 条 → 文本 "3 次"，证据含全部 3 条）
+		{"R-SIG-03 同 hop 三次详情", mkInput(
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x3", Hop: "kam1"},
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x3", Hop: "kam1"},
+			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "x3", Hop: "kam1"}),
+			"R-SIG-03", "信令重传 3 次", SeverityInfo, 0.8, []string{"i:0", "i:1", "i:2"}},
 		{"R-SIG-04 详情", mkInput(
 			&sip.Message{Method: "INVITE", IsRequest: true, CSeqMethod: "INVITE", CallID: "r4", Ts: 0},
 			&sip.Message{Status: "200 OK", CSeqMethod: "INVITE", CallID: "r4", Ts: 4000}),

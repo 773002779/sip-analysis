@@ -2,9 +2,10 @@ package server
 
 // 多 hop 媒体段缺失端到端验收：同一通话 hop-1 在 kam1（kamailio，双向 RTP）
 // 与 fs1（FreeSWITCH，仅正向 RTP）两个采集点被观测。收尾后应：
-//   - 两个 hop 都有信令/媒体腿与流统计；
+//   - 两个 hop 都有信令/媒体腿与流统计（正向流两侧各 10 包；反向流仅 kam1 10 包）；
 //   - 反向流在 kam1 入库、在 fs1 缺失；
-//   - 只报 R-HOP-02（媒体 hop 缺失），不报 R-HOP-01（两 hop 信令齐全）；
+//   - 只报 R-HOP-02（媒体 hop 缺失）；两 hop 信令齐全不报 R-HOP-01；
+//     同一信令在 kam1/fs1 各被采集一次属正常跨 hop 观测，不算重传（不报 R-SIG-03）；
 //   - 单个 Call-ID 自成一组（group_id=hop-1）。
 
 import (
@@ -131,24 +132,38 @@ func TestMultiHopMediaSegmentMissing(t *testing.T) {
 
 	// 反向流（10.0.0.2:20000→10.0.0.1:16384）只在 kam1 侧出现；
 	// 正向流（10.0.0.1:16384→10.0.0.2:20000）两侧都应存在。
-	hasStream := func(hop, srcIP string, srcPort int, dstIP string, dstPort int) bool {
-		for _, s := range streams {
+	findStream := func(hop, srcIP string, srcPort int, dstIP string, dstPort int) *store.StreamRow {
+		for i := range streams {
+			s := &streams[i]
 			if s.Hop == hop && s.SrcIP == srcIP && s.SrcPort == srcPort &&
 				s.DstIP == dstIP && s.DstPort == dstPort {
-				return true
+				return s
 			}
 		}
-		return false
+		return nil
 	}
 	for _, hop := range []string{"kam1", "fs1"} {
-		if !hasStream(hop, "10.0.0.1", 16384, "10.0.0.2", 20000) {
+		s := findStream(hop, "10.0.0.1", 16384, "10.0.0.2", 20000)
+		if s == nil {
 			t.Errorf("hop %s 缺少正向流：%+v", hop, streams)
+			continue
+		}
+		if s.Packets != 10 {
+			t.Errorf("hop %s 正向流包数=%d，应为 10", hop, s.Packets)
 		}
 	}
-	if !hasStream("kam1", "10.0.0.2", 20000, "10.0.0.1", 16384) {
+	rev := findStream("kam1", "10.0.0.2", 20000, "10.0.0.1", 16384)
+	if rev == nil {
 		t.Errorf("kam1 应持久化反向流：%+v", streams)
+	} else {
+		if rev.Packets != 10 {
+			t.Errorf("kam1 反向流包数=%d，应为 10", rev.Packets)
+		}
+		if rev.SSRC != 0x22222222 {
+			t.Errorf("kam1 反向流 SSRC=%#x，应为 0x22222222", rev.SSRC)
+		}
 	}
-	if hasStream("fs1", "10.0.0.2", 20000, "10.0.0.1", 16384) {
+	if findStream("fs1", "10.0.0.2", 20000, "10.0.0.1", 16384) != nil {
 		t.Errorf("fs1 不应出现反向流（镜像样本本就没抓）：%+v", streams)
 	}
 
@@ -160,11 +175,14 @@ func TestMultiHopMediaSegmentMissing(t *testing.T) {
 		if findings[i].RuleID == "R-HOP-01" {
 			t.Fatalf("两 hop 信令齐全不应报 R-HOP-01：%+v", findings[i])
 		}
+		if findings[i].RuleID == "R-SIG-03" {
+			t.Fatalf("同一信令被两个 hop 各自采集不是重传，不应报 R-SIG-03：%+v", findings[i])
+		}
 	}
 	if hop02 == nil {
 		t.Fatalf("应报 R-HOP-02：%+v", findings)
 	}
-	if !strings.Contains(hop02.Text, "kam1") || !strings.Contains(hop02.Text, "fs1") {
+	if !strings.Contains(hop02.Text, "hop kam1 观测到") || !strings.Contains(hop02.Text, "hop fs1 未观测到") {
 		t.Fatalf("R-HOP-02 文本应点名两端 hop：%s", hop02.Text)
 	}
 }

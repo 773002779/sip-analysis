@@ -406,6 +406,7 @@ func rebuildCall(msgs []store.MsgRow) *dialog.Call {
 		}
 		m.Ts = row.Ts
 		m.SrcIP = row.SrcIP
+		m.Hop = row.Hop
 		tr.FeedAt(m, time.UnixMilli(row.Ts))
 	}
 	if c := tr.CallByID(sorted[0].CallID); c != nil {
