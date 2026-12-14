@@ -1,0 +1,76 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func writeTemp(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLoadAgentDefaultsAndOverride(t *testing.T) {
+	cfg, err := LoadAgent(writeTemp(t, "agent_id: kam1\nserver_addr: 10.0.0.5:9090\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentID != "kam1" || cfg.ServerAddr != "10.0.0.5:9090" {
+		t.Fatalf("cfg=%+v", cfg)
+	}
+	if cfg.BatchMs != 200 || cfg.QueueSize != 4096 || cfg.StreamIntervalSec != 5 {
+		t.Fatalf("默认值=%+v", cfg)
+	}
+	if cfg.BPF == "" || cfg.RingBytes != 2<<30 {
+		t.Fatalf("默认 BPF/环大小=%+v", cfg)
+	}
+}
+
+func TestLoadAgentValidation(t *testing.T) {
+	if _, err := LoadAgent(writeTemp(t, "server_addr: x:9090\n")); err == nil {
+		t.Fatal("缺 agent_id 应报错")
+	}
+	if _, err := LoadAgent(writeTemp(t, "agent_id: a\n")); err == nil {
+		t.Fatal("缺 server_addr 应报错")
+	}
+	if _, err := LoadAgent(writeTemp(t, "agent_id: a\nserver_addr: s:1\nbatch_ms: -1\n")); err == nil {
+		t.Fatal("负数 batch_ms 应报错")
+	}
+}
+
+func TestLoadServerDefaultsAndValidation(t *testing.T) {
+	cfg, err := LoadServer(writeTemp(t, "db: /var/lib/siptrace/sip.db\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ListenAddr != ":9090" || cfg.WebAddr != ":8080" || !cfg.WebEnabled() {
+		t.Fatalf("默认值=%+v", cfg)
+	}
+	if cfg.IdleTimeoutSec != 60 || cfg.RetentionDays != 7 || cfg.B2BUAWindowMs != 2000 {
+		t.Fatalf("默认值=%+v", cfg)
+	}
+	if _, err := LoadServer(writeTemp(t, "")); err == nil {
+		t.Fatal("缺 db 应报错")
+	}
+}
+
+func TestServerWebDisabled(t *testing.T) {
+	cfg, err := LoadServer(writeTemp(t, "db: /var/lib/siptrace/sip.db\nweb: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WebEnabled() {
+		t.Fatalf("显式 web: false 应关闭 Web，cfg=%+v", cfg)
+	}
+}
+
+func TestUnknownFieldsRejected(t *testing.T) {
+	if _, err := LoadAgent(writeTemp(t, "agent_id: a\nserver_addr: s:1\nunknown_key: 1\n")); err == nil {
+		t.Fatal("未知字段应报错（防拼写错误静默生效）")
+	}
+}
