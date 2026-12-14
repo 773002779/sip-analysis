@@ -359,7 +359,8 @@ rm -rf /opt/siptrace/data
 
 历史数据：`/opt/siptrace/data/sip.db`（WAL 模式，另有 `-wal/-shm`）；证据环在
 `/opt/siptrace/data/pcap/<agent>/`，默认 2 GiB 滚动。server 按 `retention_days`
-（实验室 7 天）定期清理。
+（实验室 7 天）定期清理。首轮/第二轮验证的库分别归档在
+`/opt/siptrace/data-firstrun` 与 `/opt/siptrace/data-secondrun`，便于对照修复前后。
 
 ## 附：本轮验证日志
 
