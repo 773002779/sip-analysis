@@ -1,6 +1,7 @@
 // Package correlate 把同一逻辑通话的各 hop 观测（FreeSWITCH B2BUA 的 A/B 腿
 // 使用不同 Call-ID）归并成组。默认按 Call-ID 各自成组；B2BUA 启发式：
-// From/To URI 互换 + 起始时间差 ≤ 窗口 + 两端点观测于不同 hop。
+// From/To URI 互换 + 起始时间差 ≤ 窗口 + 互为唯一互换伙伴（不要求观测 hop
+// 不同，见 Groups 的规则说明）。
 package correlate
 
 import "sort"
@@ -48,6 +49,18 @@ func Groups(calls []Summary, windowMs int64) []Group {
 			parent[rb] = ra
 		}
 	}
+	// B2BUA 配对采用“互为唯一伙伴”（mutual unique）规则：
+	//
+	//   a、b 的 From/To 互换，起始时间差 ≤ 窗口；
+	//   a 在窗口内的互换候选只有 b，且 b 的互换候选只有 a。
+	//
+	// 不再要求两端观测于不同 hop：canonical 部署里 FreeSWITCH 只有一台 agent，
+	// A-leg 与 B-leg 都落在同一个 hop；旧的 sameHop 排除会让 B2BUA 永远分不了组。
+	// 代价是同一 hop 上“恰好只有一对互换 Call-ID”的重试/双向镜像抓包会被误并；
+	// 用“唯一伙伴”约束把多候选歧义（如并发呼叫中的多组互换）直接排除，避免
+	// 把无关通话串成一个大组。组内并查集保留传递/合并语义：多对互斥伙伴与既有
+	// 组映射会在上层继续合并成等价类。
+	cands := make(map[string][]string, len(sorted))
 	for i := 0; i < len(sorted); i++ {
 		for j := i + 1; j < len(sorted); j++ {
 			a, b := sorted[i], sorted[j]
@@ -60,10 +73,19 @@ func Groups(calls []Summary, windowMs int64) []Group {
 			if b.StartedAt-a.StartedAt > windowMs {
 				break // 已按时间排序，后续更远
 			}
-			if sameHop(a.Hops, b.Hops) {
-				continue // 同一 hop 的互换对多为重试/双向镜像，不并按 B2BUA
-			}
-			union(a.CallID, b.CallID)
+			cands[a.CallID] = append(cands[a.CallID], b.CallID)
+			cands[b.CallID] = append(cands[b.CallID], a.CallID)
+		}
+	}
+	for i := 0; i < len(sorted); i++ {
+		a := sorted[i]
+		as := cands[a.CallID]
+		if len(as) != 1 {
+			continue // 有多个互换候选：无法确定 B2BUA 对端，保守不并
+		}
+		b := as[0]
+		if bs := cands[b]; len(bs) == 1 && bs[0] == a.CallID {
+			union(a.CallID, b)
 		}
 	}
 	members := map[string][]Summary{}
@@ -84,17 +106,4 @@ func Groups(calls []Summary, windowMs int64) []Group {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GroupID < out[j].GroupID })
 	return out
-}
-
-func sameHop(a, b []string) bool {
-	set := map[string]bool{}
-	for _, h := range a {
-		set[h] = true
-	}
-	for _, h := range b {
-		if set[h] {
-			return true
-		}
-	}
-	return false
 }

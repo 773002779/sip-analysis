@@ -20,7 +20,7 @@ func TestGroupsB2BUASwap(t *testing.T) {
 	}
 }
 
-func TestGroupsWindowAndSameHop(t *testing.T) {
+func TestGroupsWindowAndSameHopRule(t *testing.T) {
 	// 超出时间窗不合并
 	if gs := Groups([]Summary{
 		{CallID: "a", From: "sip:1@a", To: "sip:2@b", StartedAt: 1000, Hops: []string{"k"}},
@@ -28,12 +28,21 @@ func TestGroupsWindowAndSameHop(t *testing.T) {
 	}, 2000); len(gs) != 2 {
 		t.Fatalf("超窗不应合并：%+v", gs)
 	}
-	// 同一 hop 上出现互换对（重试/镜像抓包）不合并
+	// 同一 hop 上出现互换对且互为唯一伙伴：canonical 部署（FS 一台 agent 同时
+	// 观测 A/B 腿）必须能合组，旧的 sameHop 排除已放宽。
 	if gs := Groups([]Summary{
 		{CallID: "a", From: "sip:1@a", To: "sip:2@b", StartedAt: 1000, Hops: []string{"k"}},
 		{CallID: "b", From: "sip:2@b", To: "sip:1@a", StartedAt: 1100, Hops: []string{"k"}},
-	}, 2000); len(gs) != 2 {
-		t.Fatalf("同 hop 不应合并：%+v", gs)
+	}, 2000); len(gs) != 1 {
+		t.Fatalf("同一 hop 且互为唯一伙伴应合并：%+v", gs)
+	}
+	// 多个竞争互换候选（a 同时可配 b/c）：不满足唯一伙伴，保守不并。
+	if gs := Groups([]Summary{
+		{CallID: "a", From: "sip:1@a", To: "sip:2@b", StartedAt: 1000, Hops: []string{"k"}},
+		{CallID: "b", From: "sip:2@b", To: "sip:1@a", StartedAt: 1100, Hops: []string{"k"}},
+		{CallID: "c", From: "sip:2@b", To: "sip:1@a", StartedAt: 1200, Hops: []string{"k"}},
+	}, 2000); len(gs) != 3 {
+		t.Fatalf("多竞争候选不应合并：%+v", gs)
 	}
 }
 
