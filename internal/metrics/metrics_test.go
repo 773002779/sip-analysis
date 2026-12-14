@@ -94,3 +94,46 @@ func TestSetActiveStreams(t *testing.T) {
 		t.Errorf("活跃流 gauge 未见: %s", out)
 	}
 }
+
+// counterValue 经默认注册表读取无标签计数器当前值，取文本包含性之外的数值断言。
+// 不使用 prometheus/testutil：它会给 go.mod 引入新的间接依赖（kylelemons/godebug）。
+func counterValue(t *testing.T, name string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		ms := mf.GetMetric()
+		if len(ms) != 1 {
+			t.Fatalf("%s 应恰有 1 个序列，got %d", name, len(ms))
+		}
+		return ms[0].GetCounter().GetValue()
+	}
+	t.Fatalf("缺少指标 %s", name)
+	return 0
+}
+
+// TestAgentCountersIncrement 断言三个 agent 计数 helper 真的把计数器 +1
+// （TestAgentMetrics 只验证指标名出现，不验证数值）。
+func TestAgentCountersIncrement(t *testing.T) {
+	cases := []struct {
+		name string
+		inc  func()
+	}{
+		{"siptrace_agent_batches_total", IncAgentBatches},
+		{"siptrace_agent_dropped_batches_total", IncAgentDroppedBatches},
+		{"siptrace_agent_send_errors_total", IncAgentSendErrors},
+	}
+	for _, tc := range cases {
+		before := counterValue(t, tc.name)
+		tc.inc()
+		after := counterValue(t, tc.name)
+		if after != before+1 {
+			t.Errorf("%s 应 +1：before=%v after=%v", tc.name, before, after)
+		}
+	}
+}

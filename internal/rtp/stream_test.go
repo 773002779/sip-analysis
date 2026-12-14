@@ -107,3 +107,43 @@ func TestTableJitterPerturbed(t *testing.T) {
 		t.Errorf("迟到包后 MaxJitterMs=%v 应 >50", got)
 	}
 }
+
+// TestTableConcurrentFeedDrain 钉住 Feed/Drain 并发契约（agent 抓包 goroutine
+// 与定时 Drain 并发）：不得 panic、不得出现负计数；全部喂入并最终 Drain 后，
+// 累计 Packets 必须恰好等于喂入包数（每包只被一个窗口统计一次）。
+func TestTableConcurrentFeedDrain(t *testing.T) {
+	tb := NewTable()
+	const fed = 500
+	const drains = 200
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		base := time.Now()
+		for i := 0; i < fed; i++ {
+			tb.Feed("10.0.0.1", "10.0.0.2", 16384, 20000,
+				mkHdr(uint16(i), uint32(i)*160), base.Add(time.Duration(i)*20*time.Millisecond))
+		}
+	}()
+
+	check := func(st StreamStats) {
+		t.Helper()
+		if st.Packets <= 0 || st.Lost < 0 || st.Reordered < 0 {
+			t.Fatalf("并发 Drain 观测到非法计数：%+v", st)
+		}
+	}
+	drained := 0
+	for i := 0; i < drains; i++ {
+		for _, st := range tb.Drain() {
+			check(st)
+			drained += st.Packets
+		}
+	}
+	<-done
+	for _, st := range tb.Drain() {
+		check(st)
+		drained += st.Packets
+	}
+	if drained != fed {
+		t.Fatalf("累计 drained=%d，应等于 fed=%d（每包恰好统计一次）", drained, fed)
+	}
+}
