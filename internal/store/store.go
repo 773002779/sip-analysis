@@ -11,6 +11,8 @@ import (
 // MsgRow 是信令消息的入库行。
 type MsgRow struct {
 	CallID    string
+	Hop       string // agent_id；M2 旧路径为空串
+	SrcIP     string
 	Ts        int64 // unix 毫秒
 	Method    string
 	Status    string
@@ -26,6 +28,7 @@ type CallRow struct {
 	StartedAt  int64 // unix 毫秒
 	EndedAt    int64
 	HasProblem bool
+	GroupID    string // 跨机关联组 ID；M2 旧行为空
 }
 
 // CallFilter 是列表过滤条件（v1：时间倒序 + limit）。
@@ -64,12 +67,44 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("迁移: %w", err)
 		}
 	}
+	if _, err := db.Exec(schemaM3SQL); err != nil {
+		return nil, fmt.Errorf("建表M3: %w", err)
+	}
+	for _, m := range migrateM3 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M3: %w", err)
+		}
+	}
+	// 去重索引引用 hop 列，必须在 migrateM3 之后建；旧 M2 行 hop 为 NULL，不参与索引。
+	if _, err := db.Exec(indexM3SQL); err != nil {
+		return nil, fmt.Errorf("建M3索引: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// SaveMsgs 是 M2 兼容入口：以 hop=""、src_ip=NULL 写入（行为与 M2 一致，
+// 仅对完全相同行做静默去重，防止重放导致重复行）。
 func (s *Store) SaveMsgs(rows []MsgRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	legacy := make([]MsgRow, len(rows))
+	copy(legacy, rows)
+	for i := range legacy {
+		legacy[i].Hop = ""
+		legacy[i].SrcIP = "" // 空 SrcIP 在 SaveMsgsHop 内落 NULL
+	}
+	return s.SaveMsgsHop("", legacy)
+}
+
+// SaveMsgsHop 按 hop 写入信令；重试/重发产生的完全重复行被部分唯一索引
+// 静默忽略（真实 SIP 重传的 ts 不同，不会被误去重）。
+func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -78,8 +113,8 @@ func (s *Store) SaveMsgs(rows []MsgRow) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare(
-		"INSERT INTO signaling_msgs(call_id,ts,method,status,is_request,raw) VALUES(?,?,?,?,?,?)")
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO signaling_msgs
+		(call_id,hop,ts,method,status,is_request,raw,src_ip) VALUES(?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -89,11 +124,40 @@ func (s *Store) SaveMsgs(rows []MsgRow) error {
 		if r.IsRequest {
 			ir = 1
 		}
-		if _, err := stmt.Exec(r.CallID, r.Ts, r.Method, r.Status, ir, r.Raw); err != nil {
+		srcIP := any(nil)
+		if r.SrcIP != "" {
+			srcIP = r.SrcIP
+		}
+		if _, err := stmt.Exec(r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw, srcIP); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// ListMsgsByCall 返回通话的全部信令（含 hop/src_ip），按时间与插入顺序排序。
+func (s *Store) ListMsgsByCall(callID string) ([]MsgRow, error) {
+	rows, err := s.db.Query(
+		"SELECT call_id,hop,src_ip,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
+		callID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MsgRow
+	for rows.Next() {
+		var m MsgRow
+		var ir int
+		var hop, srcIP sql.NullString
+		if err := rows.Scan(&m.CallID, &hop, &srcIP, &m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
+			return nil, err
+		}
+		m.Hop = hop.String
+		m.SrcIP = srcIP.String
+		m.IsRequest = ir == 1
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) UpsertCall(c CallRow) error {
@@ -101,17 +165,18 @@ func (s *Store) UpsertCall(c CallRow) error {
 	if c.HasProblem {
 		hp = 1
 	}
-	_, err := s.db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem)
-		VALUES(?,?,?,?,?,?,?)
+	_, err := s.db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id)
+		VALUES(?,?,?,?,?,?,?,?)
 		ON CONFLICT(call_id) DO UPDATE SET state=excluded.state,
 			from_uri=excluded.from_uri, to_uri=excluded.to_uri,
-			ended_at=excluded.ended_at, has_problem=excluded.has_problem`,
-		c.CallID, c.From, c.To, c.State, c.StartedAt, c.EndedAt, hp)
+			ended_at=excluded.ended_at, has_problem=excluded.has_problem,
+			group_id=excluded.group_id`,
+		c.CallID, c.From, c.To, c.State, c.StartedAt, c.EndedAt, hp, c.GroupID)
 	return err
 }
 
 func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
-	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem FROM calls"
+	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id FROM calls"
 	args := []any{}
 	if f.OnlyProblem {
 		q += " WHERE has_problem=1"
@@ -127,10 +192,12 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 	for rows.Next() {
 		var c CallRow
 		var hp int
-		if err := rows.Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp); err != nil {
+		var gid sql.NullString
+		if err := rows.Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid); err != nil {
 			return nil, err
 		}
 		c.HasProblem = hp == 1
+		c.GroupID = gid.String
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -139,15 +206,17 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	var c CallRow
 	var hp int
+	var gid sql.NullString
 	err := s.db.QueryRow(
-		"SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem FROM calls WHERE call_id=?",
-		callID).Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp)
+		"SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id FROM calls WHERE call_id=?",
+		callID).Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid)
 	if err != nil {
 		return c, nil, err
 	}
 	c.HasProblem = hp == 1
+	c.GroupID = gid.String
 	rows, err := s.db.Query(
-		"SELECT ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
+		"SELECT hop,src_ip,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
 		callID)
 	if err != nil {
 		return c, nil, err
@@ -157,10 +226,13 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	for rows.Next() {
 		var m MsgRow
 		var ir int
-		if err := rows.Scan(&m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
+		var hop, srcIP sql.NullString
+		if err := rows.Scan(&hop, &srcIP, &m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
 			return c, nil, err
 		}
 		m.CallID = callID
+		m.Hop = hop.String
+		m.SrcIP = srcIP.String
 		m.IsRequest = ir == 1
 		msgs = append(msgs, m)
 	}
@@ -170,6 +242,7 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 // LegRow 是媒体腿的入库行（展示用编解码，offer/answer 拆分在管道层转换）。
 type LegRow struct {
 	CallID    string
+	Hop       string // agent_id；M2 旧路径为空串
 	LocalEP   string
 	RemoteEP  string
 	Codec     string
@@ -178,18 +251,19 @@ type LegRow struct {
 
 // StreamRow 是 RTP 流统计的入库行。
 type StreamRow struct {
-	CallID      string
+	CallID       string
+	Hop          string // agent_id；M2 旧路径为空串
 	SrcIP, DstIP string
-	SrcPort     int
-	DstPort     int
-	SSRC        int
-	Packets     int
-	Lost        int
-	Reordered   int
-	MaxJitterMs float64
-	AvgJitterMs float64
-	FirstTs     int64 // unix 毫秒
-	LastTs      int64
+	SrcPort      int
+	DstPort      int
+	SSRC         int
+	Packets      int
+	Lost         int
+	Reordered    int
+	MaxJitterMs  float64
+	AvgJitterMs  float64
+	FirstTs      int64 // unix 毫秒
+	LastTs       int64
 }
 
 // EventRow 是时间线事件的入库行。
@@ -211,9 +285,32 @@ type FindingRow struct {
 	Text         string
 	EvidenceJSON string
 	Source       string // "rule"
-	Ts           int64 // unix 毫秒
+	Ts           int64  // unix 毫秒
 }
 
+func (s *Store) ReplaceLegs(callID, hop string, rows []LegRow) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM media_legs WHERE call_id=? AND hop=?", callID, hop); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare("INSERT INTO media_legs(call_id,hop,local_ep,remote_ep,codec,direction) VALUES(?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(callID, hop, r.LocalEP, r.RemoteEP, r.Codec, r.Direction); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SaveLegs 是 M2 兼容入口：以 hop="" 追加写入。
 func (s *Store) SaveLegs(callID string, legs []LegRow) error {
 	if len(legs) == 0 {
 		return nil
@@ -224,19 +321,44 @@ func (s *Store) SaveLegs(callID string, legs []LegRow) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(
-		"INSERT INTO media_legs(call_id,local_ep,remote_ep,codec,direction) VALUES(?,?,?,?,?)")
+		"INSERT INTO media_legs(call_id,hop,local_ep,remote_ep,codec,direction) VALUES(?,?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range legs {
-		if _, err := stmt.Exec(callID, r.LocalEP, r.RemoteEP, r.Codec, r.Direction); err != nil {
+		if _, err := stmt.Exec(callID, "", r.LocalEP, r.RemoteEP, r.Codec, r.Direction); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
+// ReplaceStreams 删除该通话该 hop 的流统计后重插（单事务，幂等收尾）。
+func (s *Store) ReplaceStreams(callID, hop string, rows []StreamRow) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM rtp_streams WHERE call_id=? AND hop=?", callID, hop); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare("INSERT INTO rtp_streams(call_id,hop,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(callID, hop, r.SrcIP, r.DstIP, r.SrcPort, r.DstPort, r.SSRC,
+			r.Packets, r.Lost, r.Reordered, r.MaxJitterMs, r.AvgJitterMs, r.FirstTs, r.LastTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SaveStreams 是 M2 兼容入口：以 hop="" 追加写入。
 func (s *Store) SaveStreams(callID string, rows []StreamRow) error {
 	if len(rows) == 0 {
 		return nil
@@ -247,16 +369,65 @@ func (s *Store) SaveStreams(callID string, rows []StreamRow) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(
-		"INSERT INTO rtp_streams(call_id,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+		"INSERT INTO rtp_streams(call_id,hop,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range rows {
-		if _, err := stmt.Exec(callID, r.SrcIP, r.DstIP, r.SrcPort, r.DstPort, r.SSRC,
+		if _, err := stmt.Exec(callID, "", r.SrcIP, r.DstIP, r.SrcPort, r.DstPort, r.SSRC,
 			r.Packets, r.Lost, r.Reordered, r.MaxJitterMs, r.AvgJitterMs, r.FirstTs, r.LastTs); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+// ReplaceFindings 删除该通话的全部诊断后重插（单事务，幂等）。
+func (s *Store) ReplaceFindings(callID string, rows []FindingRow) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM diagnoses WHERE call_id=?", callID); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare("INSERT INTO diagnoses(call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts) VALUES(?,?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(callID, r.RuleID, r.Category, r.Severity, r.Confidence, r.Text, r.EvidenceJSON, r.Source, r.Ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// PurgeBefore 删除结束时间（无结束则开始时间）早于 cutoff 的通话及其全部关联行。
+func (s *Store) PurgeBefore(cutoffMs int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const cond = `COALESCE(NULLIF(ended_at,0), started_at) < ?`
+	for _, q := range []string{
+		`DELETE FROM signaling_msgs WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+		`DELETE FROM media_legs WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+		`DELETE FROM rtp_streams WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+		`DELETE FROM events WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+		`DELETE FROM diagnoses WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+		`DELETE FROM call_groups WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+	} {
+		if _, err := tx.Exec(q, cutoffMs); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM calls WHERE `+cond, cutoffMs); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -347,7 +518,7 @@ func (s *Store) CallFull(callID string) (CallRow, []MsgRow, []LegRow, []StreamRo
 
 func (s *Store) listLegs(callID string) ([]LegRow, error) {
 	rows, err := s.db.Query(
-		"SELECT call_id,local_ep,remote_ep,codec,direction FROM media_legs WHERE call_id=? ORDER BY id",
+		"SELECT call_id,hop,local_ep,remote_ep,codec,direction FROM media_legs WHERE call_id=? ORDER BY id",
 		callID)
 	if err != nil {
 		return nil, err
@@ -356,9 +527,11 @@ func (s *Store) listLegs(callID string) ([]LegRow, error) {
 	var out []LegRow
 	for rows.Next() {
 		var r LegRow
-		if err := rows.Scan(&r.CallID, &r.LocalEP, &r.RemoteEP, &r.Codec, &r.Direction); err != nil {
+		var hop sql.NullString
+		if err := rows.Scan(&r.CallID, &hop, &r.LocalEP, &r.RemoteEP, &r.Codec, &r.Direction); err != nil {
 			return nil, err
 		}
+		r.Hop = hop.String
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -366,7 +539,7 @@ func (s *Store) listLegs(callID string) ([]LegRow, error) {
 
 func (s *Store) listStreams(callID string) ([]StreamRow, error) {
 	rows, err := s.db.Query(
-		"SELECT call_id,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_streams WHERE call_id=? ORDER BY id",
+		"SELECT call_id,hop,src_ip,dst_ip,src_port,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_streams WHERE call_id=? ORDER BY id",
 		callID)
 	if err != nil {
 		return nil, err
@@ -375,10 +548,12 @@ func (s *Store) listStreams(callID string) ([]StreamRow, error) {
 	var out []StreamRow
 	for rows.Next() {
 		var r StreamRow
-		if err := rows.Scan(&r.CallID, &r.SrcIP, &r.DstIP, &r.SrcPort, &r.DstPort, &r.SSRC,
+		var hop sql.NullString
+		if err := rows.Scan(&r.CallID, &hop, &r.SrcIP, &r.DstIP, &r.SrcPort, &r.DstPort, &r.SSRC,
 			&r.Packets, &r.Lost, &r.Reordered, &r.MaxJitterMs, &r.AvgJitterMs, &r.FirstTs, &r.LastTs); err != nil {
 			return nil, err
 		}
+		r.Hop = hop.String
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -402,4 +577,160 @@ func (s *Store) listFindings(callID string) ([]FindingRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// HopStreamRow 是 agent 上报的跳级 RTP 增量（server 侧累加）。
+type HopStreamRow struct {
+	SrcIP, DstIP     string
+	SrcPort, DstPort int
+	SSRC             uint32
+	Packets, Lost    int
+	Reordered        int
+	MaxJitter        float64
+	AvgJitter        float64
+	FirstTs, LastTs  int64
+}
+
+// AgentRow 是已登记 agent 的元信息。
+type AgentRow struct {
+	AgentID, Host string
+	LastSeen      int64
+}
+
+// UpsertHopStreams 按 (hop,src_ip,src_port,dst_ip,dst_port,ssrc) 累加：
+// 包/丢包/乱序相加，max_jitter 取最大，avg_jitter 按包数加权平均，
+// first_ts 取最早非零，last_ts 取最大。
+func (s *Store) UpsertHopStreams(hop string, rows []HopStreamRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const q = `INSERT INTO rtp_hop_streams(hop,src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
+ packets=packets+excluded.packets,
+ lost=lost+excluded.lost,
+ reordered=reordered+excluded.reordered,
+ max_jitter=MAX(max_jitter,excluded.max_jitter),
+ avg_jitter=CASE WHEN packets+excluded.packets>0
+   THEN (avg_jitter*packets+excluded.avg_jitter*excluded.packets)/(packets+excluded.packets)
+   ELSE excluded.avg_jitter END,
+ first_ts=CASE WHEN first_ts=0 OR (excluded.first_ts>0 AND excluded.first_ts<first_ts) THEN excluded.first_ts ELSE first_ts END,
+ last_ts=MAX(last_ts,excluded.last_ts)`
+	stmt, err := tx.Prepare(q)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range rows {
+		if _, err := stmt.Exec(hop, r.SrcIP, r.SrcPort, r.DstIP, r.DstPort, r.SSRC,
+			r.Packets, r.Lost, r.Reordered, r.MaxJitter, r.AvgJitter, r.FirstTs, r.LastTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListHopStreams 返回某 hop 的全部跳级 RTP 聚合（确定性排序）。
+func (s *Store) ListHopStreams(hop string) ([]HopStreamRow, error) {
+	rows, err := s.db.Query("SELECT src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_hop_streams WHERE hop=? ORDER BY src_ip,src_port,dst_ip,dst_port,ssrc", hop)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []HopStreamRow
+	for rows.Next() {
+		var r HopStreamRow
+		if err := rows.Scan(&r.SrcIP, &r.SrcPort, &r.DstIP, &r.DstPort, &r.SSRC, &r.Packets, &r.Lost,
+			&r.Reordered, &r.MaxJitter, &r.AvgJitter, &r.FirstTs, &r.LastTs); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpsertAgent 登记/更新 agent（host 与 last_seen 均覆盖）。
+func (s *Store) UpsertAgent(agentID, host string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(agent_id,host,last_seen) VALUES(?,?,?)
+ON CONFLICT(agent_id) DO UPDATE SET host=excluded.host, last_seen=excluded.last_seen`, agentID, host, now)
+	return err
+}
+
+// TouchAgent 只刷新 last_seen，不清空已登记的 host。
+func (s *Store) TouchAgent(agentID string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(agent_id,host,last_seen) VALUES(?,?,?)
+ON CONFLICT(agent_id) DO UPDATE SET last_seen=excluded.last_seen`, agentID, "", now)
+	return err
+}
+
+// ListAgents 返回全部 agent，按 agent_id 排序。
+func (s *Store) ListAgents() ([]AgentRow, error) {
+	rows, err := s.db.Query("SELECT agent_id,host,last_seen FROM agents ORDER BY agent_id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentRow
+	for rows.Next() {
+		var a AgentRow
+		if err := rows.Scan(&a.AgentID, &a.Host, &a.LastSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SaveGroups 写 callID → groupID 映射（幂等覆盖）。
+func (s *Store) SaveGroups(pairs map[string]string) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare("INSERT INTO call_groups(call_id,group_id) VALUES(?,?) ON CONFLICT(call_id) DO UPDATE SET group_id=excluded.group_id")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for cid, gid := range pairs {
+		if _, err := stmt.Exec(cid, gid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GroupOf 返回通话所属组 ID 与全部成员；未分组的通话自成一组。
+func (s *Store) GroupOf(callID string) (string, []string, error) {
+	var gid string
+	err := s.db.QueryRow("SELECT group_id FROM call_groups WHERE call_id=?", callID).Scan(&gid)
+	if err == sql.ErrNoRows {
+		return callID, []string{callID}, nil // 未分组的通话自成一组
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	rows, err := s.db.Query("SELECT call_id FROM call_groups WHERE group_id=? ORDER BY call_id", gid)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+	var members []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return "", nil, err
+		}
+		members = append(members, c)
+	}
+	return gid, members, rows.Err()
 }

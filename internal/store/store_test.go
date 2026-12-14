@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -161,6 +162,140 @@ func TestUpdateDiagSummary(t *testing.T) {
 	}
 }
 
+// openTestStore 建临时库（v3 测试用；与 open 同义，保留 brief 命名）。
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	return open(t)
+}
+
+// countRows 执行计数查询并返回第一列整数。
+func countRows(t *testing.T, st *Store, query string) int {
+	t.Helper()
+	var n int
+	if err := st.db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatalf("计数查询失败 %q: %v", query, err)
+	}
+	return n
+}
+
+func TestSaveMsgsHopDedup(t *testing.T) {
+	st := openTestStore(t)
+	rows := []MsgRow{{CallID: "c1", Hop: "kam1", Ts: 100, Method: "INVITE", IsRequest: true, Raw: "INVITE sip:x SIP/2.0\r\n\r\n"}}
+	if err := st.SaveMsgsHop("kam1", rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", rows); err != nil {
+		t.Fatal(err)
+	} // 重试/重发
+	msgs, err := st.ListMsgsByCall("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].Hop != "kam1" {
+		t.Fatalf("去重失败：%+v", msgs)
+	}
+	// 同内容不同时间（真实重传）必须保留
+	rows2 := []MsgRow{{CallID: "c1", Hop: "kam1", Ts: 150, Method: "INVITE", IsRequest: true, Raw: rows[0].Raw}}
+	if err := st.SaveMsgsHop("kam1", rows2); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _ := st.ListMsgsByCall("c1"); len(msgs) != 2 {
+		t.Fatalf("重传应保留，len=%d", len(msgs))
+	}
+}
+
+func TestHopStreamsAccumulate(t *testing.T) {
+	st := openTestStore(t)
+	d1 := []HopStreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7,
+		Packets: 50, Lost: 1, MaxJitter: 4, AvgJitter: 2, FirstTs: 1000, LastTs: 2000}}
+	if err := st.UpsertHopStreams("kam1", d1); err != nil {
+		t.Fatal(err)
+	}
+	d2 := []HopStreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7,
+		Packets: 50, Lost: 2, MaxJitter: 9, AvgJitter: 4, FirstTs: 2000, LastTs: 3000}}
+	if err := st.UpsertHopStreams("kam1", d2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListHopStreams("kam1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("应 1 条，got %d", len(got))
+	}
+	s := got[0]
+	if s.Packets != 100 || s.Lost != 3 || s.MaxJitter != 9 {
+		t.Fatalf("累加错误：%+v", s)
+	}
+	if s.AvgJitter < 2.9 || s.AvgJitter > 3.1 {
+		t.Fatalf("加权均值应约 3，got %v", s.AvgJitter)
+	}
+	if s.FirstTs != 1000 || s.LastTs != 3000 {
+		t.Fatalf("时间窗错误：%+v", s)
+	}
+}
+
+func TestReplaceIsIdempotent(t *testing.T) {
+	st := openTestStore(t)
+	legs := []LegRow{{CallID: "c1", Hop: "kam1", LocalEP: "10.0.0.1:16384", RemoteEP: "10.0.0.2:20000", Codec: "PCMA/8000", Direction: "forward"}}
+	for i := 0; i < 2; i++ {
+		if err := st.ReplaceLegs("c1", "kam1", legs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM media_legs WHERE call_id='c1'"); n != 1 {
+		t.Fatalf("重复收尾应幂等，legs=%d", n)
+	}
+}
+
+func TestGroupsAndAgents(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertAgent("kam1", "kam-host", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TouchAgent("kam1", 456); err != nil {
+		t.Fatal(err)
+	}
+	ags, _ := st.ListAgents()
+	if len(ags) != 1 || ags[0].LastSeen != 456 || ags[0].Host != "kam-host" {
+		t.Fatalf("agents=%+v（TouchAgent 不应清空 host）", ags)
+	}
+	if err := st.SaveGroups(map[string]string{"c1": "c1", "c2": "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	gid, members, err := st.GroupOf("c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gid != "c1" || len(members) != 2 {
+		t.Fatalf("group=%s members=%v", gid, members)
+	}
+	if gid, members, _ = st.GroupOf("c9"); gid != "c9" || len(members) != 1 {
+		t.Fatalf("未分组通话应自成一组：%s %v", gid, members)
+	}
+}
+
+func TestPurgeBefore(t *testing.T) {
+	st := openTestStore(t)
+	st.UpsertCall(CallRow{CallID: "old", StartedAt: 100, EndedAt: 200})
+	st.UpsertCall(CallRow{CallID: "new", StartedAt: 5000, EndedAt: 6000})
+	if err := st.SaveMsgsHop("", []MsgRow{{CallID: "old", Ts: 150, Method: "INVITE"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PurgeBefore(1000); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='old'"); n != 0 {
+		t.Fatal("旧通话未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM signaling_msgs WHERE call_id='old'"); n != 0 {
+		t.Fatal("旧信令未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='new'"); n != 1 {
+		t.Fatal("新通话被误删")
+	}
+}
+
 func TestSchemaMigrationIdempotent(t *testing.T) {
 	// 同一文件二次 Open：第一次建表+迁移，第二次须容忍 duplicate column（幂等）。
 	path := filepath.Join(t.TempDir(), "m.db")
@@ -177,5 +312,82 @@ func TestSchemaMigrationIdempotent(t *testing.T) {
 	// quality_summary 列存在且可写
 	if _, err := s2.db.Exec("UPDATE calls SET quality_summary='?' WHERE 1=0"); err != nil {
 		t.Fatalf("quality_summary 列不存在: %v", err)
+	}
+}
+
+func TestMigrateFromM2DB(t *testing.T) {
+	// 构造一个 M2 时代的库（无 hop/src_ip/group_id 列），再以 v3 Open 打开：
+	// 迁移须成功、旧数据可读且新增列取空值、去重索引不阻挡新写入。
+	path := filepath.Join(t.TempDir(), "m2.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{schemaSQL, schemaM2SQL} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range migrateM2 {
+		if _, err := db.Exec(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem)
+		VALUES('old','sip:a','sip:b','ended',100,200,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO signaling_msgs(call_id,ts,method,status,is_request,raw)
+		VALUES('old',150,'INVITE','',1,'INVITE sip:x SIP/2.0')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO media_legs(call_id,local_ep,remote_ep,codec,direction)
+		VALUES('old','10.0.0.1:1','10.0.0.2:2','PCMA/8000','forward')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("旧 M2 库迁移失败: %v", err)
+	}
+	defer st.Close()
+
+	c, msgs, err := st.CallDetail("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.GroupID != "" || len(msgs) != 1 || msgs[0].Hop != "" || msgs[0].SrcIP != "" {
+		t.Fatalf("旧数据读取不符: call=%+v msgs=%+v", c, msgs)
+	}
+	_, _, legs, _, _, err := st.CallFull("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legs) != 1 || legs[0].Hop != "" {
+		t.Fatalf("旧媒体腿读取不符: %+v", legs)
+	}
+
+	// v3 写入与新索引在迁移后可用
+	if err := st.SaveMsgsHop("kam1", []MsgRow{{CallID: "old", Ts: 300, Method: "BYE", IsRequest: true, Raw: "BYE sip:x SIP/2.0"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", []MsgRow{{CallID: "old", Ts: 300, Method: "BYE", IsRequest: true, Raw: "BYE sip:x SIP/2.0"}}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := st.ListMsgsByCall("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all[1].Hop != "kam1" {
+		t.Fatalf("迁移后写入/去重失败: %+v", all)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "old", GroupID: "g1", StartedAt: 100, EndedAt: 200, State: "ended"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, err := st.CallDetail("old"); err != nil || c.GroupID != "g1" {
+		t.Fatalf("group_id 回写失败: %+v err=%v", c, err)
 	}
 }

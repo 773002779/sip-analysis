@@ -54,3 +54,43 @@ var migrateM2 = []string{
 	`ALTER TABLE calls ADD COLUMN quality_summary TEXT`,
 	`ALTER TABLE calls ADD COLUMN diag_summary TEXT`,
 }
+
+// schemaM3SQL 是 M3 新增表与非 hop 相关索引（幂等）。
+const schemaM3SQL = `
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    host     TEXT,
+    last_seen INTEGER
+);
+CREATE TABLE IF NOT EXISTS rtp_hop_streams (
+    hop TEXT NOT NULL,
+    src_ip TEXT, src_port INTEGER, dst_ip TEXT, dst_port INTEGER,
+    ssrc INTEGER, packets INTEGER, lost INTEGER, reordered INTEGER,
+    max_jitter REAL, avg_jitter REAL, first_ts INTEGER, last_ts INTEGER,
+    PRIMARY KEY(hop, src_ip, src_port, dst_ip, dst_port, ssrc)
+);
+CREATE TABLE IF NOT EXISTS call_groups (
+    call_id  TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_groups_gid ON call_groups(group_id);
+CREATE INDEX IF NOT EXISTS idx_events_call ON events(call_id);
+`
+
+// indexM3SQL 依赖 migrateM3 加出的 hop 列，必须在 ALTER 之后执行。
+// 部分唯一索引（WHERE hop IS NOT NULL）保证 M2 旧行（hop NULL）互不冲突，
+// 同时让 agent 重试/重发的完全相同报文被 INSERT OR IGNORE 静默去重。
+const indexM3SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_msgs_dedup
+    ON signaling_msgs(call_id, hop, ts, is_request, method, status, raw)
+    WHERE hop IS NOT NULL;
+`
+
+// migrateM3 幂等加列（SQLite 无 IF NOT EXISTS 的 ALTER）。
+var migrateM3 = []string{
+	`ALTER TABLE calls ADD COLUMN group_id TEXT`,
+	`ALTER TABLE signaling_msgs ADD COLUMN hop TEXT`,
+	`ALTER TABLE signaling_msgs ADD COLUMN src_ip TEXT`,
+	`ALTER TABLE media_legs ADD COLUMN hop TEXT`,
+	`ALTER TABLE rtp_streams ADD COLUMN hop TEXT`,
+}
