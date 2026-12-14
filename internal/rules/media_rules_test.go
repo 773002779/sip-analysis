@@ -43,13 +43,16 @@ func TestMediaRules(t *testing.T) {
 		{"低丢包不报", Input{Streams: []rtp.StreamStats{{
 			Packets: 100, Lost: 1,
 		}}}, nil},
-		// R-MEDIA-02 高抖动（校准阈值 150ms，见实现注释）
+		// R-MEDIA-02 高抖动（阈值 50ms）
 		{"高抖动", Input{Streams: []rtp.StreamStats{{
 			SrcIP: "a", DstIP: "b", Packets: 100, MaxJitterMs: 200,
 		}}}, []string{"R-MEDIA-02"}},
-		// 计划阈值 50ms 下此值会命中；控制器校准为 150ms 后不命中
-		{"抖动低于校准阈值不报", Input{Streams: []rtp.StreamStats{{
-			Packets: 100, MaxJitterMs: 100,
+		// 50ms 阈值下 60ms 应命中（旧 150ms 校准值下不命中）
+		{"抖动 60ms 超阈值", Input{Streams: []rtp.StreamStats{{
+			Packets: 100, MaxJitterMs: 60,
+		}}}, []string{"R-MEDIA-02"}},
+		{"抖动低于阈值不报", Input{Streams: []rtp.StreamStats{{
+			Packets: 100, MaxJitterMs: 40,
 		}}}, nil},
 		// R-MEDIA-03 单向语音：forward 有带包流，reverse 无
 		{"单向语音", Input{
@@ -68,6 +71,14 @@ func TestMediaRules(t *testing.T) {
 			Call: mkAnsweredInput().Call,
 			Legs: []media.LegRow{{CallID: "c", LocalEP: "a:1", RemoteEP: "b:2"}},
 		}, []string{"R-MEDIA-04"}},
+		// 有任意流（即使端点与腿不精确相等，如 NAT 改写）即视为媒体存在
+		{"有流即非无媒体", Input{
+			Call: mkAnsweredInput().Call,
+			Legs: []media.LegRow{{CallID: "c", LocalEP: "a:1", RemoteEP: "b:2"}},
+			Streams: []rtp.StreamStats{{
+				SrcIP: "9.9.9.9", SrcPort: 9, DstIP: "b", DstPort: 2, Packets: 5,
+			}},
+		}, nil},
 		{"无媒体流未应答不报", Input{
 			Call: mkRingingInput().Call,
 			Legs: []media.LegRow{{CallID: "c", LocalEP: "a:1", RemoteEP: "b:2"}},
@@ -86,10 +97,14 @@ func TestMediaRules(t *testing.T) {
 			Legs: []media.LegRow{{CallID: "c", LocalEP: "a:1", RemoteEP: "b:2",
 				OfferCodec: "PCMA/8000", AnswerCodec: ""}},
 		}, nil},
-		// R-MEDIA-06 未知流：流端点不落在任何腿上
+		// R-MEDIA-06 未知流：流两端都不触碰任何腿端点
 		{"未知流", Input{Streams: []rtp.StreamStats{{
-			SrcIP: "9.9.9.9", SrcPort: 9, DstIP: "b", DstPort: 2, Packets: 5,
+			SrcIP: "9.9.9.9", SrcPort: 9, DstIP: "8.8.8.8", DstPort: 8, Packets: 5,
 		}}, Legs: LegsForUnknown()}, []string{"R-MEDIA-06"}},
+		// NAT 改写流：目的端点仍是腿端点 → 已知（由 R-NAT-02 覆盖，不重复报未知流）
+		{"NAT 流触碰腿端点不报未知", Input{Streams: []rtp.StreamStats{{
+			SrcIP: "9.9.9.9", SrcPort: 9, DstIP: "b", DstPort: 2, Packets: 5,
+		}}, Legs: LegsForUnknown()}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,7 +167,7 @@ func TestMediaFindingDetails(t *testing.T) {
 			[]Evidence{{Type: "leg", Ref: "l:0"}}},
 		{"R-MEDIA-06 详情", Input{
 			Legs:    LegsForUnknown(),
-			Streams: []rtp.StreamStats{{SrcIP: "9.9.9.9", SrcPort: 9, DstIP: "b", DstPort: 2, Packets: 5}},
+			Streams: []rtp.StreamStats{{SrcIP: "9.9.9.9", SrcPort: 9, DstIP: "8.8.8.8", DstPort: 8, Packets: 5}},
 		},
 			"R-MEDIA-06", "未关联到任何通话的 RTP 流", SeverityInfo, 0.6,
 			[]Evidence{{Type: "stream", Ref: "s:0"}}},

@@ -15,8 +15,9 @@ import (
 // 与 Task 8 规格/Finding 注释及 store 测试的 "媒体质量" 对齐）。
 const categoryMedia = "媒体质量"
 
-// jitterThresholdMs 高抖动有效阈值（控制器校准，见 ruleMedia02 注释）。
-const jitterThresholdMs = 150
+// jitterThresholdMs 高抖动有效阈值（计划取 50ms；抖动已在 rtp.Feed 内按
+// 8kHz 时钟把 RTP tick 换算为毫秒，健康流不再虚增）。
+const jitterThresholdMs = 50
 
 func init() {
 	register(Rule{ID: "R-MEDIA-01", Run: ruleMedia01})
@@ -54,11 +55,8 @@ func ruleMedia01(in Input) *Finding {
 }
 
 // ruleMedia02 高抖动：任一流最大抖动超阈值。
-// 阈值校准（控制器决策，替代计划里的 50ms）：rtp.Feed 的抖动实现把 RTP
-// 时间戳间隔当毫秒与到达间隔毫秒直比（8kHz 编码 1 tick=0.125ms），完美网络
-// 也会虚增 ~7/8×包间隔（20ms 包间隔下约 17.5ms），50ms 阈值会误报健康
-// 8kHz 流；M2 取 150ms 有效阈值规避误报。根本修复（Feed 内按时钟频率换算）
-// 另行处理，届时回调本阈值。
+// 抖动已在 rtp.Feed 内按 8kHz 时钟换算为毫秒（tick/8），完美网络不再虚增；
+// 阈值取计划值 50ms。时钟频率目前硬编码 8kHz，后续应由 codec/PT 推导。
 func ruleMedia02(in Input) *Finding {
 	for i, s := range in.Streams {
 		if s.MaxJitterMs <= jitterThresholdMs {
@@ -110,7 +108,9 @@ func ruleMedia03(in Input) *Finding {
 	return nil
 }
 
-// ruleMedia04 无媒体流：对话已应答且 SDP 有腿，但没有一条流落在任何腿端点上。
+// ruleMedia04 无媒体流：对话已应答且 SDP 有腿，但通话没有任何 RTP 流。
+// 只要流存在即视为媒体已建立——包括 NAT 改写源地址、由 media.Match 接收端
+// 回退归属到本通话的流，不要求端点与腿精确相等（NAT 改写流同样算媒体存在）。
 // M2 限制：只认 State==StateAnswered；曾应答后挂断（StateEnded）暂不覆盖。
 func ruleMedia04(in Input) *Finding {
 	if in.Call == nil || in.Call.State != dialog.StateAnswered {
@@ -119,10 +119,8 @@ func ruleMedia04(in Input) *Finding {
 	if len(in.Legs) == 0 {
 		return nil
 	}
-	for _, s := range in.Streams {
-		if streamMatchesAnyLeg(s, in.Legs) {
-			return nil // 有流落在腿上：媒体已建立
-		}
+	if len(in.Streams) > 0 {
+		return nil // 通话已有媒体流（含 NAT 改写流）：媒体存在
 	}
 	return &Finding{
 		RuleID: "R-MEDIA-04", Category: categoryMedia,
@@ -149,16 +147,17 @@ func ruleMedia05(in Input) *Finding {
 	return nil
 }
 
-// ruleMedia06 未知流：流的端点元组不落在任何腿上。流水线 Match 对未知流以
-// CallID="" 落库标记，但规则 Input 不携带该标记——以端点对腿的覆盖关系判定
-// （src,dst ∉ {LocalEP→RemoteEP, RemoteEP→LocalEP} 即未知）。无腿时不判：
-// 无 SDP 参照无从匹配（且规则输入里的流本就经腿归属而来）。
+// ruleMedia06 未知流：流的两端都不触碰任何腿端点（src/dst ∉ 腿的
+// LocalEP/RemoteEP 集合）即未知。与 media.Match 的接收端回退对齐——流
+// 只需 src 或 dst 等于腿端点之一便视为已知，避免 NAT 改写 RTP 在 R-NAT-02
+// 之外再重复报未知流。无腿时不判：无 SDP 参照无从匹配。
+// M2 规则输入只含归属到本通话的流；真正全局未知流需 M3 的全局视图。
 func ruleMedia06(in Input) *Finding {
 	if len(in.Legs) == 0 {
 		return nil
 	}
 	for si, s := range in.Streams {
-		if streamMatchesAnyLeg(s, in.Legs) {
+		if streamTouchesAnyLeg(s, in.Legs) {
 			continue
 		}
 		return &Finding{
@@ -171,12 +170,15 @@ func ruleMedia06(in Input) *Finding {
 	return nil
 }
 
-// streamMatchesAnyLeg 流端点是否落在任一腿的 forward 或 reverse 方向上。
-func streamMatchesAnyLeg(s rtp.StreamStats, legs []media.LegRow) bool {
+// streamTouchesAnyLeg 流端点是否触碰任一腿端点：src 或 dst 等于腿的
+// LocalEP/RemoteEP 之一即视为已知（与 Match 回退判定同口径）。
+func streamTouchesAnyLeg(s rtp.StreamStats, legs []media.LegRow) bool {
 	src, dst := epOf(s)
 	for _, l := range legs {
-		if (src == l.LocalEP && dst == l.RemoteEP) || (src == l.RemoteEP && dst == l.LocalEP) {
-			return true
+		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
+			if ep != "" && (src == ep || dst == ep) {
+				return true
+			}
 		}
 	}
 	return false

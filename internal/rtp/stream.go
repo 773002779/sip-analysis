@@ -73,11 +73,13 @@ func (t *Table) Feed(srcIP, dstIP string, srcPort, dstPort int, h *Header, ts ti
 			}
 		}
 	}
-	// RFC3550 抖动：D(i) = (到达间隔) - (RTP 时间戳间隔)
+	// RFC3550 抖动：D(i) = (到达间隔 ms) - (RTP 时间戳间隔换算 ms)。
+	// M2 假定 8kHz 时钟（PCMA/PCMU：1 tick = 0.125ms，故 tick/8 = ms）；
+	// 时钟频率后续应由 codec/PT 推导，不能对所有编码都按 8kHz 处理。
 	if s.stats.Packets > 1 {
 		arrivalDelta := ts.Sub(s.lastArr).Milliseconds()
-		rtpDelta := int32(h.Timestamp - s.lastRtpTs) // 8kHz 时假定 1ms/单位：PCMA/8000
-		d := float64(arrivalDelta) - float64(rtpDelta)
+		rtpDelta := int32(h.Timestamp - s.lastRtpTs)
+		d := float64(arrivalDelta) - float64(rtpDelta)/8
 		s.jitter = s.jitter + (math.Abs(d)-s.jitter)/16
 		s.jitterN++
 		if s.jitter > s.stats.MaxJitterMs {

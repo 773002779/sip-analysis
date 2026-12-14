@@ -3,6 +3,7 @@ package media
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 
 	"siptrace/internal/rtp"
@@ -82,25 +83,65 @@ func (r *Registry) LegsOf(callID string) []LegRow {
 	return []LegRow{row}
 }
 
-// Match 把流表统计归属到腿（五元组端点匹配），未知流返回 CallID 为空的行。
+// Match 把流表统计归属到腿，返回每条流的关联行（含方向）。
+// 先按五元组端点精确匹配（forward: offer→answer，reverse: answer→offer）；
+// 精确匹配失败后回退到"接收端端点"归属：NAT 改写源地址后源端点不再等于
+// 协商端点，但目的端点仍是腿的接收端——dst==answer 端点记 forward，
+// dst==offer 端点记 reverse。这样 NAT 流不再被误判为未知流（R-NAT-02 因此
+// 端到端可达，R-MEDIA-04 不再假报"无媒体"）。流的观测端点保持为 src/dst。
+// 腿按 Call-ID 排序遍历，多个腿可匹配时取首个，结果不依赖 map 顺序。
 func (r *Registry) Match(stats []rtp.StreamStats) []LegRow {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	callIDs := make([]string, 0, len(r.legs))
+	for id := range r.legs {
+		callIDs = append(callIDs, id)
+	}
+	sort.Strings(callIDs)
+
 	out := make([]LegRow, 0, len(stats))
 	for _, s := range stats {
 		src := fmt.Sprintf("%s:%d", s.SrcIP, s.SrcPort)
 		dst := fmt.Sprintf("%s:%d", s.DstIP, s.DstPort)
 		row := LegRow{LocalEP: src, RemoteEP: dst, Direction: "forward"}
-		for _, l := range r.legs {
-			if l.endpoint[1] == "" { continue } // 未完成 offer/answer 的腿不归属流
+		matched := false
+		// 第一轮：精确五元组端点对。
+		for _, id := range callIDs {
+			l := r.legs[id]
+			if l.endpoint[1] == "" {
+				continue // 未完成 offer/answer 的腿不归属流
+			}
 			if src == l.endpoint[0] && dst == l.endpoint[1] {
 				l.fill(&row)
+				matched = true
 				break
 			}
 			if src == l.endpoint[1] && dst == l.endpoint[0] {
 				l.fill(&row)
 				row.Direction = "reverse"
+				matched = true
 				break
+			}
+		}
+		// 第二轮：接收端端点回退（NAT 改写源地址等场景）。
+		if !matched {
+			for _, id := range callIDs {
+				l := r.legs[id]
+				if l.endpoint[1] == "" {
+					continue
+				}
+				if dst == l.endpoint[1] { // 收到发往 answer 端点的流 → forward
+					l.fill(&row)
+					row.Direction = "forward"
+					matched = true
+					break
+				}
+				if dst == l.endpoint[0] { // 收到发往 offer 端点的流 → reverse
+					l.fill(&row)
+					row.Direction = "reverse"
+					matched = true
+					break
+				}
 			}
 		}
 		out = append(out, row)

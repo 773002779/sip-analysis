@@ -52,12 +52,33 @@ func TestMatchStreamsToLegs(t *testing.T) {
 	r.OnSDP("c1", offerSDP(t, "10.0.0.2", 20000), 2000)
 	out := r.Match([]rtp.StreamStats{
 		{SrcIP: "10.0.0.1", SrcPort: 16384, DstIP: "10.0.0.2", DstPort: 20000, SSRC: 1, Packets: 100},
+		// NAT 改写源地址后的正向流：接收端点是 answer 端点 → 回退归属 forward。
 		{SrcIP: "10.9.9.9", SrcPort: 9, DstIP: "10.0.0.2", DstPort: 20000, SSRC: 2, Packets: 5},
+		// 真正未知：接收端点不落在任何腿端点上 → CallID 为空。
+		{SrcIP: "10.9.9.9", SrcPort: 9, DstIP: "10.9.9.8", DstPort: 9999, SSRC: 3, Packets: 5},
 	})
-	// 返回 LegRow 列表：腿内流有 CallID，未知流 CallID 为空
-	if out[0].CallID != "c1" { t.Errorf("out[0].CallID=%q", out[0].CallID) }
-	if out[0].Codec != "PCMA/8000" { t.Errorf("out[0].Codec=%q", out[0].Codec) }
-	if out[1].CallID != "" { t.Errorf("未知流应 CallID 为空，got %q", out[1].CallID) }
+	if len(out) != 3 {
+		t.Fatalf("out 长度=%d 应 3", len(out))
+	}
+	if out[0].CallID != "c1" {
+		t.Errorf("out[0].CallID=%q", out[0].CallID)
+	}
+	if out[0].Codec != "PCMA/8000" {
+		t.Errorf("out[0].Codec=%q", out[0].Codec)
+	}
+	// 回退：接收端点=answer 端点，按正向归属（流端点仍为观测到的 src/dst）。
+	if out[1].CallID != "c1" {
+		t.Errorf("NAT 流应归属 c1，got %q", out[1].CallID)
+	}
+	if out[1].Direction != "forward" {
+		t.Errorf("NAT 流向 answer 端点发送，应为 forward，got %q", out[1].Direction)
+	}
+	if out[1].LocalEP != "10.9.9.9:9" || out[1].RemoteEP != "10.0.0.2:20000" {
+		t.Errorf("NAT 流端点应保持观测值，got (%q,%q)", out[1].LocalEP, out[1].RemoteEP)
+	}
+	if out[2].CallID != "" {
+		t.Errorf("未知流应 CallID 为空，got %q", out[2].CallID)
+	}
 }
 
 func TestOfferAnswerCodecs(t *testing.T) {

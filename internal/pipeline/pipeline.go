@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,16 +143,19 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 		}
 		for callID := range legRows {
 			if err := st.SaveLegs(callID, legRows[callID]); err != nil {
-				// 落库失败与信令批同策略：不中断收尾
+				// 落库失败与信令批同策略：不中断收尾，但记录真实错误。
+				log.Printf("落库媒体腿失败（Call-ID=%s）：%v", callID, err)
 			}
 		}
 		for callID := range streamRows {
 			if err := st.SaveStreams(callID, streamRows[callID]); err != nil {
-				// 同上
+				log.Printf("落库 RTP 流失败（Call-ID=%s）：%v", callID, err)
 			}
 		}
 		if len(unknown) > 0 {
-			st.SaveStreams("", unknown)
+			if err := st.SaveStreams("", unknown); err != nil {
+				log.Printf("落库未知 RTP 流失败（未知流）：%v", err)
+			}
 		}
 		// 规则引擎评估：逐通话构造输入，结论与证据入 diagnoses（Source="rule"），
 		// 并把分级计数摘要回写 calls.diag_summary。
@@ -195,11 +199,11 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 				})
 			}
 			if err := st.SaveFindings(rows); err != nil {
-				// 存储错误沿用流水线宽松策略：丢这一批结论但不中断其余收尾
-				// TODO(M2): 接入结构化日志
-			}
-			if err := st.UpdateDiagSummary(callID, summarizeFindings(findings)); err != nil {
-				// 同上：摘要回写失败不中断收尾
+				// 存储错误沿用流水线宽松策略：丢这一批结论但不中断其余收尾；
+				// 此时不回写摘要——摘要不得声称未入库的结论。
+				log.Printf("落库诊断结论失败（Call-ID=%s）：%v", callID, err)
+			} else if err := st.UpdateDiagSummary(callID, summarizeFindings(findings)); err != nil {
+				log.Printf("回写诊断摘要失败（Call-ID=%s）：%v", callID, err)
 			}
 		}
 	}
@@ -334,7 +338,14 @@ func onSDP(reg *media.Registry, m *sip.Message, pktTs time.Time,
 	if err != nil {
 		return
 	}
-	if _, ok := sdpSeen[m.CallID]; !ok && len(sess.Media) > 0 {
+	_, seen := sdpSeen[m.CallID]
+	// 请求侧（INVITE）SDP 只注册首个：200 之前到达的重传 INVITE 会被
+	// media.Registry.OnSDP 当作 answer，导致腿端点自指、流全部失配并误报
+	// R-MEDIA-04。响应侧（200+SDP）始终注册，作为 answer。
+	if m.IsRequest && seen && len(sess.Media) > 0 {
+		return
+	}
+	if !seen && len(sess.Media) > 0 {
 		sdpSeen[m.CallID] = struct{}{}
 		offerAddr[m.CallID] = sess.ConnAddr
 	}

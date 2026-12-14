@@ -55,3 +55,32 @@ func TestTableJitter(t *testing.T) {
 	ss := tb.Snapshot()
 	if ss[0].MaxJitterMs <= 0 { t.Errorf("MaxJitterMs=%v 应 >0", ss[0].MaxJitterMs) }
 }
+
+// TestTableJitterPerfectStream 钉住单位换算：8kHz 时间戳步进 160 tick（=20ms）
+// 与 20ms 到达间隔完全一致时，抖动必须为 0ms（旧实现把 tick 当 ms 会虚增）。
+func TestTableJitterPerfectStream(t *testing.T) {
+	tb := NewTable()
+	base := time.Now()
+	for i := 0; i < 10; i++ {
+		tb.Feed("a", "b", 1, 2, mkHdr(uint16(i), uint32(i)*160),
+			base.Add(time.Duration(i)*20*time.Millisecond))
+	}
+	if got := tb.Snapshot()[0].MaxJitterMs; got != 0 {
+		t.Errorf("完美 20ms/8kHz 流 MaxJitterMs=%v 应为 0", got)
+	}
+}
+
+// TestTableJitterPerturbed 钉住换算后的一次大迟到：预期 20ms、实际 1000ms，
+// 平滑抖动应超过 50ms（R-MEDIA-02 阈值量级）。
+func TestTableJitterPerturbed(t *testing.T) {
+	tb := NewTable()
+	base := time.Now()
+	for i := 0; i < 5; i++ {
+		tb.Feed("a", "b", 1, 2, mkHdr(uint16(i), uint32(i)*160),
+			base.Add(time.Duration(i)*20*time.Millisecond))
+	}
+	tb.Feed("a", "b", 1, 2, mkHdr(5, 800), base.Add(1080*time.Millisecond))
+	if got := tb.Snapshot()[0].MaxJitterMs; got <= 50 {
+		t.Errorf("迟到包后 MaxJitterMs=%v 应 >50", got)
+	}
+}

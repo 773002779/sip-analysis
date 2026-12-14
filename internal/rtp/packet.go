@@ -36,11 +36,12 @@ func ParseHeader(data []byte) (*Header, error) {
 	return h, nil
 }
 
-// IsRTCP 按 RFC 5761 判定：载荷类型 72-76（含 200-204 标准 RTCP 集合的映射）。
+// IsRTCP 按 RFC 5761 判定：载荷类型 72-78（含 200-206 标准 RTCP 集合，
+// 含 205/206 反馈类型，经 0x7f 掩码后映射到 72-78）。
 func IsRTCP(data []byte) bool {
 	if len(data) < 2 {
 		return false
 	}
 	pt := data[1] & 0x7f
-	return pt >= 72 && pt <= 76
+	return pt >= 72 && pt <= 78
 }

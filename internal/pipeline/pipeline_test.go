@@ -155,6 +155,156 @@ func TestPipelineMediaEndToEnd(t *testing.T) {
 	}
 }
 
+// TestPipelineRetransmittedInviteSdp 回归 F1：200 前到达的重传 INVITE+SDP
+// 不得被媒体注册表当成 answer（否则腿自指、流全部失配、假 R-MEDIA-04）。
+// 期望：腿端点为两个不同协商端点，正反两向流均归属到通话，无 R-MEDIA-04
+//（R-SIG-03 重传提示可同时出现）。
+func TestPipelineRetransmittedInviteSdp(t *testing.T) {
+	pcapPath := filepath.Join(t.TempDir(), "in.pcap")
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	pkts := []testutil.UDPPacket{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 5060, DstPort: 5060, Payload: []byte(inviteWithSdp), Ts: base},
+		// 重传的 INVITE+SDP（200 之前到达）——首个请求 SDP 已被注册，此条必须忽略。
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 5060, DstPort: 5060, Payload: []byte(inviteWithSdp), Ts: base.Add(500 * time.Millisecond)},
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 5060, DstPort: 5060, Payload: []byte(ok200WithSdp), Ts: base.Add(time.Second)},
+		// 正向：caller 媒体端点 → callee 媒体端点
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, Payload: mkRTP(1), Ts: base.Add(1100 * time.Millisecond)},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, Payload: mkRTP(2), Ts: base.Add(1120 * time.Millisecond)},
+		// 反向：callee 媒体端点 → caller 媒体端点
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 20000, DstPort: 16384, Payload: mkRTP(1), Ts: base.Add(1100 * time.Millisecond)},
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 20000, DstPort: 16384, Payload: mkRTP(2), Ts: base.Add(1120 * time.Millisecond)},
+	}
+	if err := testutil.WriteSIPPCAP(pcapPath, pkts); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	f := mustOpen(pcapPath)
+	defer f.Close()
+	h, err := pcapgo.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(context.Background(), h, st, dialog.NewTracker(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, legs, streams, findings, err := st.CallFull("e2e-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legs) != 2 {
+		t.Fatalf("legs=%+v 应含正反两向共 2 条腿行", legs)
+	}
+	// 腿端点必须来自两个不同的协商端点，绝不出现自指（LocalEP==RemoteEP）。
+	want := map[string]bool{
+		"10.0.0.1:16384->10.0.0.2:20000": true,
+		"10.0.0.2:20000->10.0.0.1:16384": true,
+	}
+	for _, l := range legs {
+		if l.LocalEP == l.RemoteEP {
+			t.Fatalf("腿自指：%q == %q", l.LocalEP, l.RemoteEP)
+		}
+		if !want[l.LocalEP+"->"+l.RemoteEP] {
+			t.Fatalf("腿端点=(%q,%q) 不在两个协商端点之间", l.LocalEP, l.RemoteEP)
+		}
+	}
+	if len(streams) != 2 {
+		t.Fatalf("streams=%+v 应含正反两向共 2 条", streams)
+	}
+	for _, s := range streams {
+		if s.Packets <= 0 {
+			t.Errorf("流 %s->%s Packets=%d 应 >0", s.SrcIP, s.DstIP, s.Packets)
+		}
+	}
+	for _, f := range findings {
+		if f.RuleID == "R-MEDIA-04" {
+			t.Fatalf("findings=%+v 不应命中断言无媒体的 R-MEDIA-04（媒体已建立）", findings)
+		}
+	}
+}
+
+// TestPipelineNatRewrittenRtp 回归 F2：NAT 改写的 RTP 源地址（10.9.9.9）
+// 发往协商的 answer 端点（10.0.0.2:20000）时，应由 media.Match 的接收端
+// 回退归属到通话（不再落 CallID=""），从而 R-NAT-02 端到端可达，且因
+// 媒体存在不再误报 R-MEDIA-04。
+func TestPipelineNatRewrittenRtp(t *testing.T) {
+	pcapPath := filepath.Join(t.TempDir(), "in.pcap")
+	base := time.Date(2026, 12, 13, 13, 0, 0, 0, time.UTC)
+	pkts := []testutil.UDPPacket{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 5060, DstPort: 5060, Payload: []byte(inviteWithSdp), Ts: base},
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 5060, DstPort: 5060, Payload: []byte(ok200WithSdp), Ts: base.Add(50 * time.Millisecond)},
+		// 正常正向/反向各一包
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, Payload: mkRTP(1), Ts: base.Add(100 * time.Millisecond)},
+		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 20000, DstPort: 16384, Payload: mkRTP(1), Ts: base.Add(100 * time.Millisecond)},
+		// NAT 改写源地址：发往 answer 端点，源 IP 不在 SDP 声明集内。
+		{SrcIP: "10.9.9.9", DstIP: "10.0.0.2", SrcPort: 5000, DstPort: 20000, Payload: mkRTP(1), Ts: base.Add(120 * time.Millisecond)},
+	}
+	if err := testutil.WriteSIPPCAP(pcapPath, pkts); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	f := mustOpen(pcapPath)
+	defer f.Close()
+	h, err := pcapgo.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(context.Background(), h, st, dialog.NewTracker(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, _, streams, findings, err := st.CallFull("e2e-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// (a) NAT 流应归属到本通话（通过 CallFull 查询到即证明 call_id 非空）。
+	var nat *store.StreamRow
+	for i := range streams {
+		if streams[i].SrcIP == "10.9.9.9" {
+			nat = &streams[i]
+		}
+	}
+	if nat == nil {
+		t.Fatalf("streams=%+v 缺 NAT 改写流（应归属到通话而非 CallID=\"\"）", streams)
+	}
+	if nat.CallID != "e2e-2" {
+		t.Errorf("NAT 流 CallID=%q 应为 e2e-2", nat.CallID)
+	}
+	// (b) R-NAT-02（重要）应命中；(c) 不应假报 R-MEDIA-04。
+	var nat02, media04 bool
+	for _, f := range findings {
+		switch f.RuleID {
+		case "R-NAT-02":
+			nat02 = true
+			if f.Severity != "重要" {
+				t.Errorf("R-NAT-02 Severity=%q 应为 重要", f.Severity)
+			}
+		case "R-MEDIA-04":
+			media04 = true
+		}
+	}
+	if !nat02 {
+		t.Fatalf("findings=%+v 缺 R-NAT-02（NAT 改写源地址）", findings)
+	}
+	if media04 {
+		t.Fatalf("findings=%+v 不应命中断言无媒体的 R-MEDIA-04", findings)
+	}
+}
+
 // 第二路通话（R-SIG-02 用）：无 SDP 的 INVITE + 404，Call-ID 与媒体路分开。
 const invite404 = "INVITE sip:300@10.0.0.2 SIP/2.0\r\n" +
 	"From: <sip:100@10.0.0.1>;tag=c\r\nTo: <sip:300@10.0.0.2>\r\n" +
