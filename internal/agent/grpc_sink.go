@@ -1,0 +1,61 @@
+// Package agent 是采集侧：抓包/回放 → 解析 → 有界队列 → Sink 批量上报。
+package agent
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"siptrace/internal/ingestpb"
+)
+
+// 单批上报的重试参数：共 3 次尝试，失败间隔 200ms、400ms。
+const (
+	sinkAttempts    = 3
+	sinkBaseBackoff = 200 * time.Millisecond
+)
+
+// GRPCSink 把批次发给 server。某批失败时按 200ms→400ms 退避重试（最多 3 次），
+// 仍失败则把错误交给调用方计数——不阻塞抓包主循环，也不丢后续批次。
+type GRPCSink struct {
+	conn *grpc.ClientConn
+	cli  ingestpb.IngestClient
+}
+
+// DialSink 创建到 server 的 gRPC 客户端。grpc.NewClient 惰性建连，
+// 首次 RPC 时才真正拨号（连接错误在 Ingest 中暴露并走重试）。
+func DialSink(addr string) (*GRPCSink, error) {
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("连接 server %s 失败: %w", addr, err)
+	}
+	return &GRPCSink{conn: conn, cli: ingestpb.NewIngestClient(conn)}, nil
+}
+
+// Ingest 上报一个批次；仅在两次尝试之间退避，最后一次失败立即返回，
+// 等待期间响应 ctx 取消（调用方停机时无需等满退避）。
+func (s *GRPCSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
+	var err error
+	backoff := sinkBaseBackoff
+	for attempt := 0; attempt < sinkAttempts; attempt++ {
+		if _, err = s.cli.Send(ctx, b); err == nil {
+			return nil
+		}
+		if attempt == sinkAttempts-1 {
+			break // 最后一次失败：不再退避，直接交给调用方
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+	return fmt.Errorf("上报失败（%d 次重试）: %w", sinkAttempts, err)
+}
+
+// Close 关闭底层连接。
+func (s *GRPCSink) Close() error { return s.conn.Close() }
