@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -36,6 +37,18 @@ func TestEvaluateEmptyInput(t *testing.T) {
 	got := Evaluate(Input{})
 	if len(got) != 0 {
 		t.Errorf("空输入产生 %d 条结论", len(got))
+	}
+}
+
+// TestEvidenceJSONLowercaseKeys 钉住证据 JSON 的规格小写键（type/ref/ts）。
+func TestEvidenceJSONLowercaseKeys(t *testing.T) {
+	b, err := json.Marshal([]Evidence{{Type: "msg", Ref: "i:1", Ts: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"type":"msg","ref":"i:1","ts":1}]`
+	if string(b) != want {
+		t.Errorf("Evidence JSON=%s want %s", b, want)
 	}
 }
 

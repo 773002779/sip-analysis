@@ -14,8 +14,8 @@ function evidenceText(f) {
     const ev = JSON.parse(f.EvidenceJSON)
     if (!Array.isArray(ev) || ev.length === 0) return '—'
     const text = ev
-      .filter(e => e && e.Type && e.Ref)
-      .map(e => `${e.Type}:${e.Ref}`)
+      .filter(e => e && e.type && e.ref)
+      .map(e => `${e.type}:${e.ref}`)
       .join(', ')
     return text || '—'
   } catch {

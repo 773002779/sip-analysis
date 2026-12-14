@@ -27,11 +27,11 @@ type Input struct {
 	StreamIPs    []string          // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
 }
 
-// Evidence 是结论引用的证据片段。
+// Evidence 是结论引用的证据片段（规格统一小写 JSON 键）。
 type Evidence struct {
-	Type string // 如 "msg"/"stream"/"leg"
-	Ref  string // 定位（如消息序号或流标识）
-	Ts   int64  // unix 毫秒
+	Type string `json:"type"` // pcap|msg|stream|leg
+	Ref  string `json:"ref"`  // 定位（如消息序号或流标识）
+	Ts   int64  `json:"ts"`   // unix 毫秒
 }
 
 // Finding 是一条规则结论。

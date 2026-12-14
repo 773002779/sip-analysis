@@ -104,7 +104,7 @@ func TestCallDetailReturnsFindings(t *testing.T) {
 		if err := st.SaveFindings([]store.FindingRow{{
 			CallID: "w1", RuleID: "R-SIG-02", Category: "信令", Severity: "重要",
 			Confidence: 0.95, Text: "呼叫被 404 拒绝",
-			EvidenceJSON: `[{"Type":"msg","Ref":"i:1","Ts":1}]`,
+			EvidenceJSON: `[{"type":"msg","ref":"i:1","ts":1}]`,
 			Source:       "rule", Ts: 1,
 		}}); err != nil {
 			t.Fatal(err)
