@@ -61,8 +61,9 @@ function evidenceText(f) {
     <p v-else>无 RTP 流</p>
     <h3>信令时序</h3>
     <table>
-      <tr><th>方向</th><th>Method/Status</th><th>时间</th></tr>
+      <tr><th>hop</th><th>方向</th><th>Method/Status</th><th>时间</th></tr>
       <tr v-for="(m, i) in data.msgs" :key="i">
+        <td>{{ m.Hop }}</td>
         <td>{{ m.IsRequest ? '→ 请求' : '← 响应' }}</td>
         <td>{{ m.Method || m.Status }}</td>
         <td>{{ new Date(m.Ts).toLocaleTimeString() }}</td>

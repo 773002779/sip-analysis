@@ -8,3 +8,4 @@ web/vite.config.js text eol=lf
 web/package.json text eol=lf
 web/package-lock.json text eol=lf
 web/dist/index.html text eol=lf
+web/dist/** text eol=lf

@@ -147,7 +147,8 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 指标均注册在默认注册表、使用低基数标签（规格 §9：禁止 Call-ID 类每通话标签）。
 暴露点随角色不同：
 
-- **server** `/metrics`（Web 端口 `web_addr`）：通话收尾评估规则时累计
+- **server** `/metrics`（Web 端口 `web_addr`，**仅 `web: true` 时可用**；Web 禁用时
+  server 不监听任何 HTTP 端口，`/metrics` 一并不可用）：通话收尾评估规则时累计
   `siptrace_rule_hits_total`，另有 `go_*`/`process_*`。server 不做本地采集，
   `siptrace_packets_total` 与 `siptrace_agent_*` 为 0（指标已注册，便于统一抓取配置）。
 - **独立 agent** `/metrics`（`metrics_addr`，默认 `:9100`）：采集侧健康指标——
@@ -276,7 +277,11 @@ SQLite（WAL）表：`calls`、`signaling_msgs`、`media_legs`、`rtp_streams`�
 - 通话数据默认保留 7 天（`retention_days`，维护协程每 24h 清理）。
 - pcap 证据环默认 2GB（`ring_bytes`），本地滚动、不上传；历史证据已滚掉时降级为
   “统计数据 + 信令文本”。
-- 结论与证据幂等落库：重复收尾/重放不会产生重复行（唯一索引 + 先删同键再插）。
+- 结论与证据的幂等性分路径说明：**M3 server 收尾路径幂等**——规则结论先删同键
+  再插，信令按部分唯一索引（`hop IS NOT NULL`）去重，重复收尾/agent 重试不会产生
+  重复行；**M2 `replay` 路径仍是追加写入**——同一 pcap 对同一库重复回放，会把
+  `hop=''` 的历史信令/媒体腿/流再追加一遍（无唯一索引约束）。需要干净结果时请
+  换新库或先清理 `data/sip.db`。
 
 ## 开发与 CI
 
@@ -286,8 +291,10 @@ go test ./...
 grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u | wc -l   # 业务规则 19 条
 ```
 
-- 依赖拉取：`GOPROXY=https://goproxy.cn,direct`；纯 Go 依赖，无 CGO（live 抓包文件
-  用 `//go:build linux` 隔离，Windows 只编译不执行 live）。
+- 依赖拉取：`GOPROXY=https://goproxy.cn,direct`。**非 live 构建**（replay/server/
+  agent/standalone 的纯 Go 部分、离线回放、单元测试）只依赖纯 Go 模块、无需 CGO；
+  **live 抓包需要 libpcap + CGO**（`internal/capture/capture_linux.go`，Linux 上用
+  `CGO_ENABLED=1` 构建；Windows 只编译不执行 live 抓包，走 `replay_pcap` 回放）。
 - 构建外部依赖：Go 模块镜像（goproxy.cn）与 npm 镜像（`web/.npmrc` 的
   npmmirror）均为第三方服务；镜像不可用/限流时构建会失败，CI 与离线部署需预置缓存
   或改用可达镜像。
