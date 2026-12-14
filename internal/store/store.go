@@ -423,13 +423,21 @@ func (s *Store) ReplaceFindings(callID string, rows []FindingRow) error {
 }
 
 // PurgeBefore 删除结束时间（无结束则开始时间）早于 cutoff 的通话及其全部关联行。
+//
+// 时间戳为 0/NULL 的通话视为“时间未知”，永不按保留期删除——否则一次迁移
+// 遗留或畸形的时间值会让刚入库的通话被立刻清掉。
+//
+// rtp_hop_streams 不属于任何 call_id，只能按自己的 last_ts 单独裁剪；这里的
+// 裁剪是它唯一的生命周期终点：收尾（ReplaceStreams）不删跳流，因为二次收尾/
+// 重算 R-HOP-02 仍需要这些 hop 级证据。
 func (s *Store) PurgeBefore(cutoffMs int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	const cond = `COALESCE(NULLIF(ended_at,0), started_at) < ?`
+	const cond = `COALESCE(NULLIF(ended_at,0), started_at) > 0
+		AND COALESCE(NULLIF(ended_at,0), started_at) < ?`
 	for _, q := range []string{
 		`DELETE FROM signaling_msgs WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
 		`DELETE FROM media_legs WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
@@ -437,6 +445,7 @@ func (s *Store) PurgeBefore(cutoffMs int64) error {
 		`DELETE FROM events WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
 		`DELETE FROM diagnoses WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
 		`DELETE FROM call_groups WHERE call_id IN (SELECT call_id FROM calls WHERE ` + cond + `)`,
+		`DELETE FROM rtp_hop_streams WHERE last_ts > 0 AND last_ts < ?`,
 	} {
 		if _, err := tx.Exec(q, cutoffMs); err != nil {
 			return err

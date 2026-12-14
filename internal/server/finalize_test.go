@@ -355,6 +355,37 @@ func TestFinalizeMedia04Answered(t *testing.T) {
 	})
 }
 
+// TestFinalizeReadFailurePropagates I1：hop 流统计读取失败必须向上传播，
+// 不得吞成空列表（否则规则会基于虚假“无媒体”产出假的 R-HOP-02/R-MEDIA-04）。
+// 用关闭的库制造读错误，并验证 Sweep 保留脏标记待重试。
+func TestFinalizeReadFailurePropagates(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	msgs := []store.MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true,
+		Raw: inviteFrom("c1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")}}
+	if err := rt.Ingest("kam1", msgs, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	st.Close() // 之后所有读库操作失败
+
+	if _, err := hopStatsOf(st, "kam1"); err == nil {
+		t.Fatal("hopStatsOf 读失败应返回错误，不得吞掉并返回 nil")
+	}
+	if _, err := rt.buildViews("c1"); err == nil {
+		t.Fatal("buildViews 读失败应返回错误")
+	}
+	if err := rt.FinalizeNow("c1"); err == nil {
+		t.Fatal("FinalizeNow 读失败应返回错误")
+	}
+	if err := rt.Sweep(now.Add(61 * time.Second)); err != nil {
+		t.Fatalf("Sweep 应吞掉单通话收尾错误并继续：%v", err)
+	}
+	if got := rt.Dirty(); len(got) != 1 || got[0] != "c1" {
+		t.Fatalf("读失败应保留脏标记待重试：%v", got)
+	}
+}
+
 // TestSweepKeepsDirtyWhenFinalizeFails F7：收尾失败不得从脏表移除，待下轮重试。
 func TestSweepKeepsDirtyWhenFinalizeFails(t *testing.T) {
 	st := openTestStore(t)

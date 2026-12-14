@@ -58,6 +58,8 @@ var migrateM2 = []string{
 // schemaM3SQL 是 M3 新增表与索引（幂等）。
 // idx_msgs_hop_ts 服务收尾引擎按 hop + 时间窗的候选扫描（关联分组）；
 // 引用 migrateM3 加出的 hop 列，故 Open 必须先执行 migrateM3 再执行本 SQL。
+// idx_hop_streams_last 服务保留清理按 last_ts 裁剪 rtp_hop_streams（该表没有
+// call_id，不能随 calls 的删除联带清理）。
 const schemaM3SQL = `
 CREATE TABLE IF NOT EXISTS agents (
     agent_id TEXT PRIMARY KEY,
@@ -78,6 +80,7 @@ CREATE TABLE IF NOT EXISTS call_groups (
 CREATE INDEX IF NOT EXISTS idx_groups_gid ON call_groups(group_id);
 CREATE INDEX IF NOT EXISTS idx_events_call ON events(call_id);
 CREATE INDEX IF NOT EXISTS idx_msgs_hop_ts ON signaling_msgs(hop, ts);
+CREATE INDEX IF NOT EXISTS idx_hop_streams_last ON rtp_hop_streams(last_ts);
 `
 
 // indexM3SQL 依赖 migrateM3 加出的 hop 列，必须在 ALTER 之后执行。

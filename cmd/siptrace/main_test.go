@@ -62,6 +62,31 @@ func TestLoadStandaloneRequiresSource(t *testing.T) {
 	}
 }
 
+// 维护协程启动即执行一次保留清理：短命进程也无需等 24h ticker。
+func TestRunMaintenancePurgesOnStartup(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldTs := time.Now().Add(-10 * 24 * time.Hour).UnixMilli()
+	if err := st.UpsertCall(store.CallRow{CallID: "old", StartedAt: oldTs, EndedAt: oldTs + 1000}); err != nil {
+		t.Fatal(err)
+	}
+	scfg := config.ServerConfig{RetentionDays: 7}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 启动清理后立即因 ctx 取消退出
+	runMaintenance(ctx, server.NewRuntime(st, scfg), st, scfg)
+
+	calls, err := st.ListCalls(store.CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("启动时应清理超过保留期的通话，got %+v", calls)
+	}
+}
+
 // 维护协程的停止必须及时返回且可重复调用（停机路径会 defer + 显式各调一次）。
 func TestStartMaintenanceStops(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))

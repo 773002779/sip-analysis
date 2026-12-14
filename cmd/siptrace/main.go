@@ -131,7 +131,7 @@ func runReplay(pcapPath, dbPath, addr, ringDir string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel() // 兜底
 	err = pipeline.Run(ctx, handle, st, dialog.NewTracker(), ring)
-	cancel() // Run 已返回，取消 ctx 让其 ticker goroutine 退出
+	cancel()                              // Run 已返回，取消 ctx 让其 ticker goroutine 退出
 	if rerr := ring.Close(); err == nil { // 停机时关闭证据环
 		err = rerr
 	}
@@ -409,7 +409,17 @@ func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Stor
 
 // runMaintenance 是 server/standalone 共用的周期维护：每 5s 对空闲通话收尾，
 // 每 24h 按 retention_days 清理历史。ctx 取消即退出。
+// 保留清理在进入循环前先跑一次：短命进程（回放后退出、频繁重启）不会等到
+// 24h ticker，旧数据也能在启动时被裁剪。
 func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig) {
+	purge := func() {
+		cutoff := time.Now().Add(-time.Duration(scfg.RetentionDays) * 24 * time.Hour).UnixMilli()
+		if err := st.PurgeBefore(cutoff); err != nil {
+			log.Printf("保留清理失败: %v", err)
+		}
+	}
+	purge() // 启动即清理一次，与 ticker 行为一致（保留天数不变）
+
 	sweep := time.NewTicker(5 * time.Second)
 	defer sweep.Stop()
 	retention := time.NewTicker(24 * time.Hour)
@@ -423,10 +433,7 @@ func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, sc
 				log.Printf("空闲收尾失败: %v", err)
 			}
 		case <-retention.C:
-			cutoff := time.Now().Add(-time.Duration(scfg.RetentionDays) * 24 * time.Hour).UnixMilli()
-			if err := st.PurgeBefore(cutoff); err != nil {
-				log.Printf("保留清理失败: %v", err)
-			}
+			purge()
 		}
 	}
 }

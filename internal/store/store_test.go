@@ -383,7 +383,16 @@ func TestPurgeBefore(t *testing.T) {
 	st := openTestStore(t)
 	st.UpsertCall(CallRow{CallID: "old", StartedAt: 100, EndedAt: 200})
 	st.UpsertCall(CallRow{CallID: "new", StartedAt: 5000, EndedAt: 6000})
+	// 时间戳缺失/为 0 的通话：时间未知，永不按保留期删除。
+	st.UpsertCall(CallRow{CallID: "zero"})
 	if err := st.SaveMsgsHop("", []MsgRow{{CallID: "old", Ts: 150, Method: "INVITE"}}); err != nil {
+		t.Fatal(err)
+	}
+	// 跳级流聚合按 last_ts 独立裁剪：旧的删、新的留。
+	if err := st.UpsertHopStreams("kam1", []HopStreamRow{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 2, SSRC: 1, Packets: 1, LastTs: 100},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 3, DstPort: 4, SSRC: 2, Packets: 1, LastTs: 5000},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.PurgeBefore(1000); err != nil {
@@ -397,6 +406,15 @@ func TestPurgeBefore(t *testing.T) {
 	}
 	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='new'"); n != 1 {
 		t.Fatal("新通话被误删")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='zero'"); n != 1 {
+		t.Fatal("时间戳为 0 的通话不得被保留期清理删除")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=1"); n != 0 {
+		t.Fatal("旧跳级流未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=3"); n != 1 {
+		t.Fatal("新跳级流被误删")
 	}
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"sort"
 	"time"
@@ -287,7 +288,12 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 			media.RegisterSDP(reg, callID, m, row.Ts, seen, offerAddr)
 		}
 		ruleLegs := reg.LegsOf(callID)
-		hopStats := hopStatsOf(r.st, hop)
+		hopStats, err := hopStatsOf(r.st, hop)
+		if err != nil {
+			// 读库失败不能降级成空流列表：否则 R-HOP-02/R-MEDIA-04 会基于
+			// 虚假的“无媒体”事实产出严重误报。返回错误让 Sweep 保留脏标记重试。
+			return nil, err
+		}
 		matched := reg.Match(hopStats)
 		var mine []rtp.StreamStats
 		var dbLegs []store.LegRow
@@ -457,11 +463,12 @@ func summaryOf(callID string, msgs []store.MsgRow) correlate.Summary {
 		StartedAt: started, Hops: hopsOf(msgs)}
 }
 
-func hopStatsOf(st *store.Store, hop string) []rtp.StreamStats {
+// hopStatsOf 读取某 hop 的跳级流统计。读失败必须返回错误向上传播：
+// 把失败吞成空列表会让规则误判“无媒体”，产出假的 R-HOP-02/R-MEDIA-04。
+func hopStatsOf(st *store.Store, hop string) ([]rtp.StreamStats, error) {
 	rows, err := st.ListHopStreams(hop)
 	if err != nil {
-		log.Printf("读取 hop %s 流统计失败: %v", hop, err)
-		return nil
+		return nil, fmt.Errorf("读取 hop %s 流统计: %w", hop, err)
 	}
 	out := make([]rtp.StreamStats, 0, len(rows))
 	for _, r := range rows {
@@ -469,7 +476,7 @@ func hopStatsOf(st *store.Store, hop string) []rtp.StreamStats {
 			SSRC: r.SSRC, Packets: r.Packets, Lost: r.Lost, Reordered: r.Reordered,
 			MaxJitterMs: r.MaxJitter, AvgJitterMs: r.AvgJitter, FirstTs: r.FirstTs, LastTs: r.LastTs})
 	}
-	return out
+	return out, nil
 }
 
 func toHopViews(views []hopView) []rules.HopView {
