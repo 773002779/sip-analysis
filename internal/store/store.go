@@ -688,7 +688,10 @@ func (s *Store) ListAgents() ([]AgentRow, error) {
 	return out, rows.Err()
 }
 
-// SaveGroups 写 callID → groupID 映射（幂等覆盖）。
+// SaveGroups 写 callID → groupID 映射（幂等覆盖），并在同一事务内把该映射
+// 同步到 calls.group_id：分组可能由收尾引擎在通话收尾之后重算（规范组 ID
+// 变化或新成员加入），不同步会让 ListCalls/CallDetail 残留旧组。
+// 对尚未收尾（calls 行不存在）的成员是 no-op，其自身收尾时会写入正确组 ID。
 func (s *Store) SaveGroups(pairs map[string]string) error {
 	if len(pairs) == 0 {
 		return nil
@@ -703,8 +706,16 @@ func (s *Store) SaveGroups(pairs map[string]string) error {
 		return err
 	}
 	defer stmt.Close()
+	update, err := tx.Prepare("UPDATE calls SET group_id=? WHERE call_id=?")
+	if err != nil {
+		return err
+	}
+	defer update.Close()
 	for cid, gid := range pairs {
 		if _, err := stmt.Exec(cid, gid); err != nil {
+			return err
+		}
+		if _, err := update.Exec(gid, cid); err != nil {
 			return err
 		}
 	}

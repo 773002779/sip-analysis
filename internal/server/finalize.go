@@ -11,7 +11,6 @@ import (
 	"siptrace/internal/media"
 	"siptrace/internal/rtp"
 	"siptrace/internal/rules"
-	"siptrace/internal/sdp"
 	"siptrace/internal/sip"
 	"siptrace/internal/store"
 )
@@ -257,6 +256,7 @@ type hopView struct {
 	call      *dialog.Call
 	ruleLegs  []media.LegRow    // offer/answer 视角（规则用）
 	streams   []rtp.StreamStats // 已归属该通话的流
+	offerAddr string            // 该 hop 首见 SDP（请求或响应）的会话级地址
 	dbLegs    []store.LegRow
 	dbStreams []store.StreamRow
 }
@@ -309,7 +309,7 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 			dbStreams = append(dbStreams, toStreamRow(callID, hop, s))
 		}
 		views = append(views, hopView{hop: hop, call: hc, ruleLegs: ruleLegs,
-			streams: mine, dbLegs: dbLegs, dbStreams: dbStreams})
+			streams: mine, offerAddr: offerAddr[callID], dbLegs: dbLegs, dbStreams: dbStreams})
 	}
 	return views, nil
 }
@@ -324,6 +324,15 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	var allRuleLegs []media.LegRow
 	var allStreams []rtp.StreamStats
 	merged := rebuildCall(msgs)
+	// offer 地址与 pipeline.onSDP 同口径：取首个 SDP（请求或响应）的会话级
+	// 地址。每个 hop 的守卫独立，按确定性 hop 顺序取首个非空值。
+	var offerAddr string
+	for _, v := range views {
+		if v.offerAddr != "" {
+			offerAddr = v.offerAddr
+			break
+		}
+	}
 	for _, v := range views {
 		allRuleLegs = append(allRuleLegs, v.ruleLegs...)
 		allStreams = append(allStreams, v.streams...)
@@ -334,7 +343,7 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		Legs:         allRuleLegs,
 		Streams:      allStreams,
 		Msgs:         merged.Msgs,
-		SDPOfferAddr: firstSDPAddr(msgs),
+		SDPOfferAddr: offerAddr,
 		StreamIPs:    rules.StreamIPs(allStreams),
 		Hops:         groupViews,
 	}
@@ -453,18 +462,6 @@ func hopStatsOf(st *store.Store, hop string) []rtp.StreamStats {
 			MaxJitterMs: r.MaxJitter, AvgJitterMs: r.AvgJitter, FirstTs: r.FirstTs, LastTs: r.LastTs})
 	}
 	return out
-}
-
-func firstSDPAddr(msgs []store.MsgRow) string {
-	for _, m := range msgs {
-		if !m.IsRequest {
-			continue
-		}
-		if sess, err := sdp.FromSIP(m.Raw); err == nil {
-			return sess.ConnAddr
-		}
-	}
-	return ""
 }
 
 func toHopViews(views []hopView) []rules.HopView {

@@ -3,6 +3,7 @@ package server
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,6 +97,95 @@ func TestFinalizeB2BUAGroup(t *testing.T) {
 	}
 	if ca.GroupID != "a1" {
 		t.Fatalf("组 ID 应取组内字典序最小的通话，got %q", ca.GroupID)
+	}
+}
+
+// TestFinalizeSDPOfferAddrFromFirstSDP G2：offer 不在 INVITE、只在 200 OK 时，
+// 收尾的 SDPOfferAddr 必须取“首个 SDP（请求或响应）”，与 pipeline.onSDP 一致。
+func TestFinalizeSDPOfferAddrFromFirstSDP(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	msgs := []store.MsgRow{
+		// INVITE 不带 SDP，信令源 IP 与后续 SDP 声明地址不同。
+		{CallID: "g2", Ts: 100, Method: "INVITE", IsRequest: true, SrcIP: "192.168.1.5",
+			Raw: inviteFrom("g2", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+		// 首个 SDP 在 200 OK 中到达。
+		{CallID: "g2", Ts: 200, Status: "200 OK", SrcIP: "10.0.0.2",
+			Raw: okWithSDP("g2", "10.0.0.2", 20000)},
+	}
+	if err := rt.Ingest("kam1", msgs, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("g2"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, findings, err := st.CallFull("g2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nat *store.FindingRow
+	for i := range findings {
+		if findings[i].RuleID == "R-NAT-01" {
+			nat = &findings[i]
+		}
+	}
+	if nat == nil {
+		t.Fatalf("首个 SDP 在 200 OK 时应以 10.0.0.2 为 offer 地址触发 R-NAT-01：%+v", findings)
+	}
+	if !strings.Contains(nat.Text, "10.0.0.2") {
+		t.Fatalf("R-NAT-01 应引用 200 OK 的 SDP 地址 10.0.0.2，got %q", nat.Text)
+	}
+}
+
+// TestFinalizePerHopSDPGuardsIndependent G3：同一 INVITE+SDP 在 hop A 先被观测，
+// hop B 随后也观测到自己的 INVITE+SDP 与 200+SDP；hop A 的重传不得让 hop B
+// 丢掉 offer——每个 hop 的 SDP 守卫独立。
+func TestFinalizePerHopSDPGuardsIndependent(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	invite := inviteWithSDP("h1", "10.0.0.1", 16384)
+	hopA := []store.MsgRow{
+		{CallID: "h1", Ts: 100, Method: "INVITE", IsRequest: true, Raw: invite},
+		{CallID: "h1", Ts: 150, Method: "INVITE", IsRequest: true, Raw: invite}, // 重传
+	}
+	hopB := []store.MsgRow{
+		{CallID: "h1", Ts: 105, Method: "INVITE", IsRequest: true, Raw: invite},
+		{CallID: "h1", Ts: 200, Status: "200 OK", Raw: okWithSDP("h1", "10.0.0.2", 20000)},
+	}
+	if err := rt.Ingest("kam1", hopA, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Ingest("fs1", hopB, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("h1"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, legs, _, _, err := st.CallFull("h1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byHop := map[string]store.LegRow{}
+	for _, l := range legs {
+		if l.LocalEP == l.RemoteEP {
+			t.Fatalf("hop %s 腿自指：%q == %q", l.Hop, l.LocalEP, l.RemoteEP)
+		}
+		byHop[l.Hop] = l
+	}
+	a, okA := byHop["kam1"]
+	b, okB := byHop["fs1"]
+	if !okA || !okB {
+		t.Fatalf("两个 hop 都应各有腿：%+v", legs)
+	}
+	// A 只观测到请求 SDP，answer 未到：offer 端点正确、answer 为空。
+	if a.LocalEP != "10.0.0.1:16384" || a.RemoteEP != "" {
+		t.Fatalf("hop A 腿=%+v 应为 offer 10.0.0.1:16384 / answer 空", a)
+	}
+	// B 的 INVITE 必须注册为自己的 offer（A 先见不共享守卫），200 为 answer。
+	if b.LocalEP != "10.0.0.1:16384" || b.RemoteEP != "10.0.0.2:20000" {
+		t.Fatalf("hop B 腿=%+v 应为 offer 10.0.0.1:16384 / answer 10.0.0.2:20000", b)
 	}
 }
 

@@ -266,6 +266,55 @@ func TestUpsertCallKeepsGroupOnEmpty(t *testing.T) {
 	}
 }
 
+// TestSaveGroupsUpdatesCallsGroupID G1：SaveGroups 必须在同一事务内同步
+// calls.group_id，组 ID 规范化（a→b）后 ListCalls/CallDetail 不得残留旧组；
+// 为尚未收尾（calls 行不存在）的成员写映射不报错。
+func TestSaveGroupsUpdatesCallsGroupID(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "a", State: "ended", GroupID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "b", State: "ended", GroupID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	// 初始映射 a 为规范组 ID。
+	if err := st.SaveGroups(map[string]string{"a": "a", "b": "a"}); err != nil {
+		t.Fatal(err)
+	}
+	// 规范组 ID 改为 b：calls.group_id 必须跟随 call_groups 一起更新。
+	if err := st.SaveGroups(map[string]string{"a": "b", "b": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls=%d 应 2", len(calls))
+	}
+	for _, c := range calls {
+		if c.GroupID != "b" {
+			t.Fatalf("ListCalls 中 %s 的 GroupID=%q 应为 b（calls.group_id 未同步）", c.CallID, c.GroupID)
+		}
+	}
+	for _, id := range []string{"a", "b"} {
+		c, _, err := st.CallDetail(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.GroupID != "b" {
+			t.Fatalf("CallDetail(%s).GroupID=%q 应为 b", id, c.GroupID)
+		}
+	}
+	// 未收尾成员：写映射是 no-op（不报错、不得凭空生成 calls 行）。
+	if err := st.SaveGroups(map[string]string{"unfinalized": "b"}); err != nil {
+		t.Fatalf("未收尾成员写映射不应报错：%v", err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='unfinalized'"); n != 0 {
+		t.Fatalf("不得为未收尾成员生成 calls 行，got %d", n)
+	}
+}
+
 // TestReplaceClearsLegacyNullHop：hop="" 的替换须同时清掉迁移前 hop 为 NULL 的行，
 // 且重复调用保持幂等（不残留旧行、不增长）。
 func TestReplaceClearsLegacyNullHop(t *testing.T) {
