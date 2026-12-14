@@ -44,18 +44,24 @@ type rulesEngine struct{}
 
 func (rulesEngine) Evaluate(in rules.Input) []rules.Finding { return rules.Evaluate(in) }
 
-// Run 以默认依赖（新 RTP 流表 + 新媒体注册 + 真实规则引擎）驱动整条流水线（薄壳）。
-// ring 可为 nil（测试场景）。
-func Run(ctx context.Context, src gopacket.PacketDataSource,
-	st *store.Store, tr *dialog.Tracker, ring *pcapring.Ring) error {
-	return RunWith(ctx, src, Deps{
+// DefaultDeps 构造默认依赖集合（新 RTP 流表 + 新媒体注册 + 真实规则引擎），
+// 供 cmd 等包外调用方组装 Deps 后走 RunWith（Run 薄壳之外的场景，如 live）。
+func DefaultDeps(st *store.Store, tr *dialog.Tracker, ring *pcapring.Ring) Deps {
+	return Deps{
 		Store:   st,
 		Tracker: tr,
 		Ring:    ring,
 		RTP:     rtp.NewTable(),
 		Media:   media.NewRegistry(),
 		Rules:   rulesEngine{},
-	})
+	}
+}
+
+// Run 以默认依赖（新 RTP 流表 + 新媒体注册 + 真实规则引擎）驱动整条流水线（薄壳）。
+// ring 可为 nil（测试场景）。
+func Run(ctx context.Context, src gopacket.PacketDataSource,
+	st *store.Store, tr *dialog.Tracker, ring *pcapring.Ring) error {
+	return RunWith(ctx, src, DefaultDeps(st, tr, ring))
 }
 
 // RunWith 以给定依赖驱动整条流水线：信令路径（SIP→状态机→攒批入库）
