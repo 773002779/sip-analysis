@@ -3,12 +3,14 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"sync"
 	"time"
 
 	"siptrace/internal/config"
+	"siptrace/internal/ingestpb"
 	"siptrace/internal/store"
 )
 
@@ -93,4 +95,23 @@ func (r *Runtime) AgentSeen(agentID string) time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.agents[agentID]
+}
+
+// LocalSink 是 standalone 模式的直连出口：不经 gRPC，直接进本进程 Runtime。
+// 语义与 gRPC 服务端 Send 一致：按需登记 agent 主机名，hop 取 batch.AgentId。
+type LocalSink struct {
+	rt *Runtime
+}
+
+// NewLocalSink 构造本进程直连出口。返回类型同时满足 agent.Sink 接口。
+func NewLocalSink(rt *Runtime) *LocalSink { return &LocalSink{rt: rt} }
+
+// Ingest 把一个批次直接交给本进程 Runtime：先按需登记 agent，再做幂等落库。
+func (l *LocalSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
+	if b.GetHost() != "" {
+		if err := l.rt.st.UpsertAgent(b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return l.rt.Ingest(b.GetAgentId(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
 }
