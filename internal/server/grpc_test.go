@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
+	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
 )
 
@@ -117,7 +118,7 @@ func TestGRPCSendValidatesAgentID(t *testing.T) {
 	rt := NewRuntime(openTestStore(t), testServerConfig())
 	svc := NewGRPC(rt)
 	cases := map[string]string{
-		"超长":   strings.Repeat("a", maxAgentIDLen+1),
+		"超长":   strings.Repeat("a", config.MaxAgentIDLen+1),
 		"斜杠":   "kam/1",
 		"空格":   "kam 1",
 		"中文":   "采集点",

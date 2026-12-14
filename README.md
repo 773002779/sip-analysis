@@ -279,8 +279,9 @@ SQLite（WAL）表：`calls`、`signaling_msgs`、`media_legs`、`rtp_streams`�
   “统计数据 + 信令文本”。
 - 结论与证据的幂等性分路径说明：**M3 server 收尾路径幂等**——规则结论先删同键
   再插，信令按部分唯一索引（`hop IS NOT NULL`）去重，重复收尾/agent 重试不会产生
-  重复行；**M2 `replay` 路径仍是追加写入**——同一 pcap 对同一库重复回放，会把
-  `hop=''` 的历史信令/媒体腿/流再追加一遍（无唯一索引约束）。需要干净结果时请
+  重复行；**M2 `replay` 路径部分幂等**——信令同样经该唯一索引（`hop=''` 也满足
+  `hop IS NOT NULL`）与 `INSERT OR IGNORE` 去重，重复回放不新增；`media_legs`/
+  `rtp_streams` 仍是追加写入，同一 pcap 重复回放会再次追加。需要干净结果时请
   换新库或先清理 `data/sip.db`。
 
 ## 开发与 CI

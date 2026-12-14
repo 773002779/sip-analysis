@@ -2,10 +2,9 @@ package server
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
 
+	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
 	"siptrace/internal/store"
 )
@@ -19,34 +18,10 @@ type grpcService struct {
 // 服务器以连接的 agent 身份为准，不信任载荷内的任何 hop。
 func NewGRPC(rt *Runtime) ingestpb.IngestServer { return &grpcService{rt: rt} }
 
-// maxAgentIDLen 是 agent_id 的最大字节长度：它同时是落库的 hop 名与 Web 展示
-// 值，限制长度避免畸形客户端写入超长键。
-const maxAgentIDLen = 64
-
-// validateAgentID 校验 agent_id：非空、长度 ≤ 64、字符集 [A-Za-z0-9._-]。
-// 返回中文错误，便于采集侧直接定位配置问题。
-func validateAgentID(id string) error {
-	if id == "" {
-		return errors.New("agent_id 为空")
-	}
-	if len(id) > maxAgentIDLen {
-		return fmt.Errorf("agent_id 过长（%d 字节，最多 %d）", len(id), maxAgentIDLen)
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
-			c == '.' || c == '_' || c == '-' {
-			continue
-		}
-		return fmt.Errorf("agent_id 含非法字符 %q（仅允许字母、数字、'.'、'_'、'-'）", string(c))
-	}
-	return nil
-}
-
 // Send 校验 agent_id、按需登记 agent 主机名，并把批次转换为 store 行后
 // 交给 Runtime.Ingest（同步写 SQLite；M3 规模下可接受）。
 func (g *grpcService) Send(ctx context.Context, b *ingestpb.Batch) (*ingestpb.Ack, error) {
-	if err := validateAgentID(b.GetAgentId()); err != nil {
+	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
 		return nil, err
 	}
 	if b.GetHost() != "" {

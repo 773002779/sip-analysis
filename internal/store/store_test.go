@@ -418,6 +418,50 @@ func TestPurgeBefore(t *testing.T) {
 	}
 }
 
+// TestPurgeBeforeUsesStartedAtWhenEndedMissing：ended_at=0（未挂断/未收尾）
+// 的通话按 started_at 判断保留期；started_at 也为 0 才算时间未知、永不删除。
+func TestPurgeBeforeUsesStartedAtWhenEndedMissing(t *testing.T) {
+	st := openTestStore(t)
+	st.UpsertCall(CallRow{CallID: "open-old", StartedAt: 100})  // EndedAt=0，按 started_at 淘汰
+	st.UpsertCall(CallRow{CallID: "open-new", StartedAt: 5000}) // EndedAt=0，按 started_at 保留
+	if err := st.SaveMsgsHop("", []MsgRow{{CallID: "open-old", Ts: 150, Method: "INVITE"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PurgeBefore(1000); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='open-old'"); n != 0 {
+		t.Fatal("ended_at=0 且 started_at 早于 cutoff 的通话未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM signaling_msgs WHERE call_id='open-old'"); n != 0 {
+		t.Fatal("被清理通话的信令未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='open-new'"); n != 1 {
+		t.Fatal("ended_at=0 但 started_at 晚于 cutoff 的通话被误删")
+	}
+}
+
+// TestPurgeBeforeKeepsHopStreamWithZeroLastTs：last_ts=0 的跳级流时间未知，
+// 必须保留（与通话时间戳为 0 的处理一致）；last_ts 非 0 的旧行仍按 cutoff 删除。
+func TestPurgeBeforeKeepsHopStreamWithZeroLastTs(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertHopStreams("kam1", []HopStreamRow{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 2, SSRC: 1, Packets: 1, LastTs: 0},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 3, DstPort: 4, SSRC: 2, Packets: 1, LastTs: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PurgeBefore(1000); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=1"); n != 1 {
+		t.Fatal("last_ts=0 的跳级流不得被保留期清理删除")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=3"); n != 0 {
+		t.Fatal("last_ts 非 0 的旧跳级流未清理")
+	}
+}
+
 func TestSchemaMigrationIdempotent(t *testing.T) {
 	// 同一文件二次 Open：第一次建表+迁移，第二次须容忍 duplicate column（幂等）。
 	path := filepath.Join(t.TempDir(), "m.db")

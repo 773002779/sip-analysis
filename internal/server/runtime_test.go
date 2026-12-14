@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,5 +80,29 @@ func TestLocalSinkRejectsEmptyAgent(t *testing.T) {
 	rt := NewRuntime(openTestStore(t), testServerConfig())
 	if err := NewLocalSink(rt).Ingest(context.Background(), &ingestpb.Batch{}); err == nil {
 		t.Fatal("空 agent_id 应报错（与 gRPC Send 对齐）")
+	}
+}
+
+// TestLocalSinkValidatesAgentID：直连路径不得绕过 agent_id 校验，否则单机模式
+// 下配置了中文/超长 id 会静默写入畸形 hop（服务器路径则会拒收）。
+func TestLocalSinkValidatesAgentID(t *testing.T) {
+	rt := NewRuntime(openTestStore(t), testServerConfig())
+	sink := NewLocalSink(rt)
+	cases := map[string]string{
+		"中文": "采集点",
+		"超长": strings.Repeat("a", config.MaxAgentIDLen+1),
+		"空格": "kam 1",
+	}
+	for name, id := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := sink.Ingest(context.Background(), &ingestpb.Batch{AgentId: id}); err == nil {
+				t.Fatalf("非法 agent_id %q 应报错", id)
+			} else if !strings.Contains(err.Error(), "agent_id") {
+				t.Fatalf("错误信息应为中文且含 agent_id：%v", err)
+			}
+		})
+	}
+	if err := sink.Ingest(context.Background(), &ingestpb.Batch{AgentId: "local-1"}); err != nil {
+		t.Fatalf("合法 agent_id 不应被拒绝: %v", err)
 	}
 }

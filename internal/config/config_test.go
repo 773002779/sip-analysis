@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,52 @@ func writeTemp(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestValidateAgentID(t *testing.T) {
+	cases := map[string]string{
+		"中文": "采集点",
+		"超长": strings.Repeat("a", MaxAgentIDLen+1),
+		"空格": "kam 1",
+	}
+	for name, id := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateAgentID(id)
+			if err == nil {
+				t.Fatalf("非法 agent_id %q 应报错", id)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "agent_id") {
+				t.Fatalf("错误信息应为中文且含 agent_id：%v", err)
+			}
+			// 整串 id 应出现在错误里，便于直接定位配置；中文应按字符而非乱码单字节展示。
+			if !strings.Contains(msg, id) {
+				t.Fatalf("错误信息应包含完整 id %q：%v", id, err)
+			}
+			if id == "采集点" && !strings.Contains(msg, "'采'") {
+				t.Fatalf("中文非法字符应按 rune 展示，实际：%v", err)
+			}
+		})
+	}
+	if err := ValidateAgentID("FS1.kam_1-a"); err != nil {
+		t.Fatalf("合法 agent_id 不应被拒绝: %v", err)
+	}
+	if err := ValidateAgentID(strings.Repeat("a", MaxAgentIDLen)); err != nil {
+		t.Fatalf("%d 字节 agent_id 应合法: %v", MaxAgentIDLen, err)
+	}
+}
+
+// TestLoadRejectsBadAgentID：配置阶段就拒绝非法 agent_id，避免采集端带着
+// 会被服务器拒收的 id 启动、之后每批静默重试丢弃。
+func TestLoadRejectsBadAgentID(t *testing.T) {
+	bad := "agent_id: 采集点\nserver_addr: s:1\n"
+	if _, err := LoadAgent(writeTemp(t, bad)); err == nil || !strings.Contains(err.Error(), "agent_id") {
+		t.Fatalf("LoadAgent 应拒绝中文 agent_id：%v", err)
+	}
+	if _, err := LoadStandalone(writeTemp(t, "agent_id: 采集点\n")); err == nil ||
+		!strings.Contains(err.Error(), "agent_id") {
+		t.Fatalf("LoadStandalone 应拒绝中文 agent_id：%v", err)
+	}
 }
 
 func TestLoadAgentDefaultsAndOverride(t *testing.T) {

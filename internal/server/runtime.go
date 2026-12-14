@@ -107,10 +107,11 @@ type LocalSink struct {
 func NewLocalSink(rt *Runtime) *LocalSink { return &LocalSink{rt: rt} }
 
 // Ingest 把一个批次直接交给本进程 Runtime：先按需登记 agent，再做幂等落库。
-// 空 agent_id 与 gRPC Send 一样直接拒绝，避免无人认领的 hop 落库。
+// agent_id 与 gRPC Send 走同一套校验（config.ValidateAgentID），非法值直接拒绝，
+// 避免无人认领或畸形 hop 落库。
 func (l *LocalSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
-	if b.GetAgentId() == "" {
-		return errors.New("agent_id 为空")
+	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
+		return err
 	}
 	if b.GetHost() != "" {
 		if err := l.rt.st.UpsertAgent(b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
