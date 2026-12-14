@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+#
+# siptrace 单镜像（server / agent 共用同一二进制）。
+#
+# 构建（在仓库根目录，构建阶段需要联网装 libpcap-dev 和拉 Go 模块）：
+#   docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
+#
+# --network host 是给 apt / go mod download 用的：实验用的 CentOS 7 上
+# Docker 容器默认出网被拦（宿主能出网、容器不能），host 网络可绕过。
+#
+# live 抓包依赖 libpcap（CGO）。运行阶段不装 apt 包，直接从构建阶段
+# 拷 libpcap.so.0.8，镜像在无外网的机器上也能跑。
+
+FROM golang:1.27-bookworm AS build
+
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
+ENV CGO_ENABLED=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libpcap-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# Debian 12 的 libpcap 带 dbus 支持，运行期还依赖 libdbus/libsystemd 等一串
+# 共享库；运行阶段不装 apt，直接把闭包拷进去（不含 glibc/ld-linux）。
+RUN go build -trimpath -ldflags "-s -w" -o /out/siptrace ./cmd/siptrace \
+ && mkdir -p /out/libpcap \
+ && cp -a /usr/lib/x86_64-linux-gnu/libpcap.so* /out/libpcap/ \
+ && for lib in libdbus-1.so.3 libsystemd.so.0 libcap.so.2 \
+              libgcrypt.so.20 liblzma.so.5 libzstd.so.1 liblz4.so.1 libgpg-error.so.0; do \
+        cp -a /usr/lib/x86_64-linux-gnu/${lib}* /out/libpcap/ 2>/dev/null || true; \
+    done
+
+FROM debian:bookworm-slim
+
+COPY --from=build /out/siptrace /usr/local/bin/siptrace
+COPY --from=build /out/libpcap/ /usr/lib/x86_64-linux-gnu/
+COPY deploy/docker/agent-entrypoint.sh /usr/local/bin/agent-entrypoint.sh
+RUN chmod +x /usr/local/bin/agent-entrypoint.sh
+
+# SQLite / 证据环默认落在卷里；compose 把 /var/lib/siptrace 挂到宿主机。
+VOLUME ["/var/lib/siptrace"]
+WORKDIR /var/lib/siptrace
+
+# server 用法：docker run ... siptrace:lab server -config /etc/siptrace/server.yaml
+# agent 用法由 compose 的 entrypoint 覆盖为 agent-entrypoint.sh。
+ENTRYPOINT ["/usr/local/bin/siptrace"]

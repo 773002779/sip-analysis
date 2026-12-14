@@ -1,0 +1,367 @@
+# 05 · siptrace 实验室部署与 F1–F7 验证
+
+本文记录把 siptrace 部署进 `192.168.21.142` 上的 SIP/RTP 实验室、并逐项注入
+F1–F7 故障验证定位能力的过程。部署物全部在仓库 `deploy/docker/` 里，可直接复现。
+
+## 1. 环境
+
+| 项 | 值 |
+|---|---|
+| 宿主机 | CentOS Linux 7.6 (Core)，内核 3.10，2 vCPU / 3.7 GB |
+| Docker | 26.1.4 |
+| Docker Compose | v2.27.1 |
+| 实验室编排 | `/opt/lab/huawu/lab`（`siplab` 项目：kamailio / freeswitch / rtpengine / natsim / ua-a / ua-b） |
+| siptrace 源码 | `/opt/siptrace/src` |
+| siptrace 数据 | `/opt/siptrace/data`（SQLite + pcap 证据环） |
+| siptrace 镜像 | `siptrace:lab`（多阶段构建，server/agent 共用） |
+
+实验室拓扑（详见实验室自带 `docs/01-lab-setup.md`）：
+
+```
+ua-a 172.20.0.101 ─┐
+                   ├─ sig 172.20.0.0/24：kamailio .10 / freeswitch .20 / rtpengine .30 / natsim .50
+natsim .50 ────────┘
+                   └─ priv 172.21.0.0/24：ua-b .3
+```
+
+所有呼叫都经 kamailio → FreeSWITCH（B2BUA）→ kamailio，媒体经 rtpengine 中继。
+
+## 2. 部署拓扑与抓包点选择
+
+```
+        ┌──────────────── siplab_sig 172.20.0.0/24 ────────────────┐
+        │ ua-a(.101)   kamailio(.10)   freeswitch(.20)  rtpengine(.30) │
+        └──────┬──────────────┬──────────────────────────────────────┘
+               │ veth         │
+      ┌────────▼───┐    ┌─────▼──────┐
+      │ agent ua-a │    │ agent ua-b │        server（host 网络）
+      │ hop=ua-a   │    │ hop=ua-b   │  gRPC  ─▶ :9090  SQLite + Web :8080
+      └────────────┘    └─────┬──────┘
+                              │ veth（经 natsim）
+                        ua-b 172.21.0.3
+```
+
+### 2.1 为什么抓容器 veth，而不是 bridge 主接口
+
+Linux bridge 在两个同桥容器之间转发单播时，报文不经过 bridge 主设备：
+`tcpdump -i br-xxxxxxxx` 只能看到宿主与容器之间的流量，看不到容器互访。实测在
+`br-e1379ed6eaad` 上 ping 同桥容器，抓包结果为 0。因此 agent 采用 **host 网络 +
+目标容器 host 侧 veth**：
+
+- 用 `docker exec <容器> cat /sys/class/net/eth0/ifindex` 拿到容器内网卡 ifindex；
+- 在宿主 `/sys/class/net/veth*/iflink` 中找 `iflink == ifindex` 的 veth；
+- 以该 veth 作为 agent 的 `iface`。
+
+这样看到的是目标容器完整的收发（SIP + RTP），和在该容器里 `tcpdump -i eth0` 等价。
+
+### 2.2 为什么选 ua-a / ua-b 两个采集点
+
+- ua-a：A 侧全部 SIP（REGISTER / INVITE / ACK / BYE）与 A 腿 RTP；
+- ua-b：B 侧全部 SIP 与 B 腿 RTP。B 在 natsim 之后，**F1/F6 这类“中间设备丢媒体”
+  只有在 B 侧才能看到“只发不收 / 中途不收”**；A 侧和其它 hop 看到的媒体都是正常的。
+
+每个采集点同时有 SIP 与 RTP，收尾时腿（SDP）和流能落在同一个 hop，媒体规则
+（R-MEDIA-01/02/03/07）可以直接用；只抓 RTP 的采集点（rtpengine）没有 Call-ID，
+不会进入跨 hop 比较。
+
+> 跨 hop 规则 R-HOP-01/02 需要同一 Call-ID 在多个采集点同时可见。本实验室的
+> B2BUA 两条腿 Call-ID 不同，ua-a/ua-b 各自只看一条腿，因此不会触发 hop 规则，
+> 也不会产生 R-HOP-02 的“信号点没有媒体”假阳性。跨 hop 的实测需要同一腿路径上
+> 的两个采集点（例如两台级联 SBC），见第 9 节。
+
+### 2.3 veth 跟随容器重启
+
+`fault.sh f3/f4/f7 on/off` 会 restart/force-recreate kamailio，F5 会重建
+freeswitch；容器 netns 重建后 host 侧 veth 名会变。`agent-entrypoint.sh` 每 5s
+重新解析一次 iflink，发现 veth 变化就重启 agent 进程，采集不中断。
+
+## 3. 交付物
+
+```
+deploy/docker/
+├── Dockerfile                 # golang:1.27-bookworm + libpcap-dev 构建
+│                              # debian:bookworm-slim 运行（拷贝 libpcap 依赖闭包）
+├── docker-compose.lab.yml     # server + agent-ua-a + agent-ua-b（host 网络）
+├── agent-entrypoint.sh        # 容器名 → veth 动态解析 + 崩溃/重启跟随
+├── config/server.yaml         # 实验室 server 配置（idle_timeout 10s）
+├── install-lab.sh             # 构建 + 启动 + 健康检查
+├── lab-scenarios.sh           # normal + F1–F7 一键验证
+└── lab_report.py              # 按时间点输出通话/腿/流/诊断（兼容 Py2.7）
+```
+
+镜像里没有 apt 包管理器依赖：构建阶段装 `libpcap-dev`，运行阶段只拷贝
+`libpcap.so.0.8` 及其 `libdbus-1/libsystemd/libcap/libgcrypt/...` 依赖闭包。
+CentOS 7 的 Docker 容器默认不能出网（宿主可以），因此构建统一用
+`docker build --network host`。
+
+## 4. 构建与启动
+
+```bash
+# 源码同步到 /opt/siptrace/src 后
+cd /opt/siptrace/src
+bash deploy/docker/install-lab.sh
+```
+
+脚本等价于：
+
+```bash
+install -d /opt/siptrace/data /opt/siptrace/config
+cp deploy/docker/config/server.yaml /opt/siptrace/config/server.yaml
+docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
+SIPTRACE_IMAGE=siptrace:lab \
+SIPTRACE_DATA_DIR=/opt/siptrace/data \
+SIPTRACE_CONFIG_DIR=/opt/siptrace/config \
+  docker compose -f deploy/docker/docker-compose.lab.yml up -d
+```
+
+启动后：
+
+```bash
+curl -s http://127.0.0.1:8080/api/health        # {"ok":true}
+curl -s http://127.0.0.1:8080/metrics | grep ^siptrace_
+docker logs siptrace-agent-ua-a                 # 应打印 target=... iface=veth...
+docker logs siptrace-agent-ua-b
+```
+
+agent 容器用宿主 docker CLI + `/var/run/docker.sock` 查询目标容器网卡。若宿主
+CLI 不在 `/usr/bin/docker`，用 `SIPTRACE_DOCKER_CLI=/path/to/docker` 覆盖 compose
+变量。挂载 docker.sock 等价于给 agent 宿主 root 权限，生产用 systemd 方式更合适。
+
+端口（host 网络）：server gRPC `9090`、Web `8080`；agent 指标 `9101`/`9102`；
+server 自身的 `/metrics` 在 `8080/metrics`。
+
+## 5. 基线通话
+
+用 baresip 拨一次 A→B：
+
+```bash
+printf '/dial 1002\n' | timeout 5 script -qec "docker attach siplab-ua-a-1" /dev/null
+sleep 3
+printf '/accept\n'    | timeout 5 script -qec "docker attach siplab-ua-b-1" /dev/null
+sleep 8
+printf '/hangup\n'    | timeout 5 script -qec "docker attach siplab-ua-a-1" /dev/null
+```
+
+> 向 `/proc/1/fd/0` 写命令只会写到 pty 从端（变成终端回显），命令不会执行；
+> 必须用 `script(1)` 分配伪终端后 `docker attach` 注入。
+
+挂断后等 `idle_timeout(10s)+Sweep(5s)`，查询：
+
+```bash
+python deploy/docker/lab_report.py http://127.0.0.1:8080 <开始毫秒时间戳>
+```
+
+结果（两次呼叫 = B2BUA 两条腿，GroupID 已合并为同一值）：
+
+```
+CALL <A-leg>  state=ended group=<group>  hops=ua-a legs=2 streams=2
+CALL <B-leg>  state=ended group=<group>  hops=ua-b legs=2 streams=2
+```
+
+正常通话只有提示级结论（R-INT-02 BYE 发起方、R-SIG-04 建立耗时）与 B 侧
+R-NAT-01（见第 9 节，属 rtpengine 中继 + NAT 的已知噪声），没有严重/重要误报。
+
+## 6. F1–F7 验证
+
+一键脚本：
+
+```bash
+cd /opt/siptrace/src
+bash deploy/docker/lab-scenarios.sh            # normal + f1..f7
+bash deploy/docker/lab-scenarios.sh f1 f6      # 只跑指定场景
+```
+
+每个场景：`fault.sh fN on` → 拨测 → `fault.sh fN off` → 等收尾 → 按开始时间
+过滤 API 输出。日志落在 `/opt/siptrace/reports/scenarios-<时间>.log`。
+
+### 6.1 结果表
+
+| 场景 | 注入 | 期望现象 | siptrace 命中（hop / 规则 / 级别） | 定位结论 |
+|---|---|---|---|---|
+| 基线 | 无 | 正常通话 | 仅提示级；B 侧 R-NAT-01（中继噪声） | 无严重/重要故障 |
+| F1 | natsim 丢 rtpengine→B | B 只发不收 | **ua-b / R-MEDIA-03 / 严重** 媒体腿单向（无反向流） | 断点在 B 侧入向，A 侧 hop 正常 |
+| F2 | kamailio 丢 A 的 ACK | 200 OK 重传、约 32s 拆链 | **ua-a / R-SIG-03 / 提示** 信令重传 11 次 | A 侧观测到 200 OK 重复，ACK 未被 FS 确认 |
+| F3 | kamailio 剥编码 | 488 Not Acceptable Here | **ua-a / R-SIG-02 / 重要** 呼叫被 488 拒绝 | 信令拒绝，建立阶段失败 |
+| F4 | kamailio 剥 telephone-event | IVR 收不到按键 | **ua-a / R-MEDIA-08 / 提示** SDP 未协商 telephone-event | DTMF 协商失败（需结合 IVR 日志确认业务影响） |
+| F5 | FS max-sessions=2 | 第二通 503 | **ua-a / R-SIG-02 / 重要** 呼叫被 503 拒绝 | 平台会话满，发生在 FS |
+| F6 | 15s 后丢 B 入向 RTP | 中途单通 | **ua-b / R-MEDIA-07 / 重要** RTP 流在通话结束前 10.1s 停止 | B 侧入向媒体在通话中途中断 |
+| F7 | max_expires=30 + 丢 REGISTER | 注册清空、呼叫 404 | **ua-a / R-SIG-02 / 重要** 呼叫被 404 拒绝 | 被叫不可达（注册丢失） |
+
+> F3 的拨测目标用 9196（FS echo）：本实验镜像下，剥空编码的 INVITE 到 9196 会
+> 确定性收到 488；拨 1002 时 FS 会用默认编码继续桥接，看不到 488（实测）。
+
+**结论**：7 个场景全部在对应 hop 产生预期规则命中；F1/F6 只在 B 侧 hop 命中、
+A 侧 hop 正常，说明“哪一段”定位成立；F4/F6 依赖本轮新增的 R-MEDIA-08/07。
+有 B2BUA 双腿的场景（基线/F1/F2/F5 第一通/F6）中，A/B 腿都合并到同一 GroupID。
+
+### 6.2 逐场景证据
+
+#### F1 单通
+
+- 注入：`fault.sh f1 on`（natsim `-s 172.20.0.30 -d 172.21.0.3 ! --dport 5060 DROP`）。
+- B 侧流表：只有 `172.21.0.3→172.20.0.30` 一条有包流；`172.20.0.30→172.21.0.3` 无流。
+- 诊断：`R-MEDIA-03（严重）媒体腿单向（无反向流）`，证据 `stream s:0`。
+- A 侧 hop：`legs=2 streams=2`，无媒体异常——说明故障不在 A 腿。
+
+#### F2 ACK 丢失
+
+- A 侧对话共 27 条消息，`R-SIG-03` 列出 11 条 200 OK（间隔 0.5s→1s→2s→4s 翻倍）。
+- 约 32s 后 FreeSWITCH 发 BYE，通话结束。
+- 结论：A 观测到 200 OK 重传，结合“无 ACK 到达 FS”的判据可定位到 ACK 丢失。
+
+#### F3 488
+
+- Kamailio 发往 FS 的 INVITE：`m=audio ... RTP/AVP`（payload 列表已空），FS 回
+  `488 Not Acceptable Here`，A 收到 488。
+- 诊断：`R-SIG-02（重要）呼叫被 488 拒绝`。
+
+#### F4 DTMF
+
+- FreeSWITCH 日志：`LAB_DTMF_DIGITS=`（为空）——按键未到达 IVR。
+- 诊断：`R-MEDIA-08（提示）SDP 未协商 telephone-event`。该规则是本次验证补充的：
+  只判 offer 有、answer 无，避免终端本来就不支持 RFC2833 时误报。
+
+#### F5 503
+
+- 第一通 A→B 占满 2 条 leg；第二通 A→9196 收到
+  `503 Maximum Calls In Progress`。
+- 诊断：`R-SIG-02（重要）呼叫被 503 拒绝`，`HasProblem=true`。
+
+#### F6 NAT 老化
+
+- B 侧流表：入向 `172.20.0.30→172.21.0.3` 的 `LastTs` 比通话 `EndedAt` 早约 10s；
+  出向持续到挂断。
+- 诊断：`R-MEDIA-07（重要）RTP 流 ... 在通话结束前 10s 停止`。该规则是本次验证
+  补充的：只对“曾活跃（≥50 包）且通话时长 ≥10s”的流判定，避免挂断抖动误报。
+
+#### F7 注册掉线
+
+- 注册有效期 30s + REGISTER 被丢，40s 后拨 1002，A 收到 `404 Not Found`。
+- 诊断：`R-SIG-02（重要）呼叫被 404 拒绝`。
+
+## 7. 验证中发现并修复的问题
+
+### 7.1 FreeSWITCH 同向改写的 B2BUA 腿没有合组
+
+原启发式只认 From/To URI **互换**。FreeSWITCH B2BUA 的实际行为是保留主被叫用户，
+把 From 的 host 改成 FS 自己的域、To 加注册 Contact 的端口：
+
+```
+A 腿：1001@172.20.0.10 → 1002@172.20.0.10
+B 腿：1001@172.20.0.20 → 1002@172.20.0.10:5060
+```
+
+两条腿用户部分相同、host 不同，旧规则完全匹配不上，Web 上看到两条互不相关的
+通话。修复（`internal/correlate`）：在 URI 互换之外增加“同向用户对 + 至少一侧
+host 不同”的候选，仍要求时间窗内**互为唯一伙伴**；同一终端对同一被叫的快速重试
+（host 也相同）不会误并。补充了 FS 改写、同 host 重试、仅 To host 改写、多候选
+歧义和 URI 解析的测试。
+
+### 7.2 F6 中途断媒体没有规则覆盖
+
+新增 `R-MEDIA-07`：通话正常结束、时长 ≥10s，某条 ≥50 包的流在结束前 >5s 停止
+→ 重要。F1 的“从未有反向流”仍由 R-MEDIA-03 覆盖，两者互补。
+
+### 7.3 F4 DTMF 协商无规则覆盖
+
+新增 `R-MEDIA-08`（提示）：首个 INVITE offer 的 SDP 含 `telephone-event`，但对
+INVITE 的 2xx answer SDP 不含 → 提示 RFC2833/DTMF 可能失效。终端本来就不支持
+telephone-event 时不报。
+
+### 7.4 运行镜像缺 libpcap 的 dbus 依赖链
+
+Debian 12 的 `libpcap.so.0.8` 依赖 `libdbus-1.so.3`，后者又依赖
+`libsystemd/libcap/libgcrypt/...`。首版镜像只拷了 `libpcap.so.0.8`，启动即
+`error while loading shared libraries: libdbus-1.so.3`。Dockerfile 改为拷贝完整
+依赖闭包，并注意 `libpcap.so.0.8 -> libpcap.so.1.10.3` 的符号链接目标也要一起拷
+（`cp libpcap.so*`，不能只匹配 `.0.8*`）。
+
+### 7.5 容器重启后 veth 名字变化
+
+`agent-entrypoint.sh` 每 5s 复核 iflink；kamailio/FS 重启导致 veth 变化时自动
+重启 agent 进程。F3/F4/F5/F7 的多次重建均未中断另一个 agent 的采集。
+
+### 7.6 REGISTER 被当成“伪通话”上列表
+
+上线后通话列表底部出现 `From/To` 为空、`state=null`、开始时间 08:00:00 的行
+（REGISTER/OPTIONS 的 Call-ID）。原因：server 收尾对任意 Call-ID 都调用
+`UpsertCall`，非 INVITE 开局时 `rebuildCall` 只能返回空 Call。修复
+（`internal/server/finalize.go`）：`StartedAt` 为零且 From/To 皆空时只保留
+`signaling_msgs` 证据，不建 calls 行、不跑诊断；补充 REGISTER 收尾测试。
+最终一轮验证的通话列表不再出现该类行。
+
+## 8. 指标与 Web
+
+- server `:8080/metrics`：`siptrace_rule_hits_total`、`siptrace_active_streams` 等；
+- agent `:9101/metrics`、`:9102/metrics`：队列深度、批次、丢弃、发送错误；
+- Web：`http://<VM>:8080/`，通话列表 → 详情（通话语义、hop 链、信令、媒体腿、
+  RTP 流、诊断证据）。
+- 本机可通过 SSH 端口转发访问：`ssh -L 18080:127.0.0.1:8080 root@192.168.21.142`，
+  然后打开 `http://127.0.0.1:18080/`。
+
+最终一轮的通话列表与 F6 详情截图：
+
+![通话列表](lab-results/ui-call-list.png)
+
+![F6 详情](lab-results/ui-f6-detail.png)
+
+### 8.1 重启与采集跟随
+
+- `docker restart siptrace-server` 后 `/api/health` 正常，14 通历史通话仍在
+  （SQLite 持久化 + 重启收尾不丢数据）。
+- `docker restart siplab-ua-b-1` 后，agent 日志出现
+  `目标网卡变化（veth0249745 → vethbf02be3），重启 agent`，随后在新 veth 上继续
+  采集；不需要人工重配 iface。
+
+## 9. 已知局限与后续
+
+1. **R-NAT-01 在 B 侧固定报重要**：B 收到的 INVITE 源 IP 是 NAT 后的
+   `172.20.0.50`，SDP c= 是 rtpengine `172.20.0.30`，规则按“SDP 地址 ≠ 信令源”
+   报重要。这是 rtpengine 中继 + NAT 的正常形态，不是故障。M4 的拓扑角色/中继
+   白名单应把 relay 地址排除；当前验证时把它当已知噪声。
+2. **F8 TLS 证书过期未验证**：实验室镜像的 Kamailio 5.8.8 + OpenSSL 3.0 对任何
+   证书都在握手阶段失败（实验室文档已说明），且本实验终端走 UDP；F8 不在本次
+   7 个场景内。
+3. **R-HOP-01/02 未在本实验室触发**：跨 hop 规则要求同一 Call-ID 在 ≥2 个采集点
+   可见。本实验室的 B2BUA 两腿 Call-ID 不同，ua-a/ua-b 各看一条腿；同腿路径上
+   没有第二个采集点。要验证 hop 定位，需要在同一条腿的路径上布两个 agent
+   （例如两台级联 SBC），或给采集点标注拓扑角色（M4）。
+4. **F3 的 488 依赖落地端点**：拨 1002 时 FS 会用默认编码继续桥接；本脚本用
+   9196 稳定复现 488。生产排查时以实际响应码为准。
+5. **agent 需要 docker.sock 与宿主 docker CLI**：这是“容器内 agent 抓另一个容器
+   veth”的取巧做法，适合实验室/单机；生产建议每台 kamailio/FS 主机用 systemd
+   直接跑 agent（`deploy/systemd/`），不依赖 docker.sock。
+6. **明文 gRPC**：M3 内网部署，未启用 TLS；跨公网需加 TLS/mTLS 或网络隔离。
+7. **baresip 拨测脚本依赖 `script(1)` + `docker attach`**：只用于实验室自动化，
+   不是产品运行依赖。
+8. **R-MEDIA-08 只证明协商缺失**：它说明 offer 有、answer 没有 telephone-event，
+   IVR 是否真的收不到按键还要结合 IVR/FS 日志（本次 `LAB_DTMF_DIGITS=` 为空可证）。
+9. **B2BUA 同向启发式要求 host 改写**：若某 B2BUA 保留完全相同的 From/To
+   host/port，只会按 Call-ID 各自成组；这是为避免把快速重试误并做的取舍。
+
+## 10. 复现与清理
+
+```bash
+# 复现全部场景
+cd /opt/siptrace/src && bash deploy/docker/lab-scenarios.sh
+
+# 只重建 siptrace
+docker compose -f /opt/siptrace/src/deploy/docker/docker-compose.lab.yml up -d --force-recreate
+
+# 查看诊断
+curl -s 'http://127.0.0.1:8080/api/calls?limit=20'
+curl -s 'http://127.0.0.1:8080/api/calls/<Call-ID>'
+
+# 清理 siptrace（不动 siplab）
+docker compose -f /opt/siptrace/src/deploy/docker/docker-compose.lab.yml down
+rm -rf /opt/siptrace/data
+```
+
+历史数据：`/opt/siptrace/data/sip.db`（WAL 模式，另有 `-wal/-shm`）；证据环在
+`/opt/siptrace/data/pcap/<agent>/`，默认 2 GiB 滚动。server 按 `retention_days`
+（实验室 7 天）定期清理。
+
+## 附：本轮验证日志
+
+完整场景日志随仓库保存在 `docs/lab-results/scenarios-final.log`；
+首轮（合组/规则修复前）日志为 `docs/lab-results/scenarios-firstrun.log`。
