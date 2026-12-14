@@ -4,10 +4,13 @@ package media
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"siptrace/internal/rtp"
 	"siptrace/internal/sdp"
+	"siptrace/internal/sip"
 )
 
 // LegRow 是一条媒体腿的关联结果。
@@ -21,11 +24,11 @@ type LegRow struct {
 }
 
 type leg struct {
-	callID       string
-	endpoint     [2]string // offer 侧端点 / answer 侧端点
-	offerCodec   string
+	callID      string
+	endpoint    [2]string // offer 侧端点 / answer 侧端点
+	offerCodec  string
 	answerCodec string
-	codec        string // 生效编码
+	codec       string // 生效编码
 }
 
 // Registry 按 Call-ID 维护 SDP 学到的端点，并把流表归属到腿。
@@ -54,7 +57,9 @@ func (r *Registry) OnSDP(callID string, sess *sdp.Session, msgTs int64) {
 	if l.endpoint[1] == "" { // 第二次是 answer
 		l.endpoint[1] = ep
 		l.answerCodec = codec
-		if codec != "" { l.codec = codec } // 生效编码取 answer
+		if codec != "" {
+			l.codec = codec
+		} // 生效编码取 answer
 	}
 }
 
@@ -147,4 +152,53 @@ func (r *Registry) Match(stats []rtp.StreamStats) []LegRow {
 		out = append(out, row)
 	}
 	return out
+}
+
+// RegisterSDP 按 M2 管线同样规则把一条 SIP 消息的 SDP 注册到 reg：
+// 仅 INVITE 请求与 CSeq=INVITE 的 2xx 响应参与；同一通话（以 seen 记录）
+// 只接受第一个请求侧 SDP（200 之前到达的重传 INVITE 不得被当作 answer）；
+// 首见 offer 的会话地址记入 offerAddr。
+//
+// seen/offerAddr 由调用方按作用域提供且不可为 nil：管线一次回放共用一对，
+// 收尾引擎为每个成员、每个 hop 各用一对（不同 hop 的观测互不影响）。
+func RegisterSDP(reg *Registry, callID string, m *sip.Message, pktTs int64,
+	seen map[string]struct{}, offerAddr map[string]string) {
+	if !isSdpCandidate(m) {
+		return
+	}
+	sess, err := sdp.FromSIP(m.Raw)
+	if err != nil {
+		return
+	}
+	_, ok := seen[callID]
+	// 请求侧（INVITE）SDP 只注册首个：200 之前到达的重传 INVITE 会被
+	// Registry.OnSDP 当作 answer，导致腿端点自指、流全部失配并误报
+	// R-MEDIA-04。响应侧（200+SDP）始终注册，作为 answer。
+	if m.IsRequest && ok && len(sess.Media) > 0 {
+		return
+	}
+	if !ok && len(sess.Media) > 0 {
+		seen[callID] = struct{}{}
+		offerAddr[callID] = sess.ConnAddr
+	}
+	reg.OnSDP(callID, sess, pktTs)
+}
+
+// isSdpCandidate 判断消息是否属于携带需注册 SDP 的对话建立路径。
+func isSdpCandidate(m *sip.Message) bool {
+	if m.IsRequest {
+		return m.Method == "INVITE"
+	}
+	code := statusCode(m.Status)
+	return code >= 200 && code < 300 && m.CSeqMethod == "INVITE"
+}
+
+// statusCode 取响应行状态码数值（"200 OK" → 200；畸形返回 0）。
+func statusCode(status string) int {
+	f := strings.Fields(status)
+	if len(f) == 0 {
+		return 0
+	}
+	n, _ := strconv.Atoi(f[0])
+	return n
 }

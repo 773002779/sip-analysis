@@ -69,12 +69,15 @@ func ruleSig02(in Input) *Finding {
 	return nil
 }
 
-// ruleSig03 SIP 重传：同 (CallID, CSeqMethod, 请求/响应方向, 方法/状态码) 的消息
-// 出现 >=2 次。单条规则只出一条结论：取最早出现的那组重复。
+// ruleSig03 SIP 重传：同 (hop, CallID, CSeqMethod, 请求/响应方向, 方法/状态码)
+// 的消息出现 >=2 次。hop 必须参与键：多 hop 收尾会把各采集点的消息合并进同一
+// 对话，同一条信令在 kam1/fs1 各被采集一次不是重传；同一 hop 内的重复仍按
+// 原语义计次。单机管线消息 Hop 为空串，行为与修复前一致。
+// 单条规则只出一条结论：取最早出现的那组重复。
 func ruleSig03(in Input) *Finding {
 	groups := map[string][]int{} // key → 消息下标列表
 	for i, m := range in.Msgs {
-		k := m.CallID + "|" + m.CSeqMethod + "|"
+		k := m.Hop + "|" + m.CallID + "|" + m.CSeqMethod + "|"
 		if m.IsRequest {
 			k += "req|" + m.Method
 		} else {
@@ -105,6 +108,11 @@ func ruleSig03(in Input) *Finding {
 }
 
 // ruleSig04 呼叫建立慢：首 INVITE 到 2xx 最终响应（CSeq 为 INVITE）间隔 > 3s。
+//
+// 已知局限（M3）：多 hop 收尾合并各采集点消息时，间隔两侧可能来自不同 hop，
+// 其 Ts 由各自采集主机打点。本规则假定各 hop 时钟经 NTP 同步；时钟偏斜
+// 超过 3s 阈值时可能把正常呼叫误报为"建立慢"（或掩盖真实慢建立）。
+// 时钟对齐不在 M3 范围内，留待后续按 hop 偏移校正。
 func ruleSig04(in Input) *Finding {
 	inv := firstInvite(in.Msgs)
 	if inv < 0 {

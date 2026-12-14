@@ -1,0 +1,122 @@
+// Package server 是聚合侧：接收 agent 上报、按 hop 落库、空闲收尾、
+// 跨 hop 合组诊断；查询仍走 store，Web 层不感知 Runtime。
+package server
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+
+	"siptrace/internal/config"
+	"siptrace/internal/ingestpb"
+	"siptrace/internal/store"
+)
+
+// Runtime 是 server 的内存态：只保留“哪些通话最近有活动”的脏表与
+// agent 最近上报时间；对话/媒体/规则全部在收尾时从库中重建。
+type Runtime struct {
+	st  *store.Store
+	cfg config.ServerConfig
+
+	mu         sync.Mutex
+	lastActive map[string]time.Time
+	agents     map[string]time.Time
+}
+
+// NewRuntime 构造 Runtime；脏表与 agent 表为空。
+func NewRuntime(st *store.Store, cfg config.ServerConfig) *Runtime {
+	return &Runtime{
+		st:         st,
+		cfg:        cfg,
+		lastActive: map[string]time.Time{},
+		agents:     map[string]time.Time{},
+	}
+}
+
+// Ingest 接收一批 agent 上报：信令按 hop 幂等入库、跳流增量累加，
+// 并刷新通话活动时间（收尾调度依据）。now 用服务器接收时间（NTP 前提下的兜底锚定）。
+//
+// hop 一律取服务器认定的 agentID：调用方载荷里的 Hop 不可信，会被覆盖。
+// 无 Call-ID 的畸形信令整行丢弃——不落库、不进脏表，也不影响同批其他行。
+// 空 Call-ID 行被丢弃后仍需为 agent 刷新 last_seen（纯跳流批次同理）。
+func (r *Runtime) Ingest(agentID string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
+	if agentID == "" {
+		return errors.New("agent_id 为空")
+	}
+	// 用新切片而非 sip[:0] 原地复用：避免改写调用方底层数组（后续任务/重试
+	// 可能复用同一批次切片），Hop 覆盖只发生在副本上。
+	clean := make([]store.MsgRow, 0, len(sip))
+	for _, m := range sip {
+		if m.CallID == "" {
+			continue // 无 Call-ID 的畸形消息：丢弃（不入脏表、不落库）
+		}
+		m.Hop = agentID
+		clean = append(clean, m)
+	}
+	if len(clean) > 0 {
+		if err := r.st.SaveMsgsHop(agentID, clean); err != nil {
+			return err
+		}
+	}
+	if len(deltas) > 0 {
+		if err := r.st.UpsertHopStreams(agentID, deltas); err != nil {
+			return err
+		}
+	}
+	// agent 上报即视为存活：即便本批没有可落库的信令（纯跳流/全被丢弃）也刷新。
+	if err := r.st.TouchAgent(agentID, now.UnixMilli()); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.agents[agentID] = now
+	for _, m := range clean {
+		r.lastActive[m.CallID] = now
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// Dirty 返回最近有活动、待收尾的通话 ID（按字典序，输出确定）。
+func (r *Runtime) Dirty() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.lastActive))
+	for id := range r.lastActive {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AgentSeen 返回该 agent 最近一次上报的服务器接收时间；未知 agent 返回零值。
+func (r *Runtime) AgentSeen(agentID string) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.agents[agentID]
+}
+
+// LocalSink 是 standalone 模式的直连出口：不经 gRPC，直接进本进程 Runtime。
+// 语义与 gRPC 服务端 Send 一致：按需登记 agent 主机名，hop 取 batch.AgentId。
+type LocalSink struct {
+	rt *Runtime
+}
+
+// NewLocalSink 构造本进程直连出口。返回类型同时满足 agent.Sink 接口。
+func NewLocalSink(rt *Runtime) *LocalSink { return &LocalSink{rt: rt} }
+
+// Ingest 把一个批次直接交给本进程 Runtime：先按需登记 agent，再做幂等落库。
+// agent_id 与 gRPC Send 走同一套校验（config.ValidateAgentID），非法值直接拒绝，
+// 避免无人认领或畸形 hop 落库。
+func (l *LocalSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
+	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
+		return err
+	}
+	if b.GetHost() != "" {
+		if err := l.rt.st.UpsertAgent(b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return l.rt.Ingest(b.GetAgentId(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
+}

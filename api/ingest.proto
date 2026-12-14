@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package siptrace.ingest.v1;
+
+option go_package = "siptrace/internal/ingestpb";
+
+// Ingest 是 agent → server 的批量上报通道。
+service Ingest {
+  rpc Send(Batch) returns (Ack);
+}
+
+message Batch {
+  string agent_id = 1;   // 服务器以接收到的 agent_id 作为 hop 标识（不信任载荷内的 hop）
+  string host = 2;       // agent 主机名（展示用）
+  int64 sent_at_ms = 3;  // unix 毫秒
+  repeated SipRecord sip = 4;
+  repeated StreamDelta streams = 5;
+}
+
+message SipRecord {
+  string call_id = 1;
+  int64 ts_ms = 2;       // 抓包时间（不是处理时间）
+  string method = 3;
+  string status = 4;
+  bool is_request = 5;
+  string src_ip = 6;
+  string raw = 7;        // SIP 原文（server 侧据此解析 SDP）
+}
+
+message StreamDelta {
+  string src_ip = 1;
+  string dst_ip = 2;
+  int32 src_port = 3;
+  int32 dst_port = 4;
+  uint32 ssrc = 5;
+  int32 packets = 6;
+  int32 lost = 7;
+  int32 reordered = 8;
+  double max_jitter_ms = 9;
+  double avg_jitter_ms = 10;
+  int64 first_ts_ms = 11;
+  int64 last_ts_ms = 12;
+}
+
+message Ack {
+  int64 accepted = 1;    // 本次被接受的记录数（去重后仍按收到数计）
+}

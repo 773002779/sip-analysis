@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  GOPROXY: https://goproxy.cn,direct
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: 安装 libpcap
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '36.2'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: 安装 protoc 插件
+        run: |
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: 校验 proto 生成物与 proto 同步
+        run: |
+          ./scripts/gen-proto.sh
+          git status --porcelain -- internal/ingestpb
+          test -z "$(git status --porcelain -- internal/ingestpb)"
+      - name: 构建
+        run: go build ./...
+      - name: 测试（race）
+        run: CGO_ENABLED=1 go test -race ./...
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: 构建
+        run: go build ./...
+      - name: 测试
+        run: go test ./...
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 安装依赖并构建
+        working-directory: web
+        run: npm ci && npm run build
+      - name: 校验 web/dist 与源码同步
+        run: |
+          git status --porcelain -- web/dist
+          test -z "$(git status --porcelain -- web/dist)"

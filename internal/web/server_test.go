@@ -151,6 +151,106 @@ func TestCallDetailReturnsFindings(t *testing.T) {
 	}
 }
 
+// setupWithHops 建库并种一条多 hop 通话：2 条消息（hop kam1/fs1）、
+// 1 条腿（hop fs1）、1 条流（hop kam1），并带分组 ID 验证透传。
+func setupWithHops(t *testing.T) http.Handler {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "web.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.UpsertCall(store.CallRow{
+		CallID: "w1", From: "sip:100@10.0.0.1", To: "sip:200@10.0.0.2",
+		State: "ended", StartedAt: 100, EndedAt: 200, GroupID: "g1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", []store.MsgRow{{
+		CallID: "w1", Ts: 100, Method: "INVITE", IsRequest: true,
+		Raw: "INVITE sip:x SIP/2.0\r\n\r\n",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("fs1", []store.MsgRow{{
+		CallID: "w1", Ts: 110, Status: "200 OK", Raw: "SIP/2.0 200 OK\r\n\r\n",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceLegs("w1", "sbc1", []store.LegRow{{
+		CallID: "w1", Hop: "sbc1", LocalEP: "10.0.0.1:16384", RemoteEP: "10.0.0.2:20000",
+		Codec: "PCMA/8000", Direction: "forward",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceStreams("w1", "rtp1", []store.StreamRow{{
+		CallID: "w1", Hop: "rtp1", SrcIP: "10.0.0.1", SrcPort: 16384,
+		DstIP: "10.0.0.2", DstPort: 20000, SSRC: 1, Packets: 10,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	return New(st)
+}
+
+// TestCallDetailReturnsHops 断言详情 JSON 顶层 hops 为去重升序 hop 列表，
+// 腿行携带 hop，且 call.GroupID 经 CallRow 序列化透传。
+func TestCallDetailReturnsHops(t *testing.T) {
+	srv := httptest.NewServer(setupWithHops(t))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/calls/w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
+	var d struct {
+		Hops []string `json:"hops"`
+		Call struct {
+			GroupID string
+		} `json:"call"`
+		Legs []struct{ Hop string } `json:"legs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+		t.Fatalf("解码详情 JSON 失败: %v", err)
+	}
+	if len(d.Hops) != 4 || d.Hops[0] != "fs1" || d.Hops[1] != "kam1" || d.Hops[2] != "rtp1" || d.Hops[3] != "sbc1" {
+		t.Fatalf("hops=%v 应为 [fs1 kam1 rtp1 sbc1]（仅腿/仅流的 hop 也要出现）", d.Hops)
+	}
+	if len(d.Legs) == 0 || d.Legs[0].Hop != "sbc1" {
+		t.Fatalf("腿 hop 应为 sbc1：%+v", d.Legs)
+	}
+	if d.Call.GroupID != "g1" {
+		t.Fatalf("call.GroupID=%q 应为 g1", d.Call.GroupID)
+	}
+}
+
+// TestCallDetailReturnsEmptyHopsArray 断言无 hop 时 hops 为 []（非 null），
+// 前端可安全调用 .length/.join。
+func TestCallDetailReturnsEmptyHopsArray(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls/w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var d struct {
+		Hops []string `json:"hops"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+		t.Fatalf("解码详情 JSON 失败: %v", err)
+	}
+	if d.Hops == nil {
+		t.Fatalf("hops 为 null，应为空数组")
+	}
+	if len(d.Hops) != 0 {
+		t.Fatalf("hops=%v 应为空", d.Hops)
+	}
+}
+
 func TestHealth(t *testing.T) {
 	srv := httptest.NewServer(setup(t))
 	defer srv.Close()

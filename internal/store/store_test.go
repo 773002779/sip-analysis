@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -161,6 +162,306 @@ func TestUpdateDiagSummary(t *testing.T) {
 	}
 }
 
+// openTestStore 建临时库（v3 测试用；与 open 同义，保留 brief 命名）。
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	return open(t)
+}
+
+// countRows 执行计数查询并返回第一列整数。
+func countRows(t *testing.T, st *Store, query string) int {
+	t.Helper()
+	var n int
+	if err := st.db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatalf("计数查询失败 %q: %v", query, err)
+	}
+	return n
+}
+
+func TestSaveMsgsHopDedup(t *testing.T) {
+	st := openTestStore(t)
+	rows := []MsgRow{{CallID: "c1", Hop: "kam1", Ts: 100, Method: "INVITE", IsRequest: true, Raw: "INVITE sip:x SIP/2.0\r\n\r\n"}}
+	if err := st.SaveMsgsHop("kam1", rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", rows); err != nil {
+		t.Fatal(err)
+	} // 重试/重发
+	msgs, err := st.ListMsgsByCall("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].Hop != "kam1" {
+		t.Fatalf("去重失败：%+v", msgs)
+	}
+	// 同内容不同时间（真实重传）必须保留
+	rows2 := []MsgRow{{CallID: "c1", Hop: "kam1", Ts: 150, Method: "INVITE", IsRequest: true, Raw: rows[0].Raw}}
+	if err := st.SaveMsgsHop("kam1", rows2); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _ := st.ListMsgsByCall("c1"); len(msgs) != 2 {
+		t.Fatalf("重传应保留，len=%d", len(msgs))
+	}
+}
+
+func TestHopStreamsAccumulate(t *testing.T) {
+	st := openTestStore(t)
+	d1 := []HopStreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7,
+		Packets: 50, Lost: 1, MaxJitter: 4, AvgJitter: 2, FirstTs: 1000, LastTs: 2000}}
+	if err := st.UpsertHopStreams("kam1", d1); err != nil {
+		t.Fatal(err)
+	}
+	d2 := []HopStreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7,
+		Packets: 50, Lost: 2, MaxJitter: 9, AvgJitter: 4, FirstTs: 2000, LastTs: 3000}}
+	if err := st.UpsertHopStreams("kam1", d2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListHopStreams("kam1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("应 1 条，got %d", len(got))
+	}
+	s := got[0]
+	if s.Packets != 100 || s.Lost != 3 || s.MaxJitter != 9 {
+		t.Fatalf("累加错误：%+v", s)
+	}
+	if s.AvgJitter < 2.9 || s.AvgJitter > 3.1 {
+		t.Fatalf("加权均值应约 3，got %v", s.AvgJitter)
+	}
+	if s.FirstTs != 1000 || s.LastTs != 3000 {
+		t.Fatalf("时间窗错误：%+v", s)
+	}
+}
+
+func TestReplaceIsIdempotent(t *testing.T) {
+	st := openTestStore(t)
+	legs := []LegRow{{CallID: "c1", Hop: "kam1", LocalEP: "10.0.0.1:16384", RemoteEP: "10.0.0.2:20000", Codec: "PCMA/8000", Direction: "forward"}}
+	for i := 0; i < 2; i++ {
+		if err := st.ReplaceLegs("c1", "kam1", legs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM media_legs WHERE call_id='c1'"); n != 1 {
+		t.Fatalf("重复收尾应幂等，legs=%d", n)
+	}
+}
+
+// TestUpsertCallKeepsGroupOnEmpty：空 GroupID 的更新不得抹掉已写入的分组。
+func TestUpsertCallKeepsGroupOnEmpty(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "g", GroupID: "g1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "g", GroupID: ""}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0].GroupID != "g1" {
+		t.Fatalf("空 GroupID 更新不应抹掉分组，got %+v", calls)
+	}
+}
+
+// TestSaveGroupsUpdatesCallsGroupID G1：SaveGroups 必须在同一事务内同步
+// calls.group_id，组 ID 规范化（a→b）后 ListCalls/CallDetail 不得残留旧组；
+// 为尚未收尾（calls 行不存在）的成员写映射不报错。
+func TestSaveGroupsUpdatesCallsGroupID(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "a", State: "ended", GroupID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "b", State: "ended", GroupID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	// 初始映射 a 为规范组 ID。
+	if err := st.SaveGroups(map[string]string{"a": "a", "b": "a"}); err != nil {
+		t.Fatal(err)
+	}
+	// 规范组 ID 改为 b：calls.group_id 必须跟随 call_groups 一起更新。
+	if err := st.SaveGroups(map[string]string{"a": "b", "b": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls=%d 应 2", len(calls))
+	}
+	for _, c := range calls {
+		if c.GroupID != "b" {
+			t.Fatalf("ListCalls 中 %s 的 GroupID=%q 应为 b（calls.group_id 未同步）", c.CallID, c.GroupID)
+		}
+	}
+	for _, id := range []string{"a", "b"} {
+		c, _, err := st.CallDetail(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.GroupID != "b" {
+			t.Fatalf("CallDetail(%s).GroupID=%q 应为 b", id, c.GroupID)
+		}
+	}
+	// 未收尾成员：写映射是 no-op（不报错、不得凭空生成 calls 行）。
+	if err := st.SaveGroups(map[string]string{"unfinalized": "b"}); err != nil {
+		t.Fatalf("未收尾成员写映射不应报错：%v", err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='unfinalized'"); n != 0 {
+		t.Fatalf("不得为未收尾成员生成 calls 行，got %d", n)
+	}
+}
+
+// TestReplaceClearsLegacyNullHop：hop="" 的替换须同时清掉迁移前 hop 为 NULL 的行，
+// 且重复调用保持幂等（不残留旧行、不增长）。
+func TestReplaceClearsLegacyNullHop(t *testing.T) {
+	st := openTestStore(t)
+	// 旧 M2 行：不写 hop 列，hop 保持 NULL。
+	for _, q := range []string{
+		`INSERT INTO media_legs(call_id,local_ep,remote_ep,codec,direction) VALUES('c1','legacy-a','legacy-b','PCMA/8000','forward')`,
+		`INSERT INTO rtp_streams(call_id,src_ip,dst_ip,src_port,dst_port,ssrc) VALUES('c1','10.0.0.9','10.0.0.10',1,2,3)`,
+	} {
+		if _, err := st.db.Exec(q); err != nil {
+			t.Fatalf("构造旧行失败 %q: %v", q, err)
+		}
+	}
+	legs := []LegRow{{CallID: "c1", LocalEP: "new-a", RemoteEP: "new-b", Codec: "PCMU/8000", Direction: "reverse"}}
+	streams := []StreamRow{{CallID: "c1", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7}}
+	for i := 0; i < 2; i++ {
+		if err := st.ReplaceLegs("c1", "", legs); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ReplaceStreams("c1", "", streams); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM media_legs WHERE call_id='c1'"); n != 1 {
+		t.Fatalf("hop='' 替换应清掉 NULL-hop 旧行并保持 1 条，legs=%d", n)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM media_legs WHERE call_id='c1' AND local_ep='new-a'"); n != 1 {
+		t.Fatalf("替换后应是新行，got %d", n)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_streams WHERE call_id='c1'"); n != 1 {
+		t.Fatalf("hop='' 替换应清掉 NULL-hop 旧行并保持 1 条，streams=%d", n)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_streams WHERE call_id='c1' AND src_ip='10.0.0.1'"); n != 1 {
+		t.Fatalf("替换后应是新行，got %d", n)
+	}
+}
+
+func TestGroupsAndAgents(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertAgent("kam1", "kam-host", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TouchAgent("kam1", 456); err != nil {
+		t.Fatal(err)
+	}
+	ags, _ := st.ListAgents()
+	if len(ags) != 1 || ags[0].LastSeen != 456 || ags[0].Host != "kam-host" {
+		t.Fatalf("agents=%+v（TouchAgent 不应清空 host）", ags)
+	}
+	if err := st.SaveGroups(map[string]string{"c1": "c1", "c2": "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	gid, members, err := st.GroupOf("c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gid != "c1" || len(members) != 2 {
+		t.Fatalf("group=%s members=%v", gid, members)
+	}
+	if gid, members, _ = st.GroupOf("c9"); gid != "c9" || len(members) != 1 {
+		t.Fatalf("未分组通话应自成一组：%s %v", gid, members)
+	}
+}
+
+func TestPurgeBefore(t *testing.T) {
+	st := openTestStore(t)
+	st.UpsertCall(CallRow{CallID: "old", StartedAt: 100, EndedAt: 200})
+	st.UpsertCall(CallRow{CallID: "new", StartedAt: 5000, EndedAt: 6000})
+	// 时间戳缺失/为 0 的通话：时间未知，永不按保留期删除。
+	st.UpsertCall(CallRow{CallID: "zero"})
+	if err := st.SaveMsgsHop("", []MsgRow{{CallID: "old", Ts: 150, Method: "INVITE"}}); err != nil {
+		t.Fatal(err)
+	}
+	// 跳级流聚合按 last_ts 独立裁剪：旧的删、新的留。
+	if err := st.UpsertHopStreams("kam1", []HopStreamRow{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 2, SSRC: 1, Packets: 1, LastTs: 100},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 3, DstPort: 4, SSRC: 2, Packets: 1, LastTs: 5000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PurgeBefore(1000); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='old'"); n != 0 {
+		t.Fatal("旧通话未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM signaling_msgs WHERE call_id='old'"); n != 0 {
+		t.Fatal("旧信令未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='new'"); n != 1 {
+		t.Fatal("新通话被误删")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='zero'"); n != 1 {
+		t.Fatal("时间戳为 0 的通话不得被保留期清理删除")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=1"); n != 0 {
+		t.Fatal("旧跳级流未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=3"); n != 1 {
+		t.Fatal("新跳级流被误删")
+	}
+}
+
+// TestPurgeBeforeUsesStartedAtWhenEndedMissing：ended_at=0（未挂断/未收尾）
+// 的通话按 started_at 判断保留期；started_at 也为 0 才算时间未知、永不删除。
+func TestPurgeBeforeUsesStartedAtWhenEndedMissing(t *testing.T) {
+	st := openTestStore(t)
+	st.UpsertCall(CallRow{CallID: "open-old", StartedAt: 100})  // EndedAt=0，按 started_at 淘汰
+	st.UpsertCall(CallRow{CallID: "open-new", StartedAt: 5000}) // EndedAt=0，按 started_at 保留
+	if err := st.SaveMsgsHop("", []MsgRow{{CallID: "open-old", Ts: 150, Method: "INVITE"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PurgeBefore(1000); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='open-old'"); n != 0 {
+		t.Fatal("ended_at=0 且 started_at 早于 cutoff 的通话未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM signaling_msgs WHERE call_id='open-old'"); n != 0 {
+		t.Fatal("被清理通话的信令未清理")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM calls WHERE call_id='open-new'"); n != 1 {
+		t.Fatal("ended_at=0 但 started_at 晚于 cutoff 的通话被误删")
+	}
+}
+
+// TestPurgeBeforeKeepsHopStreamWithZeroLastTs：last_ts=0 的跳级流时间未知，
+// 必须保留（与通话时间戳为 0 的处理一致）；last_ts 非 0 的旧行仍按 cutoff 删除。
+func TestPurgeBeforeKeepsHopStreamWithZeroLastTs(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertHopStreams("kam1", []HopStreamRow{
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 2, SSRC: 1, Packets: 1, LastTs: 0},
+		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 3, DstPort: 4, SSRC: 2, Packets: 1, LastTs: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PurgeBefore(1000); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=1"); n != 1 {
+		t.Fatal("last_ts=0 的跳级流不得被保留期清理删除")
+	}
+	if n := countRows(t, st, "SELECT COUNT(*) FROM rtp_hop_streams WHERE src_port=3"); n != 0 {
+		t.Fatal("last_ts 非 0 的旧跳级流未清理")
+	}
+}
+
 func TestSchemaMigrationIdempotent(t *testing.T) {
 	// 同一文件二次 Open：第一次建表+迁移，第二次须容忍 duplicate column（幂等）。
 	path := filepath.Join(t.TempDir(), "m.db")
@@ -177,5 +478,111 @@ func TestSchemaMigrationIdempotent(t *testing.T) {
 	// quality_summary 列存在且可写
 	if _, err := s2.db.Exec("UPDATE calls SET quality_summary='?' WHERE 1=0"); err != nil {
 		t.Fatalf("quality_summary 列不存在: %v", err)
+	}
+}
+
+func TestMigrateFromM2DB(t *testing.T) {
+	// 构造一个 M2 时代的库（无 hop/src_ip/group_id 列），再以 v3 Open 打开：
+	// 迁移须成功、旧数据可读且新增列取空值、去重索引不阻挡新写入。
+	path := filepath.Join(t.TempDir(), "m2.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{schemaSQL, schemaM2SQL} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range migrateM2 {
+		if _, err := db.Exec(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem)
+		VALUES('old','sip:a','sip:b','ended',100,200,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO signaling_msgs(call_id,ts,method,status,is_request,raw)
+		VALUES('old',150,'INVITE','',1,'INVITE sip:x SIP/2.0')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO media_legs(call_id,local_ep,remote_ep,codec,direction)
+		VALUES('old','10.0.0.1:1','10.0.0.2:2','PCMA/8000','forward')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("旧 M2 库迁移失败: %v", err)
+	}
+	defer st.Close()
+
+	c, msgs, err := st.CallDetail("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.GroupID != "" || len(msgs) != 1 || msgs[0].Hop != "" || msgs[0].SrcIP != "" {
+		t.Fatalf("旧数据读取不符: call=%+v msgs=%+v", c, msgs)
+	}
+	_, _, legs, _, _, err := st.CallFull("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legs) != 1 || legs[0].Hop != "" {
+		t.Fatalf("旧媒体腿读取不符: %+v", legs)
+	}
+
+	// v3 写入与新索引在迁移后可用
+	if err := st.SaveMsgsHop("kam1", []MsgRow{{CallID: "old", Ts: 300, Method: "BYE", IsRequest: true, Raw: "BYE sip:x SIP/2.0"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", []MsgRow{{CallID: "old", Ts: 300, Method: "BYE", IsRequest: true, Raw: "BYE sip:x SIP/2.0"}}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := st.ListMsgsByCall("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all[1].Hop != "kam1" {
+		t.Fatalf("迁移后写入/去重失败: %+v", all)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "old", GroupID: "g1", StartedAt: 100, EndedAt: 200, State: "ended"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, err := st.CallDetail("old"); err != nil || c.GroupID != "g1" {
+		t.Fatalf("group_id 回写失败: %+v err=%v", c, err)
+	}
+}
+
+func TestListCallIDsByHopsTime(t *testing.T) {
+	s := open(t)
+	rows := func(call, hop string, ts int64) []MsgRow {
+		return []MsgRow{{CallID: call, Ts: ts, Method: "INVITE", IsRequest: true,
+			Raw: "INVITE sip:x SIP/2.0\r\nCall-ID: " + call + "\r\n\r\n"}}
+	}
+	if err := s.SaveMsgsHop("kam1", append(rows("a1", "kam1", 100), rows("c1", "kam1", 5000)...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMsgsHop("fs1", rows("b1", "fs1", 1200)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListCallIDsByHopsTime([]string{"kam1", "fs1"}, 0, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "a1" || got[1] != "b1" {
+		t.Fatalf("候选=%v 应为 [a1 b1]（按时间窗与 hop 过滤、按 call_id 排序）", got)
+	}
+	// 只查 kam1：c1 在窗口外，a1 命中。
+	if got, _ := s.ListCallIDsByHopsTime([]string{"kam1"}, 0, 2000); len(got) != 1 || got[0] != "a1" {
+		t.Fatalf("按 hop 过滤失败：%v", got)
+	}
+	// 空 hop 集合：无候选。
+	if got, err := s.ListCallIDsByHopsTime(nil, 0, 2000); err != nil || len(got) != 0 {
+		t.Fatalf("空 hop 应返回空：%v %v", got, err)
 	}
 }

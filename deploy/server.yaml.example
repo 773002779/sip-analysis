@@ -1,0 +1,7 @@
+listen_addr: :9090
+db: /var/lib/siptrace/sip.db
+web_addr: :8080
+web: true
+idle_timeout_sec: 60
+retention_days: 7
+b2bua_window_ms: 2000

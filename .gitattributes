@@ -1,0 +1,11 @@
+# Web 源码与构建产物统一 LF：dist 的资源哈希由源码内容决定，
+# 若 Linux 检出为 LF、Windows 检出为 CRLF，重新构建会得到不同哈希，
+# 导致 CI 的 web/dist 一致性校验在跨平台时误报。
+.gitattributes text eol=lf
+web/src/** text eol=lf
+web/index.html text eol=lf
+web/vite.config.js text eol=lf
+web/package.json text eol=lf
+web/package-lock.json text eol=lf
+web/dist/index.html text eol=lf
+web/dist/** text eol=lf
