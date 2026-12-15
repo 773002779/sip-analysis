@@ -688,3 +688,48 @@ func TestUpdateGroupProblemSetsRootCause(t *testing.T) {
 		}
 	}
 }
+
+// TestSetCallRootCauseIfUnresolved AI 判定为故障后的根因补写：
+// 「未发现」口径（空/未发现…/已采集段…）被补写；规则真实根因不被覆盖。
+func TestSetCallRootCauseIfUnresolved(t *testing.T) {
+	s := open(t)
+	s.UpsertCall(CallRow{CallID: "a", From: "100", To: "200", State: "ended"})
+	s.UpdateCallAnalysis("a", "未发现故障（仅提示级观察）", "{}")
+	if err := s.SetCallRootCauseIfUnresolved("a", "NAT 会话老化（AI 推测）"); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := s.CallDetail("a")
+	if c.RootCause != "NAT 会话老化（AI 推测）" {
+		t.Fatalf("未发现口径应被补写: %q", c.RootCause)
+	}
+	// 已有规则根因：不覆盖。
+	if err := s.UpdateCallAnalysis("a", "媒体单向（rtpengine→ua-b）", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCallRootCauseIfUnresolved("a", "AI 覆盖"); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ = s.CallDetail("a")
+	if c.RootCause != "媒体单向（rtpengine→ua-b）" {
+		t.Fatalf("规则根因不应被覆盖: %q", c.RootCause)
+	}
+	// 空根因（老数据）也补写。
+	s.UpsertCall(CallRow{CallID: "b", From: "1", To: "2", State: "ended"})
+	if err := s.SetCallRootCauseIfUnresolved("b", "x（AI 推测）"); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ = s.CallDetail("b")
+	if c.RootCause != "x（AI 推测）" {
+		t.Fatalf("空根因应被补写: %q", c.RootCause)
+	}
+	// 「已采集段…」覆盖口径也补写。
+	s.UpsertCall(CallRow{CallID: "c", From: "1", To: "2", State: "ended"})
+	s.UpdateCallAnalysis("c", "已采集段（5 个组件）未发现故障；未采集段（x）不在判定范围", "{}")
+	if err := s.SetCallRootCauseIfUnresolved("c", "y（AI 推测）"); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ = s.CallDetail("c")
+	if c.RootCause != "y（AI 推测）" {
+		t.Fatalf("采集覆盖口径应被补写: %q", c.RootCause)
+	}
+}

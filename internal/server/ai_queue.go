@@ -191,6 +191,12 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 		if err := q.st.SetCallProblem(callID, true); err != nil {
 			return err
 		}
+		// AI 判定为故障但通话根因仍是「未发现」口径（规则/状态机都没定位，
+		// 正是送 AI 的未覆盖场景）：用 AI 推测补写根因，列表不再
+		// 「标红但未发现故障」。规则已有真实根因时不覆盖。
+		if err := q.st.SetCallRootCauseIfUnresolved(callID, d.RootCause+"（AI 推测）"); err != nil {
+			log.Printf("补写通话 %s AI 根因失败: %v", callID, err)
+		}
 		if g.GroupID != "" && g.GroupID != callID {
 			if err := q.st.UpdateGroupProblem(g.GroupID, true); err != nil {
 				return err

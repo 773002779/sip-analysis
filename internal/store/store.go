@@ -632,6 +632,20 @@ func (s *Store) SetCallProblem(callID string, problem bool) error {
 	return err
 }
 
+// SetCallRootCauseIfUnresolved 在通话根因仍是「未发现」口径（空/未发现…/
+// 已采集段…）时用 AI 推测补写：AI 判定为故障后同步 has_problem，但根因
+// 不跟上会出现列表「标红但未发现故障」的自相矛盾。规则根因（488/丢包等
+// 真实结论）不匹配该口径，不会被覆盖。
+func (s *Store) SetCallRootCauseIfUnresolved(callID, cause string) error {
+	if cause == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE calls SET root_cause=? WHERE call_id=? AND
+		(COALESCE(root_cause,'')='' OR root_cause LIKE '未发现%' OR root_cause LIKE '已采集段%')`,
+		cause, callID)
+	return err
+}
+
 // UpdateGroupProblem 把组级问题标记同步到 B2BUA 两腿：任一条腿判定为问题，
 // 整个逻辑通话都应在列表里标红（否则 A/B 腿只标一条，用户看到“漏标”）。
 // 同步为问题时，把原本“未发现故障”的对端腿根因补成组级说明——否则列表
