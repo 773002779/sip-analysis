@@ -70,7 +70,10 @@ agent-kamailio:
   未登记 IP 以 IP 本身作为节点（role=unknown），图不丢流量。
 - 规则结论带 `hop / src / dst / segment / problem`；`calls.has_problem =
   原 SIP 状态机判定 || 任一 Problem 结论`，且 B2BUA 组内两腿同步
-  （`UpdateGroupProblem`）——RTP 异常的通话不会再「漏标」。
+  （`UpdateGroupProblem`）——RTP 异常的通话不会再「漏标」。同步为问题时
+  对端腿原本「未发现故障」的根因补写为组级说明，列表不再出现「标红但
+  描述未发现故障」的自相矛盾；状态机判定异常而规则无问题结论时（如
+  3xx），摘要带失败响应码而不是「未发现故障」。
 - 非问题类规则修正：R-SIG-03 重传键包含报文全文（代理转发的 Via/Route 改写
   不再误判重传）；R-NAT-01 对中继 IP 白名单；R-HOP-02 只比较媒体型 hop。
 
@@ -79,24 +82,35 @@ agent-kamailio:
 规则产出「看到了什么」，分析层产出「最可能是什么、在哪一段、下一步查什么」：
 
 - `Hypothesis{Title, Cause, Component, Segment, Confidence, RuleIDs, Chain, Evidence, NextSteps}`
-  ——每条 Problem 结论映射一条根因假设（如 R-HOP-02 → 媒体段缺失 + 断点在
-  两跳之间的转发路径 + tcpdump 下一步；R-SIG-02 按码值分派：404 注册缺失、
-  488 编码协商、503 并发上限）。
+  ——每条 Problem 结论映射一条根因假设。
+- **保守口径**：文案只陈述观测确证的内容（症状、故障段、断点位置）；
+  证据不足的原因（拒绝码背后的策略、丢包的瓶颈）不下断言，明示「结合
+  组件日志确认或交给 AI 深度诊断」——不做针对特定实验故障的猜测。
 - `calls.root_cause`（列表列）/`root_cause_json`（详情 API `analysis` 字段）；
   组内多腿合并取最严重一条为主结论。
+- **采集覆盖面**（`topology.BuildCoverage`）：无法采集全链路时显式声明
+  「采集覆盖 X/N（已采集：…）；未采集：…」——详情 API `coverage` 字段 +
+  详情页提示条；无问题结论时根因摘要改述为「已采集段未发现故障；未采集段
+  不在判定范围」。跨 hop 比较只在已部署采集点之间进行，未部署的组件天然
+  不参与，不会因覆盖不全产生假阳性。
 
-## 4. Web：拓扑图 / 信令阶梯 / 根因面板（ECharts）
+## 4. Web：拓扑图 / 信令时序表 / 根因面板（ECharts）
 
-- **组件拓扑**（`CallTopology.vue`）：节点按通话链横排，信令实线（方法×次数）、
-  媒体虚线（包数/丢包率），问题节点/边标红；hover 看角色/IP。
-- **信令阶梯**（`SignalLadder.vue`）：X 轴组件列、Y 轴相对时间，每条跨组件
-  观测一支箭头（请求蓝、响应绿、问题红）。发送方自己的采集点天然去重
-  （由下一跳的观测补上）。
+- **组件拓扑**（`CallTopology.vue`）：组件为圆角框（名称+IP），RTP 按端点对
+  画带方向的箭头并标注端口（`端口→端口 · 包数`，A/B 腿天然分开），信令按
+  组件对合并为一条弧线（不重复）；问题组件红框加 ⚠、异常媒体段红线；
+  线条用固定「弧顶高度」错开，远距离连线不拱出画布。
+- **信令时序表**：X 轴组件列/时间相对零点的阶梯图已移除，保留表格形式
+  （采集点/方向/Method/Status/相对时间），**点击行展开该报文原文**（替代
+  底部整列报文折叠块）。
+- **列表筛选**：时间区间（datetime-local）、是否异常（三态）、Call-ID/
+  主叫/被叫模糊匹配（`GET /api/calls` 参数化查询）。
 - **根因面板**（`RootCausePanel.vue`）：规则分析 + AI 结论 + 知识库命中 +
-  人工反馈表单（见 §6）。
-- API：`GET /api/calls/{id}` 新增 `analysis/topology/sequence/knowledge/ai/aiEnabled`
+  人工反馈表单（见 §6）；规则未定位根因时明示「交给 AI 或人工确认」。
+- API：`GET /api/calls/{id}` 新增 `analysis/topology/sequence/knowledge/ai/aiEnabled/coverage`
   （`findings` 行新增 `Segment/Hop/Cause/Problem/Source`，`call` 新增
-  `RootCause/AIStatus`）；新增 `POST /api/calls/{id}/analyze`（手动 AI，202/409）、
+  `RootCause/AIStatus`）；`GET /api/calls` 支持 `problem/call_id/from/to/
+  since/until` 筛选；新增 `POST /api/calls/{id}/analyze`（手动 AI，202/409）、
   `POST /api/calls/{id}/feedback`（人工反馈，见 §6）、`GET /api/kb`。
 
 ## 5. AI 根因分析（OpenAI 兼容，`internal/ai` + `internal/server/ai_queue.go`）
@@ -113,9 +127,13 @@ ai:
   trigger: uncovered                      # uncovered | manual | always
 ```
 
-- **触发是覆盖度评估**（用户语义：规则能准确定位就不打扰 AI）：
-  - `covered` = 存在 `Problem` 且置信度 ≥0.7 的结论（规则已定位）
+- **触发是覆盖度评估**（用户语义：规则能准确定位就不打扰 AI，优先准确率
+  而不是诊断率）：
+  - `covered` = 存在**定位型**问题结论（R-HOP-01/02、R-MEDIA-03——跨采集点
+    不对称观测本身即故障点定位）且置信度 ≥0.7，或人工确认的自定义规则命中，
     **或** 知识库命中已知根因；
+  - 症状型规则（拒绝码 R-SIG-02、丢包率 R-MEDIA-01、中途中断 R-MEDIA-07
+    等）只陈述「看到了什么」，不构成根因定位——这类问题通话交给 AI 推测；
   - `uncovered`：未覆盖的问题通话自动入队；`manual`：只接受详情页按钮；
     `always`：问题通话一律入队（结论与规则并列展示）。
 - Prompt 只含结构化元数据（组件清单/结论/腿/流统计/信令时间线前 80 条），

@@ -13,7 +13,22 @@ async function post(url, body) {
   if (!r.ok) throw new Error(text || `HTTP ${r.status}`)
   try { return JSON.parse(text) } catch { return {} }
 }
-export const listCalls = (q = '') => get(`/api/calls${q}`)
+
+// listCalls 支持列表筛选：{problem: '1'|'0'|'', callId, from, to, since, until, limit}。
+// since/until 为 Date 或 ISO 字符串，转 RFC3339 交给后端 parseTimeParam。
+export function listCalls(params = {}) {
+  const q = new URLSearchParams()
+  if (params.problem) q.set('problem', params.problem)
+  if (params.callId) q.set('call_id', params.callId.trim())
+  if (params.from) q.set('from', params.from.trim())
+  if (params.to) q.set('to', params.to.trim())
+  const toIso = (v) => (v instanceof Date ? v.toISOString() : (v ? new Date(v).toISOString() : ''))
+  if (params.since && toIso(params.since)) q.set('since', toIso(params.since))
+  if (params.until && toIso(params.until)) q.set('until', toIso(params.until))
+  if (params.limit) q.set('limit', String(params.limit))
+  const qs = q.toString()
+  return get(`/api/calls${qs ? '?' + qs : ''}`)
+}
 export const callDetail = (id) => get(`/api/calls/${encodeURIComponent(id)}`)
 export const analyzeCall = (id) => post(`/api/calls/${encodeURIComponent(id)}/analyze`)
 export const feedbackCall = (id, payload) => post(`/api/calls/${encodeURIComponent(id)}/feedback`, payload)

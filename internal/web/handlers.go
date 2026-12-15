@@ -25,12 +25,30 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 func handleListCalls(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
 		if limit <= 0 {
 			limit = 50
 		}
+		if limit > 500 {
+			limit = 500
+		}
+		var problem *bool // 三态：空=全部、1=只看问题、0=只看正常
+		switch q.Get("problem") {
+		case "1":
+			v := true
+			problem = &v
+		case "0":
+			v := false
+			problem = &v
+		}
 		calls, err := st.ListCalls(store.CallFilter{
-			Limit: limit, OnlyProblem: r.URL.Query().Get("problem") == "1",
+			Limit: limit, Problem: problem,
+			CallID: strings.TrimSpace(q.Get("call_id")),
+			From:   strings.TrimSpace(q.Get("from")),
+			To:     strings.TrimSpace(q.Get("to")),
+			SinceMs: parseTimeParam(q.Get("since")),
+			UntilMs: parseTimeParam(q.Get("until")),
 		})
 		if err != nil {
 			log.Printf("查询通话列表失败: %v", err)
@@ -39,6 +57,22 @@ func handleListCalls(st *store.Store) http.HandlerFunc {
 		}
 		writeJSON(w, calls)
 	}
+}
+
+// parseTimeParam 把时间参数转 unix 毫秒：支持 RFC3339 与毫秒数值；
+// 空/非法返回 0（不过滤）。
+func parseTimeParam(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UnixMilli()
+	}
+	return 0
 }
 
 // hopsOfParts 汇总信令/媒体腿/RTP 流中出现过的 hop，去重后升序返回。
@@ -121,10 +155,28 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 			"topology":    graph,
 			"sequence":    ladder,
 			"knowledge":   knowledge,
+			"coverage":    coverageView(st, o, hopsOfParts(msgs, legs, streams)),
 			"aiEnabled":   o.AIEnabled && o.Analyze != nil,
 			"ai":          aiView(c),
 		})
 	}
+}
+
+// coverageView 计算详情页的采集覆盖面：拓扑组件全集 × 已注册 agent ×
+// 本通话实际观测 hop。组件清单或 agent 注册表不可用时返回零值（前端隐藏）。
+func coverageView(st *store.Store, o Options, hops []string) topology.Coverage {
+	if len(o.Components) == 0 {
+		return topology.Coverage{}
+	}
+	agents, err := st.ListAgents()
+	if err != nil || len(agents) == 0 {
+		return topology.Coverage{}
+	}
+	ids := make([]string, 0, len(agents))
+	for _, a := range agents {
+		ids = append(ids, a.AgentID)
+	}
+	return topology.BuildCoverage(o.Components, ids, hops)
 }
 
 // handleAnalyze 手动触发一次 AI 深度诊断（异步）。

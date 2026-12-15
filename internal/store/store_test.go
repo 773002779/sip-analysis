@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -584,5 +585,106 @@ func TestListCallIDsByHopsTime(t *testing.T) {
 	// 空 hop 集合：无候选。
 	if got, err := s.ListCallIDsByHopsTime(nil, 0, 2000); err != nil || len(got) != 0 {
 		t.Fatalf("空 hop 应返回空：%v %v", got, err)
+	}
+}
+
+func TestListCallsFilters(t *testing.T) {
+	s := open(t)
+	base := int64(1_000_000)
+	seed := func(id, from, to string, ts int64, problem bool) {
+		t.Helper()
+		if err := s.UpsertCall(CallRow{CallID: id, From: from, To: to, State: "ended",
+			StartedAt: ts, HasProblem: problem}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("c1", "sip:100@10.0.0.1", "sip:300@10.0.0.3", base+100, true)
+	seed("c2", "sip:200@10.0.0.2", "sip:300@10.0.0.3", base+200, false)
+	seed("c3", "sip:100@10.0.0.1", "sip:400@10.0.0.4", base+300, true)
+
+	cases := []struct {
+		name   string
+		filter CallFilter
+		want   []string
+	}{
+		{"Call-ID 模糊", CallFilter{CallID: "c2", Limit: 10}, []string{"c2"}},
+		{"Call-ID 模糊多命中", CallFilter{CallID: "c", Limit: 10}, []string{"c3", "c2", "c1"}},
+		{"主叫模糊", CallFilter{From: "100", Limit: 10}, []string{"c3", "c1"}},
+		{"被叫模糊", CallFilter{To: "400", Limit: 10}, []string{"c3"}},
+		{"只看问题", CallFilter{Problem: boolPtr(true), Limit: 10}, []string{"c3", "c1"}},
+		{"只看正常", CallFilter{Problem: boolPtr(false), Limit: 10}, []string{"c2"}},
+		{"时间下界", CallFilter{SinceMs: base + 250, Limit: 10}, []string{"c3"}},
+		{"时间上界", CallFilter{UntilMs: base + 150, Limit: 10}, []string{"c1"}},
+		{"时间区间", CallFilter{SinceMs: base + 150, UntilMs: base + 250, Limit: 10}, []string{"c2"}},
+		{"组合", CallFilter{From: "100", Problem: boolPtr(false), Limit: 10}, nil},
+	}
+	for _, tc := range cases {
+		rows, err := s.ListCalls(tc.filter)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got := make([]string, 0, len(rows))
+		for _, r := range rows {
+			got = append(got, r.CallID)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got=%v want=%v", tc.name, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: got=%v want=%v", tc.name, got, tc.want)
+			}
+		}
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// TestUpdateGroupProblemSetsRootCause 组内同步问题标记时，原本正常（根因是
+// “未发现故障”）的对端腿必须补上组级说明，而检出腿自身的根因不能被覆盖。
+func TestUpdateGroupProblemSetsRootCause(t *testing.T) {
+	s := open(t)
+	s.UpsertCall(CallRow{CallID: "a", From: "100", To: "200", State: "ended", HasProblem: true})
+	s.UpsertCall(CallRow{CallID: "b", From: "200", To: "100", State: "ended"})
+	if err := s.UpdateCallAnalysis("a", "RTP 在 natsim→ua-b 丢弃", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGroups(map[string]string{"a": "g", "b": "g"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateGroupProblem("g", true); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := s.ListCalls(CallFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a, b CallRow
+	for _, c := range calls {
+		switch c.CallID {
+		case "a":
+			a = c
+		case "b":
+			b = c
+		}
+	}
+	if !b.HasProblem {
+		t.Fatalf("对端腿应被同步标记: %+v", b)
+	}
+	if !strings.Contains(b.RootCause, "同组") {
+		t.Fatalf("对端腿根因应为组级说明: %q", b.RootCause)
+	}
+	if a.RootCause != "RTP 在 natsim→ua-b 丢弃" {
+		t.Fatalf("检出腿自身根因被覆盖: %q", a.RootCause)
+	}
+	// 幂等重放：检出腿根因不被改写。
+	if err := s.UpdateGroupProblem("g", true); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ = s.ListCalls(CallFilter{Limit: 10})
+	for _, c := range calls {
+		if c.CallID == "a" && c.RootCause != "RTP 在 natsim→ua-b 丢弃" {
+			t.Fatalf("重放后检出腿根因被覆盖: %q", c.RootCause)
+		}
 	}
 }

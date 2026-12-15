@@ -37,10 +37,16 @@ type CallRow struct {
 	AIJSON        string // AI 根因结果（source=ai 的结构化 JSON）
 }
 
-// CallFilter 是列表过滤条件（v1：时间倒序 + limit）。
+// CallFilter 是列表过滤条件：模糊匹配（Call-ID/主叫/被叫）、开始时间区间、
+// 问题标记三态（nil=全部）与 limit。
 type CallFilter struct {
-	Limit       int
-	OnlyProblem bool
+	Limit   int
+	Problem *bool  // nil=不过滤；true=只看问题通话；false=只看正常通话
+	CallID  string // Call-ID 模糊匹配
+	From    string // 主叫地址模糊匹配
+	To      string // 被叫地址模糊匹配
+	SinceMs int64  // 开始时间下界（unix 毫秒）
+	UntilMs int64  // 开始时间上界
 }
 
 type Store struct{ db *sql.DB }
@@ -215,9 +221,34 @@ func (s *Store) UpsertCall(c CallRow) error {
 func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id," +
 		"COALESCE(diag_summary,''),COALESCE(root_cause,''),COALESCE(ai_status,'') FROM calls"
+	var conds []string
 	args := []any{}
-	if f.OnlyProblem {
-		q += " WHERE has_problem=1"
+	if f.Problem != nil {
+		conds = append(conds, "has_problem=?")
+		args = append(args, boolInt(*f.Problem))
+	}
+	if f.CallID != "" {
+		conds = append(conds, "call_id LIKE ?")
+		args = append(args, "%"+f.CallID+"%")
+	}
+	if f.From != "" {
+		conds = append(conds, "from_uri LIKE ?")
+		args = append(args, "%"+f.From+"%")
+	}
+	if f.To != "" {
+		conds = append(conds, "to_uri LIKE ?")
+		args = append(args, "%"+f.To+"%")
+	}
+	if f.SinceMs > 0 {
+		conds = append(conds, "started_at >= ?")
+		args = append(args, f.SinceMs)
+	}
+	if f.UntilMs > 0 {
+		conds = append(conds, "started_at <= ?")
+		args = append(args, f.UntilMs)
+	}
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
 	}
 	q += " ORDER BY started_at DESC LIMIT ?"
 	args = append(args, f.Limit)
@@ -595,12 +626,22 @@ func (s *Store) SetCallProblem(callID string, problem bool) error {
 
 // UpdateGroupProblem 把组级问题标记同步到 B2BUA 两腿：任一条腿判定为问题，
 // 整个逻辑通话都应在列表里标红（否则 A/B 腿只标一条，用户看到“漏标”）。
+// 同步为问题时，把原本“未发现故障”的对端腿根因补成组级说明——否则列表
+// 出现“标红但描述未发现故障”的自相矛盾（对端腿自己的规则结论是空的）。
 func (s *Store) UpdateGroupProblem(groupID string, problem bool) error {
 	if groupID == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`UPDATE calls SET has_problem=? WHERE call_id=? OR call_id IN
-		(SELECT call_id FROM call_groups WHERE group_id=?)`, boolInt(problem), groupID, groupID)
+	q := `UPDATE calls SET has_problem=? WHERE call_id=? OR call_id IN
+		(SELECT call_id FROM call_groups WHERE group_id=?)`
+	args := []any{boolInt(problem), groupID, groupID}
+	if problem {
+		q = `UPDATE calls SET has_problem=1,
+			root_cause=CASE WHEN has_problem=0 THEN '同组对端腿检出故障（B2BUA 组问题）' ELSE root_cause END
+			WHERE call_id=? OR call_id IN (SELECT call_id FROM call_groups WHERE group_id=?)`
+		args = []any{groupID, groupID}
+	}
+	_, err := s.db.Exec(q, args...)
 	return err
 }
 
