@@ -147,3 +147,14 @@ func TestLoadGroupFallbackAndDedup(t *testing.T) {
 		t.Fatalf("退回单条通话的空观测: %+v", g)
 	}
 }
+
+func TestFingerprintExcludesDerivedFindings(t *testing.T) {
+	rows := []FindingRow{
+		{RuleID: "R-MEDIA-03", Category: "媒体质量", Segment: "a→b", Problem: true},
+		{RuleID: "AI-01", Source: "ai", Segment: "", Problem: true},        // AI 结论：派生
+		{RuleID: "C-0001", Category: "custom", Segment: "a→b", Problem: true}, // 自定义规则：派生
+	}
+	if got := Fingerprint(rows); got != "R-MEDIA-03@a→b" {
+		t.Fatalf("派生结论不应进指纹: %q", got)
+	}
+}

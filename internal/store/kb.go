@@ -233,13 +233,14 @@ func (s *Store) LoadGroup(callID string) (GroupData, []MsgRow, []LegRow, []Strea
 }
 
 // Fingerprint 计算症状指纹：问题结论的 "ruleID@segment" 升序去重拼接。
-// AI 结论（source=ai）不算症状——否则 AI 落库后指纹变化会导致幂等失效、
-// 知识库匹配错位。无问题结论返回空串（不参与知识库匹配）。
+// 派生结论不算症状——AI 结论（source=ai）与自定义规则结论（category=custom）
+// 是对本通话的分析产物：计入指纹会导致 AI 落库/规则创建后指纹漂移，
+// 知识库匹配错位、幂等失效。无问题结论返回空串（不参与知识库匹配）。
 func Fingerprint(rows []FindingRow) string {
 	seen := map[string]bool{}
 	var items []string
 	for _, f := range rows {
-		if !f.Problem || f.RuleID == "" || f.Source == "ai" {
+		if !f.Problem || f.RuleID == "" || f.Source == "ai" || f.Category == "custom" {
 			continue
 		}
 		k := f.RuleID + "@" + f.Segment
