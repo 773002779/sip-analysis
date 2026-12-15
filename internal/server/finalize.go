@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"time"
 
+	"siptrace/internal/analysis"
+	"siptrace/internal/config"
 	"siptrace/internal/correlate"
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
@@ -90,6 +93,16 @@ func (r *Runtime) FinalizeNow(callID string) error {
 	for _, m := range members {
 		if err := r.finalizeMember(m, gid, perMember[m], groupViews); err != nil {
 			return err
+		}
+	}
+	// 组级问题标记：任一条腿判为问题，B2BUA 两腿都标红，列表/过滤才一致。
+	if gid != "" {
+		if hp, err := r.st.GroupHasProblem(gid); err != nil {
+			log.Printf("读取组 %s 问题标记失败: %v", gid, err)
+		} else if hp {
+			if err := r.st.UpdateGroupProblem(gid, true); err != nil {
+				log.Printf("同步组 %s 问题标记失败: %v", gid, err)
+			}
 		}
 	}
 	return nil
@@ -288,11 +301,17 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 			media.RegisterSDP(reg, callID, m, row.Ts, seen, offerAddr)
 		}
 		ruleLegs := reg.LegsOf(callID)
+		for i := range ruleLegs {
+			ruleLegs[i].Hop = hop
+		}
 		hopStats, err := hopStatsOf(r.st, hop)
 		if err != nil {
 			// 读库失败不能降级成空流列表：否则 R-HOP-02/R-MEDIA-04 会基于
 			// 虚假的“无媒体”事实产出严重误报。返回错误让 Sweep 保留脏标记重试。
 			return nil, err
+		}
+		for i := range hopStats {
+			hopStats[i].Hop = hop
 		}
 		matched := reg.Match(hopStats)
 		var mine []rtp.StreamStats
@@ -318,7 +337,67 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 		views = append(views, hopView{hop: hop, call: hc, ruleLegs: ruleLegs,
 			streams: mine, offerAddr: offerAddr[callID], dbLegs: dbLegs, dbStreams: dbStreams})
 	}
+	// 媒体中继/NAT 节点通常没有 SIP（没有 Call-ID，进不了 hop 视图），但它们
+	// 的 RTP 是拓扑上的关键一段。把与该通话腿端点匹配的流按 hop 入库，只用于
+	// 拓扑/媒体边展示；不参与规则（避免同一路媒体被重复归因）。
+	if err := r.appendRelayViews(callID, views); err != nil {
+		return nil, err
+	}
 	return views, nil
+}
+
+// appendRelayViews 为 media-relay/nat 组件补 hop 视图：只填 dbStreams。
+func (r *Runtime) appendRelayViews(callID string, views []hopView) error {
+	have := map[string]bool{}
+	var legs []media.LegRow
+	for _, v := range views {
+		have[v.hop] = true
+		legs = append(legs, v.ruleLegs...)
+	}
+	if len(legs) == 0 {
+		return nil
+	}
+	agents, err := r.st.ListAgents()
+	if err != nil {
+		return err
+	}
+	for _, a := range agents {
+		if a.AgentID == "" || have[a.AgentID] {
+			continue
+		}
+		role := r.inv.Role(a.AgentID)
+		if role != config.RoleMediaRelay && role != config.RoleNAT {
+			continue
+		}
+		stats, err := hopStatsOf(r.st, a.AgentID)
+		if err != nil {
+			return err
+		}
+		var rows []store.StreamRow
+		for _, s := range stats {
+			if s.Packets <= 0 || !touchesLegs(s, legs) {
+				continue
+			}
+			rows = append(rows, toStreamRow(callID, a.AgentID, s))
+		}
+		if len(rows) > 0 {
+			views = append(views, hopView{hop: a.AgentID, dbStreams: rows})
+		}
+	}
+	return nil
+}
+
+// touchesLegs 判断流是否触碰任一腿端点（ip:port 精确匹配）。
+func touchesLegs(s rtp.StreamStats, legs []media.LegRow) bool {
+	src, dst := s.SrcIP+":"+strconv.Itoa(s.SrcPort), s.DstIP+":"+strconv.Itoa(s.DstPort)
+	for _, l := range legs {
+		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
+			if ep != "" && (src == ep || dst == ep) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // finalizeMember 用 buildViews 的结果为本成员跑规则并落库；
@@ -359,8 +438,13 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		SDPOfferAddr: offerAddr,
 		StreamIPs:    rules.StreamIPs(allStreams),
 		Hops:         groupViews,
+		MediaHops:    r.mediaHops(),
+		RelayIPs:     r.relayIPs(),
 	}
 	findings := rules.Evaluate(inp)
+	// 自定义规则（知识库反馈「写入规则」生成）：条件命中则追加结论，
+	// 与内置规则同一套落库/根因链路。
+	findings = append(findings, r.evalCustomRules(inp, findings)...)
 	// server 侧没有本地采集管线，规则命中计数在这里补齐（与 pipeline 同口径：
 	// 每条 finding 一次，低基数 rule_id × severity）。重复收尾会重复计数，
 	// 与幂等落库不同——计数器语义是“评估次数”而非“去重后的结论数”。
@@ -380,7 +464,11 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	}
 	rows := make([]store.FindingRow, 0, len(findings))
 	ts := findingsTs(merged)
+	hasProblem := merged.HasProblem
 	for _, f := range findings {
+		if f.Problem {
+			hasProblem = true
+		}
 		ev := []byte("[]")
 		if f.Evidence != nil {
 			if b, err := json.Marshal(f.Evidence); err == nil {
@@ -389,15 +477,31 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		}
 		rows = append(rows, store.FindingRow{CallID: callID, RuleID: f.RuleID, Category: f.Category,
 			Severity: f.Severity, Confidence: f.Confidence, Text: f.Text,
-			EvidenceJSON: string(ev), Source: "rule", Ts: ts})
+			EvidenceJSON: string(ev), Source: "rule", Ts: ts,
+			Hop:          f.Hop,
+			SrcComponent: r.inv.NodeID(f.SrcIP),
+			DstComponent: r.inv.NodeID(f.DstIP),
+			Segment:      analysis.SegmentOf(f, r.inv),
+			Cause:        analysis.CauseFor(f, r.inv),
+			Problem:      f.Problem,
+		})
 	}
 	if err := r.st.ReplaceFindings(callID, rows); err != nil {
 		log.Printf("保存通话 %s 诊断失败: %v", callID, err)
 		return err
 	}
-	cr := callRow(merged, gid)
+	// 根因分析：规则现象 → 组件段/因果链/下一步；随通话落库，列表可直接展示。
+	res := analysis.Analyze(merged, findings, r.inv)
+	rootJSON := "{}"
+	if b, err := json.Marshal(res); err == nil {
+		rootJSON = string(b)
+	}
+	cr := callRow(merged, gid, hasProblem)
 	if err := r.st.UpsertCall(cr); err != nil {
 		return err
+	}
+	if err := r.st.UpdateCallAnalysis(callID, res.Summary, rootJSON); err != nil {
+		log.Printf("回写通话 %s 根因失败: %v", callID, err)
 	}
 	if len(findings) > 0 {
 		if err := r.st.UpdateDiagSummary(callID, rules.Summarize(findings)); err != nil {
@@ -407,7 +511,58 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		// 二次收尾结论被清空时同步清摘要，避免旧摘要继续声称已删除的结论。
 		log.Printf("清空通话 %s 诊断摘要失败: %v", callID, err)
 	}
+	// 覆盖度评估：规则已精准定位（Problem 且置信度达标）或知识库命中
+	// 已知根因时不再送 AI；未覆盖的问题通话按 ai.trigger 策略自动入队。
+	r.autoEnqueueAI(callID, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(rows))
 	return nil
+}
+
+// autoEnqueueAI 在知识库命中（计为已覆盖并累加命中数）后按策略触发 AI。
+func (r *Runtime) autoEnqueueAI(callID string, hasProblem, covered bool, fp string) {
+	if r.aiq == nil || !hasProblem {
+		return
+	}
+	if !covered && fp != "" {
+		if hits, err := r.st.KBByFingerprint(fp); err != nil {
+			log.Printf("知识库匹配失败（Call-ID=%s）：%v", callID, err)
+		} else if len(hits) > 0 {
+			covered = true
+			if err := r.st.BumpKBHits(fp); err != nil {
+				log.Printf("知识库命中计数失败（Call-ID=%s）：%v", callID, err)
+			}
+		}
+	}
+	r.aiq.AutoEnqueue(callID, hasProblem, covered)
+}
+
+// mediaHops 标记每个已登记 agent 是否应看到媒体（信令代理为 false）。
+func (r *Runtime) mediaHops() map[string]bool {
+	agents, err := r.st.ListAgents()
+	if err != nil || len(agents) == 0 {
+		return nil // 无拓扑信息：保持旧行为（所有 hop 都参与 R-HOP-02）
+	}
+	m := make(map[string]bool, len(agents))
+	for _, a := range agents {
+		m[a.AgentID] = r.inv.MediaCapable(a.AgentID)
+	}
+	return m
+}
+
+// relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单）。
+func (r *Runtime) relayIPs() map[string]bool {
+	m := map[string]bool{}
+	for _, c := range r.cfg.Topology.Components {
+		if c.Role != config.RoleMediaRelay && c.Role != config.RoleB2BUA {
+			continue
+		}
+		for _, ip := range c.IPs {
+			m[ip] = true
+		}
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 // rebuildCall 从库中信令重建对话状态（时间升序喂入状态机）。
@@ -511,8 +666,8 @@ func hopViewCallID(v rules.HopView) string {
 	return v.Call.CallID
 }
 
-func callRow(c *dialog.Call, gid string) store.CallRow {
-	row := store.CallRow{CallID: c.CallID, From: c.From, To: c.To, State: c.State.String(), HasProblem: c.HasProblem, GroupID: gid}
+func callRow(c *dialog.Call, gid string, hasProblem bool) store.CallRow {
+	row := store.CallRow{CallID: c.CallID, From: c.From, To: c.To, State: c.State.String(), HasProblem: hasProblem, GroupID: gid}
 	if !c.StartedAt.IsZero() {
 		row.StartedAt = c.StartedAt.UnixMilli()
 	}

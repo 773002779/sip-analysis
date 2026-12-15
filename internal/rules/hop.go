@@ -120,6 +120,7 @@ func ruleHop01(in Input) *Finding {
 			Severity: SeverityImportant, Confidence: 0.8,
 			Text:     text,
 			Evidence: []Evidence{{Type: "msg", Ref: "hop:" + observed[0] + "→" + missing[0], Ts: firstTs[k]}},
+			Hop:      missing[0], PeerHop: observed[0], Problem: true,
 		}
 	}
 	return nil
@@ -130,7 +131,9 @@ func ruleHop01(in Input) *Finding {
 // （单向/丢包/路由）。
 //
 // 已知局限：在"仅信令节点 + 媒体旁路（RTP bypass）"的拓扑里，正常通话也会
-// 因该 hop 没有媒体而被报成严重；M4 的拓扑角色（hop 角色）将为该判定加门控。
+// 因该 hop 没有媒体而被报成严重。Input.MediaHops 给出拓扑角色门控：信令
+// 代理（sip-proxy）默认旁路媒体，不参与本规则；nil 表示无角色信息，保持
+// 旧行为。
 //
 // 先按 DISTINCT hop 归并流（同一 hop 的多条视图取并集、按五元组去重），
 // 再对 hop 两两比较；因此同一 hop 的多条视图不会自比出"hop X→hop X"的
@@ -145,6 +148,9 @@ func ruleHop02(in Input) *Finding {
 	for _, v := range views {
 		if v.Call == nil {
 			continue
+		}
+		if in.MediaHops != nil && !in.MediaHops[v.Hop] {
+			continue // 信令代理等旁路媒体的节点：没有媒体不是故障
 		}
 		if union[v.Hop] == nil {
 			union[v.Hop] = map[streamTuple]rtp.StreamStats{}
@@ -231,6 +237,7 @@ func hopStreamFinding(from, to string, s rtp.StreamStats) *Finding {
 			s.DstIP + ":" + strconv.Itoa(s.DstPort) + " 在 hop " + from +
 			" 观测到，hop " + to + " 未观测到（媒体段缺失）",
 		Evidence: []Evidence{{Type: "stream", Ref: "hop:" + from + "→" + to, Ts: s.LastTs}},
+		Hop:      to, PeerHop: from, SrcIP: s.SrcIP, DstIP: s.DstIP, Problem: true,
 	}
 }
 

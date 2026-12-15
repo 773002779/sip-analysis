@@ -1,19 +1,31 @@
-# siptrace 实验室部署（与 /opt/lab/huawu/lab 的 siplab compose 共存）
+# siptrace 实验室部署（sidecar 模型：与 /opt/lab/huawu/lab 的 siplab compose 共存）
 #
-# 用法（宿主机上，仓库根目录）：
+# 用法（在宿主机上、仓库根目录）：
 #   bash deploy/docker/install-lab.sh
 # 或手动：
 #   docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
 #   docker compose -f deploy/docker/docker-compose.lab.yml up -d
 #
-# 关键点：
-#   - server 与 agent 都用 host 网络：agent 要抓宿主 veth，server 端口
-#     （9090/8080）直接暴露在虚拟机网卡上；
-#   - agent 用“目标容器名 → host 侧 veth”动态解析，kamailio/FS 被
-#     fault.sh 重启后自动跟随，不中断采集；
-#   - 不改动 siplab 的 compose/网络，只读 docker.sock 与 veth。
+# 关键点（M4 起，生产同构）：
+#   - server 用 host 网络：gRPC :9090、Web :8080 暴露在虚拟机网卡上；
+#   - 6 个 agent 全部是「组件内容器」sidecar：network_mode: container:siplab-<组件>-1，
+#     直接抓组件 netns 内的 eth0——不再挂 docker.sock、不再解析宿主 veth；
+#   - agent → server 走组件所在 docker 网段的网关（宿主在桥上的地址：
+#     sig-net 172.20.0.1 / b-net 172.21.0.1）；
+#   - 指标端口绑定在组件 netns 内，宿主以组件 IP 访问（如 172.20.0.10:9103/metrics）；
+#   - fault.sh 重建 kamailio/FS 后 sidecar 容器会随 netns 消失而退出，
+#     watch-agents.sh（systemd）负责对齐新容器自动重挂。
+#   - mockai 是本地 mock OpenAI 端点（host 网络 :18081）：验证 AI 根因链路用，
+#     生产换真实 base_url/model/key（api key 只经 SIPTRACE_AI_API_KEY 环境变量）。
 
 name: siptrace
+
+x-agent: &agent
+  image: ${SIPTRACE_IMAGE:-siptrace:lab}
+  restart: unless-stopped
+  volumes:
+    - ${SIPTRACE_CONFIG_DIR:-/opt/siptrace/config}:/etc/siptrace:ro
+    - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
 
 services:
   server:
@@ -26,43 +38,48 @@ services:
       - ${SIPTRACE_CONFIG_DIR:-/opt/siptrace/config}:/etc/siptrace:ro
       - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
 
-  # A 侧采集点：ua-a 的 veth。能看到 A 的 REGISTER/INVITE/ACK/BYE 与 A 腿 RTP。
-  agent-ua-a:
+  # AI mock 端点（实验室链路验证；生产删除本服务并改 server.yaml 的 ai.base_url）。
+  mockai:
     image: ${SIPTRACE_IMAGE:-siptrace:lab}
-    container_name: siptrace-agent-ua-a
+    container_name: siptrace-mockai
     network_mode: host
     restart: unless-stopped
-    depends_on: [server]
-    entrypoint: ["/usr/local/bin/agent-entrypoint.sh"]
-    environment:
-      AGENT_ID: ua-a
-      TARGET_CONTAINER: ${UA_A_CONTAINER:-siplab-ua-a-1}
-      SERVER_ADDR: 127.0.0.1:9090
-      METRICS_ADDR: :9101
-      RING_DIR: /var/lib/siptrace/pcap/ua-a
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ${SIPTRACE_DOCKER_CLI:-/usr/bin/docker}:/usr/local/bin/docker:ro
-      - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
-    cap_add: ["NET_RAW", "NET_ADMIN"]
+    command: ["mockai", "-addr", ":18081"]
 
-  # B 侧采集点：ua-b 的 veth。B 在 natsim 之后，F1/F6 这类“中间设备丢媒体”
-  # 只有在 B 侧才能看到“只发不收”；A 侧和其它 hop 都看到 RTP 正常。
+  # ---- 6 个组件 sidecar agent：抓组件容器 netns 内的 eth0 ----
+
+  agent-ua-a:
+    <<: *agent
+    container_name: siptrace-agent-ua-a
+    network_mode: "container:${UA_A_CONTAINER:-siplab-ua-a-1}"
+    command: ["agent", "-config", "/etc/siptrace/agents/ua-a.yaml"]
+
+  agent-kamailio:
+    <<: *agent
+    container_name: siptrace-agent-kamailio
+    network_mode: "container:${KAMAILIO_CONTAINER:-siplab-kamailio-1}"
+    command: ["agent", "-config", "/etc/siptrace/agents/kamailio.yaml"]
+
+  agent-freeswitch:
+    <<: *agent
+    container_name: siptrace-agent-freeswitch
+    network_mode: "container:${FREESWITCH_CONTAINER:-siplab-freeswitch-1}"
+    command: ["agent", "-config", "/etc/siptrace/agents/freeswitch.yaml"]
+
+  agent-rtpengine:
+    <<: *agent
+    container_name: siptrace-agent-rtpengine
+    network_mode: "container:${RTPENGINE_CONTAINER:-siplab-rtpengine-1}"
+    command: ["agent", "-config", "/etc/siptrace/agents/rtpengine.yaml"]
+
+  agent-natsim:
+    <<: *agent
+    container_name: siptrace-agent-natsim
+    network_mode: "container:${NATSIM_CONTAINER:-siplab-natsim-1}"
+    command: ["agent", "-config", "/etc/siptrace/agents/natsim.yaml"]
+
   agent-ua-b:
-    image: ${SIPTRACE_IMAGE:-siptrace:lab}
+    <<: *agent
     container_name: siptrace-agent-ua-b
-    network_mode: host
-    restart: unless-stopped
-    depends_on: [server]
-    entrypoint: ["/usr/local/bin/agent-entrypoint.sh"]
-    environment:
-      AGENT_ID: ua-b
-      TARGET_CONTAINER: ${UA_B_CONTAINER:-siplab-ua-b-1}
-      SERVER_ADDR: 127.0.0.1:9090
-      METRICS_ADDR: :9102
-      RING_DIR: /var/lib/siptrace/pcap/ua-b
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ${SIPTRACE_DOCKER_CLI:-/usr/bin/docker}:/usr/local/bin/docker:ro
-      - ${SIPTRACE_DATA_DIR:-/opt/siptrace/data}:/var/lib/siptrace
-    cap_add: ["NET_RAW", "NET_ADMIN"]
+    network_mode: "container:${UA_B_CONTAINER:-siplab-ua-b-1}"
+    command: ["agent", "-config", "/etc/siptrace/agents/ua-b.yaml"]

@@ -9,6 +9,7 @@ import (
 
 // StreamStats 是一条单向流的累计统计。
 type StreamStats struct {
+	Hop              string // 采集点（agent_id）；单机/回放为空
 	SrcIP, DstIP     string
 	SrcPort, DstPort int
 	SSRC             uint32

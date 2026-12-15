@@ -59,11 +59,23 @@ var (
 			Help: "agent 上报失败（重试耗尽）总数",
 		},
 	)
+	aiRequests = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "siptrace_ai_requests_total",
+			Help: "AI 根因分析请求总数（status: ok|error）",
+		},
+		[]string{"status"},
+	)
 )
 
 func init() {
 	prometheus.MustRegister(packetsTotal, ruleHitsTotal, activeStreams, flushBatchSize,
-		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors)
+		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors, aiRequests)
+}
+
+// IncAIRequests 递增 siptrace_ai_requests_total{status}（ok|error）。
+func IncAIRequests(status string) {
+	aiRequests.WithLabelValues(status).Inc()
 }
 
 // IncPackets 递增 siptrace_packets_total{kind}（kind: sip|rtp|other|dropped_parse）。

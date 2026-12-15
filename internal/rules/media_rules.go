@@ -53,6 +53,7 @@ func ruleMedia01(in Input) *Finding {
 			Severity: sev, Confidence: 0.9,
 			Text:     "RTP 丢包率 " + pct + "%（" + strconv.Itoa(s.Lost) + "/" + strconv.Itoa(s.Packets) + "）",
 			Evidence: []Evidence{streamEvidence(s, i)},
+			Hop:      s.Hop, SrcIP: s.SrcIP, DstIP: s.DstIP, Problem: true,
 		}
 	}
 	return nil
@@ -71,6 +72,7 @@ func ruleMedia02(in Input) *Finding {
 			Severity: SeverityImportant, Confidence: 0.85,
 			Text:     "抖动峰值 " + strconv.FormatFloat(s.MaxJitterMs, 'f', -1, 64) + "ms",
 			Evidence: []Evidence{streamEvidence(s, i)},
+			Hop:      s.Hop, SrcIP: s.SrcIP, DstIP: s.DstIP, Problem: true,
 		}
 	}
 	return nil
@@ -94,8 +96,12 @@ func ruleMedia03(in Input) *Finding {
 		}
 		if (len(fwd) > 0) != (len(rev) > 0) {
 			present := fwd
+			// 缺失方向即故障方向：forward 有包说明 reverse 缺失（Remote→Local），
+			// 反之亦然。SrcIP/DstIP 记录缺失方向，供组件段归属使用。
+			missingSrc, missingDst := l.RemoteEP, l.LocalEP
 			if len(present) == 0 {
 				present = rev
+				missingSrc, missingDst = l.LocalEP, l.RemoteEP
 			}
 			ev := make([]Evidence, 0, len(present))
 			for _, si := range present {
@@ -106,6 +112,10 @@ func ruleMedia03(in Input) *Finding {
 				Severity: SeverityCritical, Confidence: 0.9,
 				Text:     "媒体腿单向（无反向流）",
 				Evidence: ev,
+				Hop:      l.Hop,
+				SrcIP:    hostOf(missingSrc),
+				DstIP:    hostOf(missingDst),
+				Problem:  true,
 			}
 		}
 	}
@@ -131,6 +141,10 @@ func ruleMedia04(in Input) *Finding {
 		Severity: SeverityCritical, Confidence: 0.9,
 		Text:     "协商成功但无 RTP 流",
 		Evidence: []Evidence{legEvidence(0)},
+		Hop:      in.Legs[0].Hop,
+		SrcIP:    hostOf(in.Legs[0].LocalEP),
+		DstIP:    hostOf(in.Legs[0].RemoteEP),
+		Problem:  true,
 	}
 }
 
@@ -146,6 +160,7 @@ func ruleMedia05(in Input) *Finding {
 			Severity: SeverityImportant, Confidence: 0.85,
 			Text:     "编解码不一致 offer/answer",
 			Evidence: []Evidence{legEvidence(li)},
+			Hop:      l.Hop, Problem: true,
 		}
 	}
 	return nil
@@ -169,6 +184,7 @@ func ruleMedia06(in Input) *Finding {
 			Severity: SeverityInfo, Confidence: 0.6,
 			Text:     "未关联到任何通话的 RTP 流",
 			Evidence: []Evidence{streamEvidence(s, si)},
+			Hop:      s.Hop, SrcIP: s.SrcIP, DstIP: s.DstIP,
 		}
 	}
 	return nil
@@ -203,6 +219,7 @@ func ruleMedia07(in Input) *Finding {
 			Text: "RTP 流 " + s.SrcIP + ":" + strconv.Itoa(s.SrcPort) + "→" +
 				s.DstIP + ":" + strconv.Itoa(s.DstPort) + " 在通话结束前 " + fmtSecs(gap) + " 停止",
 			Evidence: []Evidence{streamEvidence(s, i)},
+			Hop:      s.Hop, SrcIP: s.SrcIP, DstIP: s.DstIP, Problem: true,
 		}
 	}
 	return nil
@@ -236,6 +253,7 @@ func ruleMedia08(in Input) *Finding {
 			Severity: SeverityInfo, Confidence: 0.8,
 			Text:     "SDP 未协商 telephone-event（RFC2833/DTMF 可能失效）",
 			Evidence: []Evidence{msgEvidence(m, inv+1+i)},
+			Hop:      m.Hop, SrcIP: m.SrcIP, Problem: true,
 		}
 	}
 	return nil

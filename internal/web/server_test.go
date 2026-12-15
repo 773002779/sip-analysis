@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"siptrace/internal/store"
@@ -261,5 +262,165 @@ func TestHealth(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("code=%d", resp.StatusCode)
+	}
+}
+
+// TestCallDetailM4Fields 校验 M4 详情新字段：拓扑/阶梯/根因/知识库/AI 状态。
+func TestCallDetailM4Fields(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "m4.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
+	// 走 SaveMsgsHop（SaveMsgs 是 M2 兼容路径，hop/src_ip 会置空）。
+	if err := st.SaveMsgsHop("kamailio", []store.MsgRow{
+		{CallID: "w1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "10.0.0.1", Ts: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("freeswitch", []store.MsgRow{
+		{CallID: "w1", Status: "200 OK", Raw: "200 ...", SrcIP: "10.0.0.2", Ts: 200},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.ReplaceFindings("w1", []store.FindingRow{{
+		CallID: "w1", RuleID: "R-MEDIA-03", Severity: "严重", Confidence: 0.9,
+		Text: "媒体单向", Source: "rule", Problem: true, Segment: "natsim→ua-b", Hop: "ua-b",
+	}})
+	if _, err := st.InsertKB(store.KBEntry{Fingerprint: "R-MEDIA-03@natsim→ua-b",
+		RuleIDs: []string{"R-MEDIA-03"}, Segment: "natsim→ua-b", RootCause: "已知根因", CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(st))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls/w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var d struct {
+		Topology struct {
+			Nodes []map[string]any `json:"nodes"`
+		} `json:"topology"`
+		Sequence struct {
+			Events []map[string]any `json:"events"`
+		} `json:"sequence"`
+		Analysis struct {
+			Summary string `json:"summary"`
+		} `json:"analysis"`
+		Knowledge []store.KBEntry `json:"knowledge"`
+		AI        map[string]any  `json:"ai"`
+		AIEnabled bool            `json:"aiEnabled"`
+	}
+	json.NewDecoder(resp.Body).Decode(&d)
+	if len(d.Topology.Nodes) == 0 {
+		t.Errorf("拓扑节点为空")
+	}
+	if len(d.Sequence.Events) == 0 {
+		t.Errorf("信令阶梯为空")
+	}
+	if d.Analysis.Summary == "" {
+		t.Errorf("根因摘要为空")
+	}
+	if len(d.Knowledge) != 1 || d.Knowledge[0].RootCause != "已知根因" {
+		t.Errorf("知识库命中异常: %+v", d.Knowledge)
+	}
+	if d.AI["status"] != "" || d.AIEnabled {
+		t.Errorf("未配置 AI 时状态为空/开关关闭: %+v %v", d.AI, d.AIEnabled)
+	}
+}
+
+// TestAnalyzeDisabledAndFeedback 校验手动 AI 触发的 409 与反馈闭环。
+func TestAnalyzeDisabledAndFeedback(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("AI 未配置应 409, 实际 %d", resp.StatusCode)
+	}
+}
+
+func TestFeedbackCreatesKBAndCustomRule(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "fb.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
+	st.ReplaceFindings("w1", []store.FindingRow{{
+		CallID: "w1", RuleID: "R-MEDIA-03", Severity: "严重", Confidence: 0.9,
+		Text: "媒体单向", Source: "rule", Problem: true, Segment: "natsim→ua-b", Hop: "ua-b",
+	}})
+	srv := httptest.NewServer(New(st))
+	defer srv.Close()
+
+	body := `{"rootCause":"人工确认：NAT 会话过期导致入向媒体丢弃","component":"natsim","notes":"案例一号","writeRule":true}`
+	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("反馈应 201, 实际 %d", resp.StatusCode)
+	}
+	var out struct {
+		KBID   int64  `json:"kbId"`
+		RuleID string `json:"ruleId"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	if out.KBID == 0 || out.RuleID != "C-0001" {
+		t.Fatalf("返回异常: %+v", out)
+	}
+	kb, err := st.ListKB()
+	if err != nil || len(kb) != 1 {
+		t.Fatalf("知识库应 1 条: %v %+v", err, kb)
+	}
+	if kb[0].RootCause != "人工确认：NAT 会话过期导致入向媒体丢弃" ||
+		kb[0].Segment != "natsim→ua-b" || len(kb[0].RuleIDs) != 1 || kb[0].RuleIDs[0] != "R-MEDIA-03" {
+		t.Fatalf("知识库字段异常: %+v", kb[0])
+	}
+	rules, err := st.ListCustomRules()
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("自定义规则应 1 条: %v %+v", err, rules)
+	}
+	if rules[0].ID != "C-0001" || !rules[0].Problem || rules[0].Cause != kb[0].RootCause ||
+		len(rules[0].RuleIDs) != 1 || rules[0].Segment != "natsim→ua-b" || !rules[0].Enabled {
+		t.Fatalf("自定义规则字段异常: %+v", rules[0])
+	}
+}
+
+func TestFeedbackRejectsNoProblem(t *testing.T) {
+	srv := httptest.NewServer(setup(t)) // w1 无问题结论
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json",
+		strings.NewReader(`{"rootCause":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("无问题结论应 400, 实际 %d", resp.StatusCode)
+	}
+}
+
+func TestKBListEndpoint(t *testing.T) {
+	srv := httptest.NewServer(setupWith(t, func(st *store.Store) {
+		st.InsertKB(store.KBEntry{Fingerprint: "R-X@s", RootCause: "r", CreatedAt: 1})
+	}))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var entries []store.KBEntry
+	json.NewDecoder(resp.Body).Decode(&entries)
+	if len(entries) != 1 || entries[0].RootCause != "r" {
+		t.Fatalf("知识库列表异常: %+v", entries)
 	}
 }

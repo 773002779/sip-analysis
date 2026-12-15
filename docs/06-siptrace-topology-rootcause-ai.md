@@ -1,0 +1,156 @@
+# M4：组件级拓扑、根因分析与 AI 诊断（含知识库闭环）
+
+本文覆盖 M4-lite 的四块能力，以及它们组成的一条完整排障链路：
+
+```
+6 个组件 sidecar agent（生产同构）
+        ↓ gRPC
+组件归属诊断（hop/IP → 组件段）
+        ↓
+确定性根因（因果链/故障段/下一步动作）
+        ↓                    ↘
+规则已精准定位 → 完成        规则未覆盖 → AI 推测（OpenAI 兼容）
+                               ↓
+                    人工反馈「确认/修正根因」
+                               ↓
+                    知识库（kb_entries）──勾选──→ 自定义规则（custom_rules，
+                    命中即展示已知根因          运行时加载，无需改代码重编译）
+```
+
+## 1. Sidecar agent 部署模型（与生产同构）
+
+M3 实验室把 agent 放在宿主上抓 veth（依赖 docker.sock + 宿主 docker CLI + veth
+动态解析）。M4 起改为**每组件一个 sidecar 容器**，与生产「每台组件机旁一个
+agent」同构：
+
+```yaml
+# deploy/docker/docker-compose.lab.yml（节选）
+agent-kamailio:
+  image: siptrace:lab
+  network_mode: "container:siplab-kamailio-1"   # 共享组件容器 netns
+  command: ["agent", "-config", "/etc/siptrace/agents/kamailio.yaml"]  # iface: eth0
+```
+
+- **不再挂 docker.sock / 宿主 docker CLI / 不再解析 veth**：agent 直接在组件
+  netns 内抓 `eth0`；
+- `agent_id` = 组件名（kamailio/freeswitch/rtpengine/natsim/ua-a/ua-b），
+  与 `topology.components[].name` 一致，这是组件归属的约定；
+- agent → server 走组件所在网段的网关（宿主在 docker 桥上的地址，实验室
+  sig-net `172.20.0.1:9090` / b-net `172.21.0.1:9090`）；
+- 指标端口绑定在组件 netns 内，从宿主以组件 IP 访问
+  （`http://172.20.0.10:9103/metrics`）；
+- **生命周期**：fault 脚本重建组件容器后旧 netns 销毁、sidecar 随之退出，
+  `deploy/docker/watch-agents.sh`（建议装成
+  `deploy/systemd/siptrace-agent-sidecars.service`）每 5s 对账自动重挂；
+- 6 份 agent 配置在 `deploy/docker/config/agents/*.yaml`；
+  `deploy/docker/install-lab.sh` 做组件容器 preflight + 逐个校验。
+- 生产映射：每台 kamailio/FS/媒体机跑 `deploy/systemd/siptrace-agent.service`，
+  `agent_id` 用组件名即可，实验室的 sidecar 只是同一模型的容器化模拟。
+
+**Windows 终端抓不了包怎么办（常见约束：禁装 exe）**，按优先级：
+
+1. **网络侧采集（架构兜底，零终端侵入）**——软电话流量必经 SIP 代理；媒体走
+   rtpengine 中继时也必经它。agent 部署在 kamailio/FS/rtpengine 侧（本模型的
+   sidecar/每机 agent），信令与媒体都能看到，Windows 上一行代码不用装。仅
+   P2P 直连媒体（不走中继）例外，用 2。
+2. **交换机端口镜像（SPAN）**——把 Windows 机器端口镜像到旁路抓包机，适合
+   「终端完全不可碰」的环境。
+3. **pktmon（Windows 10 1809+ 自带，零安装）**——需管理员 PowerShell，
+   `pktmon filter add -p 5060; pktmon start --capture -f sip.etl; pktmon stop;
+   pktmon etl2pcapng sip.etl -o sip.pcapng`，产出的 pcapng 走已有的
+   `siptrace replay -pcap sip.pcapng` 整条分析链路。限制：仍需管理员权限
+   （只是不需要「安装」）。
+4. Npcap 静默分发（IT 允许软件分发时）+ siptrace agent 绿色单文件直接跑。
+
+## 2. 组件归属与「问题」语义
+
+- `server.yaml` 的 `topology.components`（name/role/ips）把观测归到组件；
+  role 影响：`sip-proxy` 不参与「有信令就该有媒体」的 R-HOP-02 比较与
+  R-NAT-01 中继白名单（`media-relay`/`b2bua` 的 IP 不报 NAT 不一致）。
+  未登记 IP 以 IP 本身作为节点（role=unknown），图不丢流量。
+- 规则结论带 `hop / src / dst / segment / problem`；`calls.has_problem =
+  原 SIP 状态机判定 || 任一 Problem 结论`，且 B2BUA 组内两腿同步
+  （`UpdateGroupProblem`）——RTP 异常的通话不会再「漏标」。
+- 非问题类规则修正：R-SIG-03 重传键包含报文全文（代理转发的 Via/Route 改写
+  不再误判重传）；R-NAT-01 对中继 IP 白名单；R-HOP-02 只比较媒体型 hop。
+
+## 3. 确定性根因分析（`internal/analysis`）
+
+规则产出「看到了什么」，分析层产出「最可能是什么、在哪一段、下一步查什么」：
+
+- `Hypothesis{Title, Cause, Component, Segment, Confidence, RuleIDs, Chain, Evidence, NextSteps}`
+  ——每条 Problem 结论映射一条根因假设（如 R-HOP-02 → 媒体段缺失 + 断点在
+  两跳之间的转发路径 + tcpdump 下一步；R-SIG-02 按码值分派：404 注册缺失、
+  488 编码协商、503 并发上限）。
+- `calls.root_cause`（列表列）/`root_cause_json`（详情 API `analysis` 字段）；
+  组内多腿合并取最严重一条为主结论。
+
+## 4. Web：拓扑图 / 信令阶梯 / 根因面板（ECharts）
+
+- **组件拓扑**（`CallTopology.vue`）：节点按通话链横排，信令实线（方法×次数）、
+  媒体虚线（包数/丢包率），问题节点/边标红；hover 看角色/IP。
+- **信令阶梯**（`SignalLadder.vue`）：X 轴组件列、Y 轴相对时间，每条跨组件
+  观测一支箭头（请求蓝、响应绿、问题红）。发送方自己的采集点天然去重
+  （由下一跳的观测补上）。
+- **根因面板**（`RootCausePanel.vue`）：规则分析 + AI 结论 + 知识库命中 +
+  人工反馈表单（见 §6）。
+- API：`GET /api/calls/{id}` 新增 `analysis/topology/sequence/knowledge/ai/aiEnabled`
+  （`findings` 行新增 `Segment/Hop/Cause/Problem/Source`，`call` 新增
+  `RootCause/AIStatus`）；新增 `POST /api/calls/{id}/analyze`（手动 AI，202/409）、
+  `POST /api/calls/{id}/feedback`（人工反馈，见 §6）、`GET /api/kb`。
+
+## 5. AI 根因分析（OpenAI 兼容，`internal/ai` + `internal/server/ai_queue.go`）
+
+```yaml
+ai:
+  enabled: true
+  base_url: http://172.20.0.1:18081/v1   # 实验室本地 mock；生产填真实端点
+  model: mock-rootcause
+  api_key_env: SIPTRACE_AI_API_KEY        # 密钥只从环境变量读，绝不写配置文件
+  timeout_ms: 20000
+  max_tokens: 1200
+  temperature: 0
+  trigger: uncovered                      # uncovered | manual | always
+```
+
+- **触发是覆盖度评估**（用户语义：规则能准确定位就不打扰 AI）：
+  - `covered` = 存在 `Problem` 且置信度 ≥0.7 的结论（规则已定位）
+    **或** 知识库命中已知根因；
+  - `uncovered`：未覆盖的问题通话自动入队；`manual`：只接受详情页按钮；
+    `always`：问题通话一律入队（结论与规则并列展示）。
+- Prompt 只含结构化元数据（组件清单/结论/腿/流统计/信令时间线前 80 条），
+  不携带 SIP 原文与媒体载荷；输出严格 JSON（`root_cause/segment/component/
+  confidence/problem/chain/evidence/next_steps`），校验失败计错误。
+- 异步 `ai_jobs`（按 call_id 去重 + 内容哈希，重跑幂等）；结论落
+  `diagnoses(source=ai, rule_id=AI-01)` + `calls.ai_status/ai_json`；AI 判定
+  为故障时同步 `has_problem`（含组内同步）；指标 `siptrace_ai_requests_total{status}`。
+- 实验室验证用 `siptrace mockai -addr :18081`（compose 的 `siptrace-mockai`
+  服务）——固定返回一条合法 JSON，只验证链路，不代表真实模型能力；生产改
+  `base_url/model` 并 export `SIPTRACE_AI_API_KEY` 即启用。
+
+## 6. 知识库闭环 + 自定义规则（`kb_entries` / `custom_rules`）
+
+- **反馈**：详情页根因面板提交「最终确认的根因」（可带责任组件/备注）→
+  `POST /api/calls/{id}/feedback` → 以该通话症状指纹（问题结论的
+  `ruleID@segment` 升序拼接）写入 `kb_entries`。
+- **命中**：新通话收尾时同指纹查询 `kb_entries`——命中即展示已知根因
+  （详情 `knowledge` 字段），**并计为已覆盖（不再送 AI）**，同时累加
+  `hit_count`；页面浏览不计数。
+- **写入规则**：反馈勾选「同步生成自定义规则」→ 生成一条 `custom_rules`
+  （条件：全部问题结论的规则 ID + 组件段，产出结论带人工确认根因）。收尾
+  引擎每次加载启用中的自定义规则与内置规则并行评估，**无需改代码重新编译**；
+  规则 ID 自增（C-0001 起）。这是 Go 编译型内置规则之外的「数据规则」通道，
+  语义等同于知识反馈写回的 YAML 规则。
+
+## 7. 验证口径（实验室）
+
+1. 基线通话：拓扑链 `ua-a→kamailio→freeswitch→…→ua-b`、RTP 双向虚线边、
+   阶梯列齐全、正常通话无问题标记。
+2. F1–F7 复跑：结论带组件段（如 `R-HOP-02 natsim→ua-b`）、问题标记与根因
+   面板、`has_problem` 组内同步。
+3. AI：未覆盖通话自动入队 + 手动按钮；`ai_jobs/diagnoses(source=ai)/
+   ai_status` 与面板展示；禁用 409。
+4. 反馈闭环：提交根因 → `kb_entries`；再造同类故障通话 → 详情页命中已知
+   根因、不再送 AI；勾选写规则 → `custom_rules` 生效（同症状通话直接产出
+   「人工确认根因」结论）。
+5. 生命周期：fault.sh 重建组件容器 → supervisor 自动重挂 sidecar。

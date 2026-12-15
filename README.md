@@ -124,21 +124,45 @@ server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `Final
 | `retention_days` | `7` | 通话数据保留天数（pcap 环独立滚动） |
 | `b2bua_window_ms` | `2000` | B2BUA A/B 腿合组时间窗（URI 互换，或同向用户对 + host 改写） |
 
+server 另有两个 M4 结构段（详见 [docs/06](docs/06-siptrace-topology-rootcause-ai.md)）：
+
+`topology.components[]`（组件清单，`name/role/ips`；role ∈ endpoint|sip-proxy|b2bua|media-relay|nat|other）
+——把观测 IP/hop 归属到组件，产出拓扑图与组件段结论；role 参与 R-HOP-02 媒体
+比较门控与 R-NAT-01 中继白名单。未登记 IP 以 IP 为节点（role=unknown）。
+
+| `ai.*` 键 | 默认 | 说明 |
+|---|---|---|
+| `ai.enabled` | `false` | AI 根因分析总开关（关 = 按钮隐藏/接口 409） |
+| `ai.base_url` | 启用时必填 | OpenAI 兼容端点（`{base_url}/chat/completions`） |
+| `ai.model` | 启用时必填 | 模型名 |
+| `ai.api_key_env` | `SIPTRACE_AI_API_KEY` | 密钥**只**从该环境变量读取，绝不写配置文件 |
+| `ai.timeout_ms` / `ai.max_tokens` | `20000` / `1200` | 超时与输出上限（正数） |
+| `ai.temperature` | `0` | 0..2 |
+| `ai.trigger` | `uncovered` | `uncovered`（规则未覆盖才自动送 AI）/`manual`/`always` |
+
 P0 校验：agent 侧 `batch_ms/queue_size/stream_interval_sec/ring_bytes` 必须为正；
-server 侧 `idle_timeout_sec/retention_days/b2bua_window_ms` 必须为正。
+server 侧 `idle_timeout_sec/retention_days/b2bua_window_ms` 必须为正；`topology`
+组件名唯一/IP 合法/role 枚举；`ai.enabled` 时 base_url/model/trigger 必填。
 
 ## Web UI 与 API
 
 Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 
-- 通话列表：时间、主叫、被叫、状态、“有问题”过滤（`?problem=1`）。
-- 通话详情：摘要 → hop 链 → 诊断结论（规则/类别/严重度/置信度/文本/证据引用）→
-  媒体腿表（hop/本端/对端/编解码/方向）→ RTP 流表（hop/源/目的/SSRC/包数/丢包/
-  乱序/抖动）。
+- 通话列表：时间、主叫、被叫、状态、“有问题”过滤（`?problem=1`）、根因列、AI 状态。
+- 通话详情：根因面板（规则分析/AI 结论/知识库命中/人工反馈表单）→ 组件拓扑
+  （ECharts：信令实线/媒体虚线、问题标红）→ 信令阶梯（ECharts：X 组件列、
+  Y 相对时间）→ 诊断结论表（含组件段/问题/来源/根因）→ 媒体腿表 → RTP 流表
+  （含起止时间）→ 原始信令。
 - API：
-  - `GET /api/calls?limit=50&problem=1`：通话列表；
-  - `GET /api/calls/{callID}`：`{call, msgs, legs, streams, findings, hops}`，
-    `hops` 为信令/腿/流中出现过的 hop 去重升序数组；
+  - `GET /api/calls?limit=50&problem=1`：通话列表（行含 `RootCause/AIStatus`）；
+  - `GET /api/calls/{callID}`：`{call, msgs, legs, streams, findings, hops,
+    diagSummary, group, analysis, topology, sequence, knowledge, ai, aiEnabled}`，
+    `hops` 为信令/腿/流中出现过的 hop 去重升序数组，`topology/sequence` 是
+    组件拓扑/阶梯数据，`analysis` 是确定性根因，`knowledge` 是知识库命中案例；
+  - `POST /api/calls/{callID}/analyze`：手动触发 AI 深度诊断（202 入队 / 409 未启用）；
+  - `POST /api/calls/{callID}/feedback`：人工反馈确认根因，写入知识库
+    （`{rootCause, component, notes, writeRule}`，勾选 writeRule 同时生成自定义规则）；
+  - `GET /api/kb`：知识库案例列表；
   - `GET /api/health`：`{"ok":true}`；
   - `GET /metrics`：Prometheus 文本输出。
 
@@ -206,6 +230,20 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 规则输入按 hop 聚合：同一 hop 的多条视图（如 B2BUA 组内不同 Call-ID）先合并，
 所有跨 hop 判定使用 DISTINCT hop 计数，不依赖切片顺序。R-HOP-01/02 只比较同一
 Call-ID 的视图，避免把 B2BUA 对端腿（另一通话）误判成“缺失”。
+
+M4 语义增强（详见 [docs/06](docs/06-siptrace-topology-rootcause-ai.md)）：
+
+- 结论带**组件段**（如 `natsim→ua-b`）与**问题标记**：`calls.has_problem =
+  原 SIP 判定 || 任一 Problem 结论`，B2BUA 组内两腿同步——RTP 异常的通话
+  不再漏标；
+- R-SIG-03 重传键含报文全文（代理改写 Via/Route 不再误判重传）；R-HOP-02
+  跳过 `sip-proxy` 角色（旁路媒体属正常）；R-NAT-01 对 `media-relay/b2bua`
+  IP 白名单（中继改写不再报 NAT 不一致）；
+- **确定性根因**：每条 Problem 结论映射根因假设（因果链/故障段/下一步动作），
+  落 `calls.root_cause(_json)`，详情 API `analysis` 字段返回；
+- **自定义规则**（`custom_rules`）：知识库人工反馈勾选「写入规则」生成的
+  数据规则，收尾引擎运行时加载评估（条件 = 命中规则集合 + 组件段 + 最终
+  响应码），与内置规则并行，无需重新编译。
 
 ## 多 hop 排障读数
 
@@ -276,18 +314,23 @@ sudo systemctl status siptrace-agent
 ```
 deploy/docker/
 ├── Dockerfile                 # 多阶段：golang+libpcap-dev 构建，debian-slim 运行
-├── docker-compose.lab.yml     # server + ua-a/ua-b 两个 agent（host 网络）
-├── agent-entrypoint.sh        # 目标容器名 → host 侧 veth 动态解析，跟随重启
-├── config/server.yaml         # 实验室 server 配置（idle 10s）
-├── install-lab.sh             # 构建 + 启动 + 健康检查
+├── docker-compose.lab.yml     # server + mockai + 6 个组件 sidecar agent
+├── config/server.yaml         # 实验室 server 配置（topology/ai，idle 10s）
+├── config/agents/*.yaml       # 6 份 sidecar agent 配置（agent_id=组件名，iface eth0）
+├── agent-entrypoint.sh        # [legacy] M3 宿主 veth 模式入口，新部署不用
+├── watch-agents.sh            # sidecar 生命周期对账（fault 重建组件后自动重挂）
+├── install-lab.sh             # preflight + 构建 + 启动 + 逐 agent 校验
 ├── lab-scenarios.sh           # F1–F7 一键故障验证（调 fault.sh + baresip）
 └── lab_report.py              # 按时间点打印通话与诊断
 ```
 
-抓包点选择：Linux bridge 不把同桥容器间的单播转发到 bridge 主设备，
-`tcpdump -i br-xxx` 看不到容器互访；agent 以 host 网络挂到目标容器的 host 侧
-veth 上，才能拿到该容器的全部 SIP/RTP。目标容器被 `fault.sh` 重启/重建后
-veth 名会变，入口脚本每 5s 复核并自动重启 agent。
+抓包点选择（M4 sidecar 模型，与生产同构）：每个 agent 是
+`network_mode: container:siplab-<组件>-1` 的 sidecar，直接在组件 netns 内抓
+`eth0`——不挂 docker.sock、不解析宿主 veth；agent → server 走组件网段网关；
+指标端口在组件 netns 内（宿主以组件 IP 访问）。目标容器被 `fault.sh` 重建后
+netns 销毁、sidecar 随之退出，`watch-agents.sh`（可装 systemd）自动重挂。
+Windows 软电话禁装 exe 的采集替代方案（网络侧采集/SPAN/pktmon 转 pcapng 回放）
+见 [docs/06 §1](docs/06-siptrace-topology-rootcause-ai.md)。
 
 完整步骤与实测结果见 [docs/05-siptrace-lab-deployment.md](docs/05-siptrace-lab-deployment.md)。
 
@@ -346,4 +389,9 @@ grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u 
 - 实验室部署验证（完成）：Docker 单镜像 + 容器 veth 采集，F1–F7 实测；补充
   R-MEDIA-07（中途断媒体）、R-MEDIA-08（telephone-event 未协商）与 FreeSWITCH
   同向改写 B2BUA 合组，共 21 条规则。部署物见 `deploy/docker/`。
-- 后续：LLM 诊断层 + LLM Wiki、server 话务指标聚合与拓扑页、性能压测与样本库回归。
+- M4-lite（完成）：组件 sidecar agent（与生产同构）、组件归属诊断（拓扑/组件段，
+  ECharts 拓扑图与信令阶梯）、`has_problem` 含媒体规则命中且组内同步、确定性根因
+  分析（因果链/故障段/下一步）、OpenAI 兼容 AI 深度诊断（覆盖度评估触发，本地
+  mock 验证链路）、知识库 + 人工反馈闭环 + 自定义规则（`custom_rules` 运行时
+  加载）。详见 [docs/06](docs/06-siptrace-topology-rootcause-ai.md)。
+- 后续：server 话务指标聚合与拓扑页、性能压测与样本库回归、真实 LLM 端点接入。

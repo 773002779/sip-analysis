@@ -100,3 +100,67 @@ var migrateM3 = []string{
 	`ALTER TABLE media_legs ADD COLUMN hop TEXT`,
 	`ALTER TABLE rtp_streams ADD COLUMN hop TEXT`,
 }
+
+// migrateM4 是组件归属/根因/AI 的加列（幂等）。
+//   - diagnoses: 结论落到哪个组件段、是否为问题、根因摘要；
+//   - calls: 通话级根因与 AI 状态；
+//   - ai_jobs: 异步 AI 根因任务（按 call_id 去重 + 内容哈希）。
+var migrateM4 = []string{
+	`ALTER TABLE diagnoses ADD COLUMN hop TEXT`,
+	`ALTER TABLE diagnoses ADD COLUMN src_component TEXT`,
+	`ALTER TABLE diagnoses ADD COLUMN dst_component TEXT`,
+	`ALTER TABLE diagnoses ADD COLUMN segment TEXT`,
+	`ALTER TABLE diagnoses ADD COLUMN is_problem INTEGER DEFAULT 0`,
+	`ALTER TABLE diagnoses ADD COLUMN cause TEXT`,
+	`ALTER TABLE calls ADD COLUMN root_cause TEXT`,
+	`ALTER TABLE calls ADD COLUMN root_cause_json TEXT`,
+	`ALTER TABLE calls ADD COLUMN ai_status TEXT`,
+	`ALTER TABLE calls ADD COLUMN ai_json TEXT`,
+}
+
+const schemaM4SQL = `
+CREATE TABLE IF NOT EXISTS ai_jobs (
+    call_id    TEXT PRIMARY KEY,
+    hash       TEXT,
+    status     TEXT,            -- queued|running|done|error|skipped
+    attempts   INTEGER DEFAULT 0,
+    error      TEXT,
+    created_at INTEGER,
+    updated_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_diag_problem ON diagnoses(is_problem);
+`
+
+// schemaKBSQL 是知识库与自定义规则表（幂等）。kb_entries 是人工确认的
+// 根因案例：症状指纹命中的新通话直接展示已知根因（并计为已覆盖，
+// 不再送 AI）；custom_rules 是反馈时勾选「写入规则」生成的数据规则，
+// 收尾引擎运行时加载评估，无需改代码重新编译。
+const schemaKBSQL = `
+CREATE TABLE IF NOT EXISTS kb_entries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL,       -- 症状指纹：问题结论 ruleID@segment 升序拼接
+    rule_ids    TEXT NOT NULL DEFAULT '[]',
+    segment     TEXT,
+    root_cause  TEXT NOT NULL,
+    component   TEXT,
+    notes       TEXT,
+    source_call TEXT,
+    hit_count   INTEGER DEFAULT 0,
+    created_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_kb_fp ON kb_entries(fingerprint);
+CREATE TABLE IF NOT EXISTS custom_rules (
+    id         TEXT PRIMARY KEY,     -- 自定义规则 ID，如 C-0001
+    title      TEXT NOT NULL,
+    severity   TEXT NOT NULL DEFAULT 'important',
+    confidence REAL NOT NULL DEFAULT 0.8,
+    problem    INTEGER NOT NULL DEFAULT 1,
+    rule_ids   TEXT NOT NULL DEFAULT '[]', -- 需全部命中的内置规则 ID（JSON 数组）
+    segment    TEXT NOT NULL DEFAULT '',    -- 组件段精确匹配（空=不限）
+    sip_code   TEXT NOT NULL DEFAULT '',   -- 通话最终响应码匹配（空=不限）
+    text       TEXT NOT NULL,
+    cause      TEXT NOT NULL DEFAULT '',
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER
+);
+`

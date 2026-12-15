@@ -17,6 +17,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 
+	"siptrace/internal/analysis"
 	"siptrace/internal/capture"
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
@@ -26,7 +27,12 @@ import (
 	"siptrace/internal/rules"
 	"siptrace/internal/sip"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
+
+// emptyInventory 是单机/回放模式的空组件清单：规则仍可产出组件段
+// （未知 IP 以 IP 为节点），但没有角色信息。
+var emptyInventory = topology.NewInventory(nil)
 
 // Deps 是流水线的依赖注入集合（测试替换用）。
 type Deps struct {
@@ -174,9 +180,13 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 				continue // 无命中不写摘要：空 diag_summary 即"无诊断"
 			}
 			ts := findingsTs(c)
+			problem := c.HasProblem
 			rows := make([]store.FindingRow, 0, len(findings))
 			for _, f := range findings {
 				metrics.IncRuleHits(f.RuleID, f.Severity) // 命中即计数（低基数：rule_id × severity）
+				if f.Problem {
+					problem = true
+				}
 				ev := []byte("[]")
 				if f.Evidence != nil {
 					if b, err := json.Marshal(f.Evidence); err == nil {
@@ -193,7 +203,22 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 					EvidenceJSON: string(ev),
 					Source:       "rule",
 					Ts:           ts,
+					Hop:          f.Hop,
+					Problem:      f.Problem,
+					Cause:        analysis.CauseFor(f, emptyInventory),
 				})
+			}
+			if problem && !c.HasProblem {
+				if err := st.SetCallProblem(callID, true); err != nil {
+					log.Printf("回写问题标记失败（Call-ID=%s）：%v", callID, err)
+				}
+			}
+			if res := analysis.Analyze(c, findings, emptyInventory); res.Primary != nil {
+				if b, err := json.Marshal(res); err == nil {
+					if err := st.UpdateCallAnalysis(callID, res.Summary, string(b)); err != nil {
+						log.Printf("回写根因失败（Call-ID=%s）：%v", callID, err)
+					}
+				}
 			}
 			if err := st.SaveFindings(rows); err != nil {
 				// 存储错误沿用流水线宽松策略：丢这一批结论但不中断其余收尾；
