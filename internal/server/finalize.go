@@ -18,6 +18,7 @@ import (
 	"siptrace/internal/rules"
 	"siptrace/internal/sip"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
 
 // Sweep 对空闲超过 idle_timeout 的通话做收尾；收尾成功才从脏表移除（失败保留待重试）。
@@ -492,6 +493,15 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	}
 	// 根因分析：规则现象 → 组件段/因果链/下一步；随通话落库，列表可直接展示。
 	res := analysis.Analyze(merged, findings, r.inv)
+	// 采集覆盖面：无问题结论且覆盖不全时，摘要改述为“已采集段正常；未采集段
+	// 不在判定范围”——无法采集全链路时不再给出含糊的“未发现故障”。
+	if res.Primary == nil && !merged.HasProblem {
+		if cov := r.coverageOf(groupViews); cov != nil {
+			if note := cov.UncoveredNote(); note != "" {
+				res.Summary = note
+			}
+		}
+	}
 	rootJSON := "{}"
 	if b, err := json.Marshal(res); err == nil {
 		rootJSON = string(b)
@@ -533,6 +543,29 @@ func (r *Runtime) autoEnqueueAI(callID string, hasProblem, covered bool, fp stri
 		}
 	}
 	r.aiq.AutoEnqueue(callID, hasProblem, covered)
+}
+
+// coverageOf 计算本次诊断的采集覆盖面（拓扑组件全集 × 已注册 agent × 组内
+// 实际观测 hop）。组件清单或 agent 注册表不可用时返回 nil（无覆盖信息时
+// 不附加说明，保持旧行为）。
+func (r *Runtime) coverageOf(groupViews []rules.HopView) *topology.Coverage {
+	if len(r.cfg.Topology.Components) == 0 {
+		return nil
+	}
+	agents, err := r.st.ListAgents()
+	if err != nil || len(agents) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(agents))
+	for _, a := range agents {
+		ids = append(ids, a.AgentID)
+	}
+	hops := make([]string, 0, len(groupViews))
+	for _, v := range groupViews {
+		hops = append(hops, v.Hop)
+	}
+	cov := topology.BuildCoverage(r.cfg.Topology.Components, ids, hops)
+	return &cov
 }
 
 // mediaHops 标记每个已登记 agent 是否应看到媒体（信令代理为 false）。

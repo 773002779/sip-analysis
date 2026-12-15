@@ -1,22 +1,24 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { analyzeCall, callDetail, feedbackCall } from '../api'
 import CallTopology from '../components/CallTopology.vue'
-import SignalLadder from '../components/SignalLadder.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
 
 const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
+const selectedMsg = ref(-1) // 时序表选中行（展开报文原文）；再点同一条收起
 
 async function load() { data.value = await callDetail(props.id) }
 onMounted(load)
 
-async function runAnalyze() {
+async function runAnalyze(symptom = '') {
   try {
-    await analyzeCall(props.id)
-    msg.value = 'AI 分析已入队，稍后刷新查看结果（约 2–5 秒）。'
+    await analyzeCall(props.id, symptom)
+    msg.value = symptom
+      ? '已结合故障现象发起 AI 诊断，稍后刷新查看结果（约 2–5 秒）。'
+      : 'AI 分析已入队，稍后刷新查看结果（约 2–5 秒）。'
     setTimeout(load, 3000)
     setTimeout(load, 8000)
   } catch (e) {
@@ -34,6 +36,28 @@ async function runFeedback(payload) {
     msg.value = '反馈失败：' + e.message
   }
 }
+
+// 时序表展示：首条消息为相对零点，逐条带 hop/方向/方法；
+// 点击行展开该报文原文（再点同一条收起）。
+const seq = computed(() => {
+  const ms = data.value?.msgs || []
+  if (!ms.length) return []
+  const t0 = ms[0].Ts || 0
+  return ms.map((m, i) => ({
+    i, ts: m.Ts, rel: t0 ? m.Ts - t0 : 0,
+    hop: m.Hop || '—', src: m.SrcIP || '', dir: m.IsRequest ? '→ 请求' : '← 响应',
+    label: m.Method || m.Status || '—', raw: m.Raw || '',
+  }))
+})
+function toggleMsg(i) {
+  selectedMsg.value = selectedMsg.value === i ? -1 : i
+}
+const selected = computed(() => (data.value?.msgs || [])[selectedMsg.value] || null)
+
+// 采集覆盖面：部分采集时显式声明「结论仅覆盖已采集段」。
+const coverage = computed(() => data.value?.coverage || null)
+const partialCoverage = computed(() =>
+  coverage.value && coverage.value.missing && coverage.value.missing.length > 0)
 
 // evidenceText 把 EvidenceJSON 渲染为 "type:ref, ..." 证据引用；
 // 空/无效/缺省一律显示 —，单行坏数据不影响整表渲染。
@@ -60,110 +84,142 @@ function evidenceText(f) {
   }
 }
 
-function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString() : '—' }
+function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hour12: false }) : '—' }
 </script>
 
 <template>
   <div v-if="data">
-    <button @click="emit('back')">← 返回</button>
-    <h2>
-      {{ data.call.CallID }}（{{ data.call.From }} → {{ data.call.To }}）
-      <span v-if="data.call.HasProblem" class="prob">⚠ 问题通话</span>
-    </h2>
-    <p v-if="data.hops && data.hops.length">hop 链：{{ data.hops.join(' → ') }}</p>
-    <p v-if="msg" class="banner">{{ msg }}</p>
+    <p style="margin: 0 0 12px">
+      <button class="btn btn-ghost" @click="emit('back')">← 返回列表</button>
+    </p>
 
-    <template v-if="data.group && data.group.members && data.group.members.length > 1">
-      <p class="meta">B2BUA 组 {{ data.group.groupId }}（{{ data.group.members.length }} 条腿，拓扑/时序为合并视图）</p>
-    </template>
+    <div class="card">
+      <h3>
+        {{ data.call.CallID }}
+        <span v-if="data.call.HasProblem" class="pill pill-problem">⚠ 问题通话</span>
+        <span v-else class="pill pill-ok">正常</span>
+        <span v-if="data.call.AIStatus" class="pill pill-info" style="margin-left:8px">AI: {{ data.call.AIStatus }}</span>
+      </h3>
+      <p class="meta" style="font-size: 13px">
+        {{ data.call.From }} → {{ data.call.To }} · 状态 {{ data.call.State }} ·
+        开始 {{ tsText(data.call.StartedAt) }}
+      </p>
+      <p v-if="data.hops && data.hops.length" class="meta">采集点：{{ data.hops.join(' → ') }}</p>
+      <p v-if="data.group && data.group.members && data.group.members.length > 1" class="meta">
+        B2BUA 组 {{ data.group.groupId }}（{{ data.group.members.length }} 条腿，拓扑/结论为合并视图）
+      </p>
+      <p v-if="coverage && coverage.text" class="meta">采集覆盖：{{ coverage.text }}</p>
+      <p v-if="partialCoverage" class="note">
+        本通话未采集全链路（未采集：{{ coverage.missing.join('、') }}）——结论仅覆盖已采集段，未采集段不在判定范围。
+      </p>
+      <p v-if="msg" class="banner">{{ msg }}</p>
+    </div>
 
     <!-- 根因面板：规则分析 + AI + 知识库 + 人工反馈 -->
-    <h3>根因与诊断</h3>
-    <RootCausePanel :analysis="data.analysis" :ai="data.ai" :ai-enabled="data.aiEnabled"
-      :knowledge="data.knowledge" @analyze="runAnalyze" @feedback="runFeedback" />
-    <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
+    <div class="card">
+      <h3>根因与诊断</h3>
+      <RootCausePanel :analysis="data.analysis" :ai="data.ai" :ai-enabled="data.aiEnabled"
+        :knowledge="data.knowledge" @analyze="runAnalyze" @feedback="runFeedback" />
+      <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
+    </div>
 
-    <h3>组件拓扑</h3>
-    <CallTopology v-if="data.topology && data.topology.nodes && data.topology.nodes.length"
-      :topo="data.topology" />
-    <p v-else>无拓扑观测</p>
+    <div class="card">
+      <h3>组件拓扑</h3>
+      <CallTopology v-if="data.topology && data.topology.nodes && data.topology.nodes.length"
+        :topo="data.topology" :streams="data.streams || []" />
+      <p v-else class="empty">无拓扑观测</p>
+    </div>
 
-    <h3>信令时序（组件阶梯）</h3>
-    <SignalLadder v-if="data.sequence && data.sequence.events && data.sequence.events.length"
-      :seq="data.sequence" />
-    <p v-else>无信令观测</p>
+    <div class="card">
+      <h3>信令时序<span class="meta" style="margin-left:12px">点击行查看报文原文</span></h3>
+      <table class="tb" v-if="seq.length">
+        <thead>
+          <tr><th>#</th><th>时间</th><th>相对</th><th>采集点</th><th>源地址</th><th>方向</th><th>Method/Status</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="m in seq" :key="m.i" :class="{ clickable: true, selected: selectedMsg === m.i, rowprob: false }"
+            @click="toggleMsg(m.i)">
+            <td class="mono">{{ m.i + 1 }}</td>
+            <td class="mono">{{ tsText(m.ts) }}</td>
+            <td class="mono">{{ m.rel }} ms</td>
+            <td>{{ m.hop }}</td>
+            <td class="mono">{{ m.src || '—' }}</td>
+            <td :style="{ color: m.dir.includes('请求') ? '#2f6fed' : '#12805c' }">{{ m.dir }}</td>
+            <td class="mono">{{ m.label }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="empty">无信令观测</p>
+      <div v-if="selected" style="margin-top: 12px">
+        <p class="meta" style="margin: 0 0 4px">
+          报文原文 #{{ selectedMsg + 1 }} · 采集点 {{ selected.Hop || '—' }} ·
+          {{ selected.Method || selected.Status }} · 源 {{ selected.SrcIP || '—' }}
+        </p>
+        <pre class="raw">{{ selected.Raw }}</pre>
+      </div>
+    </div>
 
-    <h3>诊断结论</h3>
-    <table v-if="data.findings && data.findings.length">
-      <tr>
-        <th>规则</th><th>来源</th><th>组件段</th><th>严重度</th><th>置信度</th>
-        <th>问题</th><th>结论</th><th>根因</th><th>证据</th>
-      </tr>
-      <tr v-for="(f, i) in data.findings" :key="'f' + i" :class="{ rowprob: f.Problem }">
-        <td>{{ f.RuleID }}</td>
-        <td>{{ f.Source }}</td>
-        <td>{{ f.Segment || '—' }}</td>
-        <td>{{ f.Severity }}</td>
-        <td>{{ f.Confidence }}</td>
-        <td>{{ f.Problem ? '⚠' : '' }}</td>
-        <td>{{ f.Text }}</td>
-        <td>{{ f.Cause || '—' }}</td>
-        <td>{{ evidenceText(f) }}</td>
-      </tr>
-    </table>
-    <p v-else>无诊断结论</p>
+    <div class="card">
+      <h3>诊断结论</h3>
+      <table class="tb" v-if="data.findings && data.findings.length">
+        <thead>
+          <tr>
+            <th>规则</th><th>来源</th><th>组件段</th><th>严重度</th><th>置信度</th>
+            <th>问题</th><th>结论</th><th>根因</th><th>证据</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(f, i) in data.findings" :key="'f' + i" :class="{ rowprob: f.Problem }">
+            <td class="mono">{{ f.RuleID }}</td>
+            <td>{{ f.Source }}</td>
+            <td>{{ f.Segment || '—' }}</td>
+            <td>{{ f.Severity }}</td>
+            <td>{{ f.Confidence }}</td>
+            <td><span v-if="f.Problem" class="pill pill-problem">⚠</span></td>
+            <td>{{ f.Text }}</td>
+            <td>{{ f.Cause || '—' }}</td>
+            <td class="mono">{{ evidenceText(f) }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="empty">无诊断结论</p>
+    </div>
 
-    <h3>媒体腿</h3>
-    <table v-if="data.legs && data.legs.length">
-      <tr><th>hop</th><th>本端</th><th>对端</th><th>编解码</th><th>方向</th></tr>
-      <tr v-for="(l, i) in data.legs" :key="'l' + i">
-        <td>{{ l.Hop }}</td><td>{{ l.LocalEP }}</td><td>{{ l.RemoteEP }}</td><td>{{ l.Codec }}</td><td>{{ l.Direction }}</td>
-      </tr>
-    </table>
-    <p v-else>无媒体腿</p>
+    <div class="card">
+      <h3>媒体腿</h3>
+      <table class="tb" v-if="data.legs && data.legs.length">
+        <thead><tr><th>采集点</th><th>本端</th><th>对端</th><th>编解码</th><th>方向</th></tr></thead>
+        <tbody>
+          <tr v-for="(l, i) in data.legs" :key="'l' + i">
+            <td>{{ l.Hop }}</td><td class="mono">{{ l.LocalEP }}</td><td class="mono">{{ l.RemoteEP }}</td>
+            <td>{{ l.Codec }}</td><td>{{ l.Direction }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="empty">无媒体腿</p>
+    </div>
 
-    <h3>RTP 流统计</h3>
-    <table v-if="data.streams && data.streams.length">
-      <tr>
-        <th>hop</th><th>源</th><th>目的</th><th>SSRC</th><th>包数</th>
-        <th>丢包</th><th>乱序</th><th>最大抖动</th><th>平均抖动</th><th>起止</th>
-      </tr>
-      <tr v-for="(s, i) in data.streams" :key="'s' + i">
-        <td>{{ s.Hop }}</td>
-        <td>{{ s.SrcIP }}:{{ s.SrcPort }}</td>
-        <td>{{ s.DstIP }}:{{ s.DstPort }}</td>
-        <td>{{ s.SSRC }}</td><td>{{ s.Packets }}</td><td>{{ s.Lost }}</td><td>{{ s.Reordered }}</td>
-        <td>{{ s.MaxJitterMs }} ms</td><td>{{ s.AvgJitterMs }} ms</td>
-        <td>{{ tsText(s.FirstTs) }} → {{ tsText(s.LastTs) }}</td>
-      </tr>
-    </table>
-    <p v-else>无 RTP 流</p>
-
-    <h3>信令时序（原始事件）</h3>
-    <table>
-      <tr><th>hop</th><th>方向</th><th>Method/Status</th><th>时间</th></tr>
-      <tr v-for="(m, i) in data.msgs" :key="i">
-        <td>{{ m.Hop }}</td>
-        <td>{{ m.IsRequest ? '→ 请求' : '← 响应' }}</td>
-        <td>{{ m.Method || m.Status }}</td>
-        <td>{{ new Date(m.Ts).toLocaleTimeString() }}</td>
-      </tr>
-    </table>
-    <details v-for="(m, i) in data.msgs" :key="'r' + i">
-      <summary>原文 #{{ i + 1 }}</summary>
-      <pre>{{ m.Raw }}</pre>
-    </details>
+    <div class="card">
+      <h3>RTP 流统计</h3>
+      <table class="tb" v-if="data.streams && data.streams.length">
+        <thead>
+          <tr>
+            <th>采集点</th><th>源</th><th>目的</th><th>SSRC</th><th>包数</th>
+            <th>丢包</th><th>乱序</th><th>最大抖动</th><th>平均抖动</th><th>起止</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(s, i) in data.streams" :key="'s' + i">
+            <td>{{ s.Hop }}</td>
+            <td class="mono">{{ s.SrcIP }}:{{ s.SrcPort }}</td>
+            <td class="mono">{{ s.DstIP }}:{{ s.DstPort }}</td>
+            <td class="mono">{{ s.SSRC }}</td><td>{{ s.Packets }}</td><td>{{ s.Lost }}</td><td>{{ s.Reordered }}</td>
+            <td>{{ s.MaxJitterMs }} ms</td><td>{{ s.AvgJitterMs }} ms</td>
+            <td class="mono">{{ tsText(s.FirstTs) }} → {{ tsText(s.LastTs) }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="empty">无 RTP 流</p>
+    </div>
   </div>
 </template>
-
-<style scoped>
-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
-td, th { border: 1px solid #ccc; padding: 4px 8px; font-size: 13px; }
-td:nth-child(3) { color: #5470c6; }
-p { color: #888; }
-.meta { color: #999; font-size: 12px; }
-.banner { color: #5470c6; background: #f0f7ff; padding: 6px 10px; }
-.prob { color: #b00; font-size: 14px; }
-.rowprob td { background: #fff2f2; }
-pre { background: #f6f6f6; padding: 8px; overflow-x: auto; font-size: 12px; }
-</style>

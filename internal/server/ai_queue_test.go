@@ -132,11 +132,11 @@ func TestQueueProcessWritesDiagnosis(t *testing.T) {
 		CallID: "c1", RuleID: "R-X", Severity: "重要", Confidence: 0.3,
 		Text: "未覆盖现象", Source: "rule", Problem: true, Segment: "a→b",
 	}})
-	if err := q.Enqueue("c1"); err != nil {
+	if err := q.Enqueue("c1", ""); err != nil {
 		t.Fatal(err)
 	}
 
-	q.process(context.Background(), "c1")
+	q.process(context.Background(), "c1", "")
 
 	c, _, err := st.CallDetail("c1")
 	if err != nil {
@@ -167,7 +167,7 @@ func TestQueueProcessWritesDiagnosis(t *testing.T) {
 	}
 
 	// 幂等：内容未变时手动触发不再入队。
-	if err := q.Enqueue("c1"); err != nil {
+	if err := q.Enqueue("c1", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, status, _ := st.AIJobStatus("c1"); status != "done" {
@@ -186,10 +186,10 @@ func TestQueueProcessErrorMarksError(t *testing.T) {
 	q := NewAIQueue(st, cfg, rt.Inventory())
 
 	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
-	if err := q.Enqueue("c1"); err != nil {
+	if err := q.Enqueue("c1", ""); err != nil {
 		t.Fatal(err)
 	}
-	q.process(context.Background(), "c1")
+	q.process(context.Background(), "c1", "")
 
 	if _, status, _ := st.AIJobStatus("c1"); status != "error" {
 		t.Fatalf("失败任务应标记 error: %q", status)
@@ -199,7 +199,7 @@ func TestQueueProcessErrorMarksError(t *testing.T) {
 		t.Fatalf("通话 AI 状态应为 error: %q", c.AIStatus)
 	}
 	// 失败后可重新入队重跑（status=queued）。
-	if err := q.Enqueue("c1"); err != nil {
+	if err := q.Enqueue("c1", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, status, _ := st.AIJobStatus("c1"); status != "queued" {

@@ -45,13 +45,14 @@ func NewAIQueue(st *store.Store, cfg config.ServerConfig, inv *topology.Inventor
 // Enabled 返回 AI 链路是否启用。
 func (q *AIQueue) Enabled() bool { return q.cl != nil }
 
-// Enqueue 入队一次分析（手动触发入口）。相同内容哈希已完成的任务
-// 幂等跳过；出错的任务重新入队重跑。
-func (q *AIQueue) Enqueue(callID string) error {
+// Enqueue 入队一次分析（手动触发入口）。symptom 是用户报告的故障现象
+// （可为空，参与内容哈希）：结合历史观测与现象再诊断。相同内容哈希已完成
+// 的任务幂等跳过；出错的任务重新入队重跑。
+func (q *AIQueue) Enqueue(callID, symptom string) error {
 	if !q.Enabled() {
 		return fmt.Errorf("AI 未启用")
 	}
-	h, err := q.callHash(callID)
+	h, err := q.callHash(callID, symptom)
 	if err != nil {
 		return err
 	}
@@ -60,7 +61,7 @@ func (q *AIQueue) Enqueue(callID string) error {
 	} else if status == "done" && oldHash == h {
 		return nil
 	}
-	return q.st.UpsertAIJob(callID, h, time.Now().UnixMilli())
+	return q.st.UpsertAIJob(callID, h, symptom, time.Now().UnixMilli())
 }
 
 // AutoEnqueue 是收尾侧自动触发入口：未启用/无问题/策略不满足时空操作。
@@ -79,19 +80,20 @@ func (q *AIQueue) AutoEnqueue(callID string, hasProblem, covered bool) {
 	default:
 		return // 未知 trigger 值：保守起见不自动触发（校验层已拦非法值）
 	}
-	if err := q.Enqueue(callID); err != nil {
+	if err := q.Enqueue(callID, ""); err != nil {
 		log.Printf("AI 任务自动入队失败（Call-ID=%s）：%v", callID, err)
 	}
 }
 
-// callHash 计算任务内容哈希：症状指纹 + 观测量（消息/流条数），数据
-// 未变时完成任务不重复入队。
-func (q *AIQueue) callHash(callID string) (string, error) {
+// callHash 计算任务内容哈希：症状指纹 + 观测量（消息/流条数）+ 用户现象，
+// 数据或现象未变时完成任务不重复入队。
+func (q *AIQueue) callHash(callID, symptom string) (string, error) {
 	g, msgs, _, streams, err := q.st.LoadGroup(callID)
 	if err != nil {
 		return "", err
 	}
-	return store.Fingerprint(g.Findings) + "|" + strconv.Itoa(len(msgs)) + "|" + strconv.Itoa(len(streams)), nil
+	return store.Fingerprint(g.Findings) + "|" + strconv.Itoa(len(msgs)) + "|" +
+		strconv.Itoa(len(streams)) + "|" + symptom, nil
 }
 
 // Run 是单 worker 消费循环：每 2s 取一个 queued 任务处理，ctx 取消即退出。
@@ -106,7 +108,7 @@ func (q *AIQueue) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tk.C:
-			callID, ok, err := q.st.TakeAIJob(time.Now().UnixMilli())
+			callID, symptom, ok, err := q.st.TakeAIJob(time.Now().UnixMilli())
 			if err != nil {
 				log.Printf("AI 队列出队失败: %v", err)
 				continue
@@ -114,16 +116,16 @@ func (q *AIQueue) Run(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			q.process(ctx, callID)
+			q.process(ctx, callID, symptom)
 		}
 	}
 }
 
-// process 处理单个任务：prompt → 调用 → 严格解析 → 落库。任何一步失败
-// 都标记 error（calls.ai_status 同步），不影响其他任务。
-func (q *AIQueue) process(ctx context.Context, callID string) {
+// process 处理单个任务：prompt（含用户现象，若有）→ 调用 → 严格解析 → 落库。
+// 任何一步失败都标记 error（calls.ai_status 同步），不影响其他任务。
+func (q *AIQueue) process(ctx context.Context, callID, symptom string) {
 	now := time.Now().UnixMilli()
-	if err := q.doProcess(ctx, callID, now); err != nil {
+	if err := q.doProcess(ctx, callID, symptom, now); err != nil {
 		metrics.IncAIRequests("error")
 		log.Printf("AI 分析失败（Call-ID=%s）：%v", callID, err)
 		if err := q.st.SetAIJobStatus(callID, "error", err.Error(), now); err != nil {
@@ -135,7 +137,7 @@ func (q *AIQueue) process(ctx context.Context, callID string) {
 	}
 }
 
-func (q *AIQueue) doProcess(ctx context.Context, callID string, now int64) error {
+func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int64) error {
 	g, msgs, legs, streams, err := q.st.LoadGroup(callID)
 	if err != nil {
 		return err
@@ -150,6 +152,7 @@ func (q *AIQueue) doProcess(ctx context.Context, callID string, now int64) error
 	system, user := ai.BuildPrompt(ai.PromptInput{
 		Call: c, Msgs: msgs, Legs: legs, Streams: streams,
 		Findings: g.Findings, Components: q.cfg.Topology.Components,
+		Symptom: symptom,
 	})
 	content, err := q.cl.Complete(ctx, system, user)
 	if err != nil {
@@ -187,6 +190,12 @@ func (q *AIQueue) doProcess(ctx context.Context, callID string, now int64) error
 	if d.Problem {
 		if err := q.st.SetCallProblem(callID, true); err != nil {
 			return err
+		}
+		// AI 判定为故障但通话根因仍是「未发现」口径（规则/状态机都没定位，
+		// 正是送 AI 的未覆盖场景）：用 AI 推测补写根因，列表不再
+		// 「标红但未发现故障」。规则已有真实根因时不覆盖。
+		if err := q.st.SetCallRootCauseIfUnresolved(callID, d.RootCause+"（AI 推测）"); err != nil {
+			log.Printf("补写通话 %s AI 根因失败: %v", callID, err)
 		}
 		if g.GroupID != "" && g.GroupID != callID {
 			if err := q.st.UpdateGroupProblem(g.GroupID, true); err != nil {

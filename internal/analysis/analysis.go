@@ -87,14 +87,38 @@ func Analyze(call *dialog.Call, findings []rules.Finding, inv *topology.Inventor
 	return res
 }
 
+// summaryFor 无规则级问题结论时的摘要。HasProblem 为真（状态机/组同步判定
+// 异常）时不能再说“未发现故障”——标红与文字必须一致；能从信令里取到失败
+// 响应码就带上，3xx 等未被 R-SIG-02 覆盖的失败也能给出可读结论。
 func summaryFor(call *dialog.Call) string {
 	if call == nil {
 		return "未发现故障"
 	}
-	if call.State == dialog.StateEnded && !call.HasProblem {
+	if call.HasProblem {
+		if code := finalFailCode(call); code > 0 {
+			return "呼叫以 " + strconv.Itoa(code) + " 结束（状态机判定异常，规则未产出问题结论）"
+		}
+		return "状态机判定异常（规则未产出问题结论）"
+	}
+	if call.State == dialog.StateEnded {
 		return "未发现故障（仅提示级观察）"
 	}
-	return "未发现可归因的故障段"
+	return "未发现故障"
+}
+
+// finalFailCode 从对话信令里找最后一个 >=300 的最终响应码（0 = 无）。
+// 状态机 HasProblem 只在非豁免的 >=300 上置位，因此走到这里的码即失败码。
+func finalFailCode(call *dialog.Call) int {
+	code := 0
+	for _, m := range call.Msgs {
+		if m == nil || m.IsRequest {
+			continue
+		}
+		if c := statusOf(m.Status); c >= 300 {
+			code = c
+		}
+	}
+	return code
 }
 
 func hypothesis(f rules.Finding, inv *topology.Inventory, all []rules.Finding) *Hypothesis {
@@ -138,29 +162,29 @@ func hypothesis(f rules.Finding, inv *topology.Inventory, all []rules.Finding) *
 		base.Confidence = bump(f.Confidence, 0.05)
 	case "R-MEDIA-03":
 		base.Title = "媒体单向"
-		base.Cause = "媒体腿只有单方向有 RTP，" + seg + " 方向未到达：对端未发包或入向被丢弃"
+		base.Cause = "该媒体腿只有单方向有 RTP（缺失方向 " + seg + "）；发送侧未发、中途丢弃还是接收侧丢弃，需两侧抓包确认"
 		base.Chain = []string{
 			"症状：" + f.Text,
 			"机理：SDP 协商的双向端口只观测到一条流",
 			"影响：单通/无声",
 		}
 		base.NextSteps = []string{
-			"在 " + inv.NodeName(f.Hop) + " 侧检查入向 RTP 是否被丢弃",
+			"在缺失方向两端抓包确认最后一包出现在哪一跳",
 			"核对 SDP c=/m= 与 NAT/中继改写后的实际地址端口",
-			"检查对端是否静音抑制或未启动发送",
+			"确认发送侧是否真正启动发流",
 		}
 		base.Confidence = bump(f.Confidence, 0.0)
 	case "R-MEDIA-07":
 		base.Title = "媒体中途中断"
-		base.Cause = "RTP 在通话结束前停止：" + seg + " 的 UDP 会话可能老化（NAT/防火墙空闲超时）或单侧路径中断"
+		base.Cause = "RTP 在通话结束前停止收包；常见于 NAT/防火墙 UDP 会话老化或单侧路径中断，需以最后一包时间定位"
 		base.Chain = []string{
 			"症状：" + f.Text,
 			"机理：流曾经活跃但提前停止，而信令直到挂断都正常",
 			"影响：通话中途单通/无声",
 		}
 		base.NextSteps = []string{
-			"核对 NAT/防火墙的 UDP 会话超时时间与保活（rtpengine 的 timeout 配置）",
-			"在 " + inv.NodeName(f.Hop) + " 侧抓包确认最后一包时间",
+			"在各采集点核对该五元组最后一包的到达时间，定位停止点",
+			"检查 NAT/防火墙的 UDP 会话超时配置",
 			"确认 RTP 没有走旁路导致中间设备提前回收映射",
 		}
 	case "R-MEDIA-08":
@@ -184,27 +208,18 @@ func hypothesis(f rules.Finding, inv *topology.Inventory, all []rules.Finding) *
 	case "R-SIG-02":
 		code := statusOf(f.Text)
 		base.Title = "呼叫被 " + strconv.Itoa(code) + " 拒绝"
-		switch code {
-		case 404:
-			base.Cause = "被叫不可达：注册记录不存在或已过期（REGISTER 丢失/ expires 过短）"
-			base.NextSteps = []string{"检查被叫终端注册状态与 Contact 有效期", "检查 REGISTER 是否在链路上被丢弃", "核对注册服务器的 max_expires 配置"}
-		case 488:
-			base.Cause = "编码协商失败：offer 的编码列表为空/不被接受（常由中间设备剥离编码导致）"
-			base.NextSteps = []string{"检查拒绝方收到的 SDP m= 行与编码列表", "检查代理/SBC 是否改写或剥离 SDP 编码", "确认终端支持的编码与 profile"}
-		case 503:
-			base.Cause = "被叫侧资源不足：并发会话/许可已满（如 FreeSWITCH max-sessions）"
-			base.NextSteps = []string{"检查拒绝方当前并发会话数与许可上限", "确认是否有会话未释放导致占满", "核对扩容/限流策略"}
-		case 408, 480, 486:
-			base.Cause = "被叫侧未应答：振铃超时/终端忙/不可达"
-			base.NextSteps = []string{"确认被叫终端在线与忙闲状态", "检查振铃超时配置", "核对呼叫是否到达被叫终端"}
-		default:
-			base.Cause = "呼叫被 " + strconv.Itoa(code) + " 拒绝：" + strings.TrimSpace(statusText(f.Text))
-			base.NextSteps = []string{"查看拒绝方日志与 SDP/鉴权上下文", "确认对端策略/路由是否允许该呼叫"}
-		}
+		// 只陈述能从观测确证的：拒绝发生在哪个组件段、响应码是多少。
+		// 具体原因（路由/策略/资源/编码协商等）证据不足，不作断言，
+		// 交给组件日志或 AI 深度诊断——优先准确率而不是诊断率。
+		base.Cause = "拒绝由 " + comp + "（" + seg + "）生成；具体原因需结合该组件日志确认，或交给 AI 深度诊断"
 		base.Chain = []string{
 			"症状：" + f.Text,
 			"机理：拒绝由 " + comp + " 生成，呼叫未进入媒体阶段",
 			"影响：呼叫建立失败",
+		}
+		base.NextSteps = []string{
+			"查看 " + comp + " 该时刻的日志与原因说明",
+			"核对拒绝方收到请求的上下文（路由/鉴权/SDP）",
 		}
 		base.Confidence = bump(f.Confidence, 0.0)
 	case "R-SIG-01", "R-SIG-05":
@@ -218,9 +233,9 @@ func hypothesis(f rules.Finding, inv *topology.Inventory, all []rules.Finding) *
 		base.NextSteps = []string{"检查下一跳服务健康与负载", "核对请求是否到达下一跳（逐跳抓包）", "检查响应是否在回程被丢弃"}
 	case "R-MEDIA-01", "R-MEDIA-02":
 		base.Title = "媒体质量异常"
-		base.Cause = seg + " 方向出现丢包/抖动：网络拥塞、链路质量差或设备限速"
+		base.Cause = seg + " 方向出现丢包/抖动；具体瓶颈（网络拥塞、链路质量、设备限速）需结合链路指标确认"
 		base.Chain = []string{"症状：" + f.Text, "机理：RTP 统计出现持续丢包/高抖动", "影响：断续、杂音或机器人声"}
-		base.NextSteps = []string{"检查 " + seg + " 链路的带宽/丢包/队列", "核对是否与并发量相关", "确认 rtpengine/网卡是否有丢包计数"}
+		base.NextSteps = []string{"检查 " + seg + " 链路的带宽/丢包/队列指标", "核对是否与并发量相关", "确认采集点设备是否有丢包计数"}
 	case "R-MEDIA-04":
 		base.Title = "协商成功但无媒体"
 		base.Cause = "SDP 协商完成，但 " + inv.NodeName(f.Hop) + " 侧没有观测到任何 RTP：媒体路径未建立或被完全阻断"
@@ -282,16 +297,27 @@ func CauseFor(f rules.Finding, inv *topology.Inventory) string {
 }
 
 // coveredConfidence 是「规则已准确定位」的置信度阈值：Problem 结论达到该值
-// 即视为已覆盖，AI 不再介入（阈值不配置化：过低会让 AI 覆盖规则结论，
-// 过高则几乎每次都送 AI）。
+// 才有可能视为已覆盖（还要满足 localizationRules）。
 const coveredConfidence = 0.7
 
+// localizationRules 是「确定性定位故障点」的规则集：它们的结论建立在跨采集点
+// 不对称观测上（A 有 B 无 → 断点在 A→B 之间），观测本身即定位。其余规则
+// （拒绝码、丢包率、中途中断等）只陈述症状——看到什么，不构成根因定位：
+// 这类问题通话应交给 AI 推测（优先准确率而不是诊断率）。自定义规则
+// （category=custom）是人工确认过的根因，天然算已定位。
+var localizationRules = map[string]bool{
+	"R-HOP-01": true, "R-HOP-02": true, "R-MEDIA-03": true,
+}
+
 // CoveredByRules 判断内置规则（含自定义规则）是否已准确定位问题：
-// 存在 Problem 且置信度 ≥ 0.7 的结论即算已覆盖。返回 false 时，
-// 未定位的问题通话才会送 AI 推测根因。
+// Problem 且置信度达标，且结论来自定位型规则或人工确认的自定义规则。
+// 返回 false 时，未定位的问题通话才会送 AI 推测根因。
 func CoveredByRules(findings []rules.Finding) bool {
 	for _, f := range findings {
-		if f.Problem && f.Confidence >= coveredConfidence {
+		if !f.Problem || f.Confidence < coveredConfidence {
+			continue
+		}
+		if localizationRules[f.RuleID] || f.Category == "custom" {
 			return true
 		}
 	}
@@ -383,13 +409,6 @@ func statusOf(text string) int {
 		}
 	}
 	return 0
-}
-
-func statusText(text string) string {
-	if i := strings.LastIndex(text, " "); i >= 0 && i+1 < len(text) {
-		return text[i+1:]
-	}
-	return ""
 }
 
 // hopMethod 从 R-HOP-01 的结论文本提取方法名（"信令 ACK（CSeq ACK）在 hop…"）。

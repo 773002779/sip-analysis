@@ -13,8 +13,26 @@ async function post(url, body) {
   if (!r.ok) throw new Error(text || `HTTP ${r.status}`)
   try { return JSON.parse(text) } catch { return {} }
 }
-export const listCalls = (q = '') => get(`/api/calls${q}`)
+
+// listCalls 支持列表筛选：{problem: '1'|'0'|'', callId, from, to, since, until, limit}。
+// since/until 为 Date 或 ISO 字符串，转 RFC3339 交给后端 parseTimeParam。
+export function listCalls(params = {}) {
+  const q = new URLSearchParams()
+  if (params.problem) q.set('problem', params.problem)
+  if (params.callId) q.set('call_id', params.callId.trim())
+  if (params.from) q.set('from', params.from.trim())
+  if (params.to) q.set('to', params.to.trim())
+  const toIso = (v) => (v instanceof Date ? v.toISOString() : (v ? new Date(v).toISOString() : ''))
+  if (params.since && toIso(params.since)) q.set('since', toIso(params.since))
+  if (params.until && toIso(params.until)) q.set('until', toIso(params.until))
+  if (params.limit) q.set('limit', String(params.limit))
+  const qs = q.toString()
+  return get(`/api/calls${qs ? '?' + qs : ''}`)
+}
 export const callDetail = (id) => get(`/api/calls/${encodeURIComponent(id)}`)
-export const analyzeCall = (id) => post(`/api/calls/${encodeURIComponent(id)}/analyze`)
+// analyzeCall 手动触发 AI 深度诊断；symptom 为用户报告的故障现象
+// （症状驱动再诊断，正常/异常通话都可触发），可为空。
+export const analyzeCall = (id, symptom = '') =>
+  post(`/api/calls/${encodeURIComponent(id)}/analyze`, symptom ? { symptom } : {})
 export const feedbackCall = (id, payload) => post(`/api/calls/${encodeURIComponent(id)}/feedback`, payload)
 export const listKB = () => get('/api/kb')

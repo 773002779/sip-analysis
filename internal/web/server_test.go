@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"siptrace/internal/config"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
 
 // setupWith 在 setup 基础上追加自定义种子（如存诊断行）后返回处理器。
@@ -422,5 +424,138 @@ func TestKBListEndpoint(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&entries)
 	if len(entries) != 1 || entries[0].RootCause != "r" {
 		t.Fatalf("知识库列表异常: %+v", entries)
+	}
+}
+
+func TestListCallsFilterParams(t *testing.T) {
+	h := setupWith(t, func(st *store.Store) {
+		st.UpsertCall(store.CallRow{CallID: "w2", From: "300", To: "400", State: "ended", HasProblem: true})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	fetch := func(q string) []string {
+		resp, err := http.Get(srv.URL + "/api/calls" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("code=%d q=%s", resp.StatusCode, q)
+		}
+		var calls []store.CallRow
+		json.NewDecoder(resp.Body).Decode(&calls)
+		out := make([]string, 0, len(calls))
+		for _, c := range calls {
+			out = append(out, c.CallID)
+		}
+		return out
+	}
+	if got := fetch("?problem=0"); len(got) != 1 || got[0] != "w1" {
+		t.Fatalf("problem=0 应只剩正常通话: %v", got)
+	}
+	if got := fetch("?problem=1"); len(got) != 1 || got[0] != "w2" {
+		t.Fatalf("problem=1 应只剩问题通话: %v", got)
+	}
+	if got := fetch("?from=300"); len(got) != 1 || got[0] != "w2" {
+		t.Fatalf("主叫模糊过滤失败: %v", got)
+	}
+	if got := fetch("?call_id=w2&problem=0"); len(got) != 0 {
+		t.Fatalf("组合过滤应无命中: %v", got)
+	}
+	if got := fetch("?since=1&until=2"); len(got) != 0 {
+		t.Fatalf("时间区间过滤失败: %v", got)
+	}
+}
+
+// TestCallDetailCoverage 部分采集场景：拓扑 2 组件但只部署 1 个 agent，
+// 详情 API 的 coverage 字段要点名未采集组件，结论声明只覆盖已采集段。
+func TestCallDetailCoverage(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "cov.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
+	if err := st.SaveMsgsHop("kamailio", []store.MsgRow{
+		{CallID: "w1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "10.0.0.1", Ts: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgent("kamailio", "h", 1); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(st, Options{Components: []config.Component{
+		{Name: "ua-a", Role: "endpoint", IPs: []string{"10.0.0.1"}},
+		{Name: "kamailio", Role: "sip-proxy", IPs: []string{"10.0.0.10"}},
+	}}))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls/w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var d struct {
+		Coverage topology.Coverage `json:"coverage"`
+	}
+	json.NewDecoder(resp.Body).Decode(&d)
+	if len(d.Coverage.Missing) != 1 || d.Coverage.Missing[0] != "ua-a" {
+		t.Fatalf("未采集组件异常: %+v", d.Coverage)
+	}
+	if !strings.Contains(d.Coverage.Text, "1/2") || !strings.Contains(d.Coverage.Text, "未采集") {
+		t.Fatalf("覆盖面文本异常: %q", d.Coverage.Text)
+	}
+}
+
+// TestAnalyzeWithSymptom 症状驱动再诊断：POST analyze 可带 {"symptom": ...}，
+// 服务端把现象透传给 AI 队列入队回调；body 缺省/空 JSON 同样可用（无现象）。
+func TestAnalyzeWithSymptom(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "an.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
+	var gotSymptom string
+	seen := false
+	srv := httptest.NewServer(New(st, Options{
+		AIEnabled: true,
+		Analyze:   func(callID, symptom string) error { seen = true; gotSymptom = symptom; return nil },
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"带现象", `{"symptom":"通话单通"}`, "通话单通"},
+		{"空对象", `{}`, ""},
+		{"空body", "", ""},
+	} {
+		resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s: code=%d", tc.name, resp.StatusCode)
+		}
+		if !seen {
+			t.Fatalf("%s: 未调用 Analyze", tc.name)
+		}
+		if gotSymptom != tc.want {
+			t.Fatalf("%s: symptom=%q want=%q", tc.name, gotSymptom, tc.want)
+		}
+		seen = false
+	}
+
+	// 现象超长（>2000 字符）拒绝。
+	long := strings.Repeat("x", 2001)
+	resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "application/json",
+		strings.NewReader(`{"symptom":"`+long+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("超长现象应 400, 实际 %d", resp.StatusCode)
 	}
 }

@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"strings"
 	"testing"
 
 	"siptrace/internal/config"
@@ -123,5 +124,40 @@ func TestBuildLadderDedupByObserver(t *testing.T) {
 	}
 	if l.DurationMs != 150 { // 事件跨度 110..260
 		t.Fatalf("时长异常: %d", l.DurationMs)
+	}
+}
+
+func TestBuildCoverage(t *testing.T) {
+	comps := []config.Component{
+		{Name: "ua-a", Role: "endpoint", IPs: []string{"10.0.0.1"}},
+		{Name: "kamailio", Role: "sip-proxy", IPs: []string{"10.0.0.10"}},
+		{Name: "ua-b", Role: "endpoint", IPs: []string{"10.0.0.2"}},
+	}
+	// 部分采集：只有 kamailio 有 agent，本通话也只观测到它。
+	cov := BuildCoverage(comps, []string{"kamailio"}, []string{"kamailio"})
+	if len(cov.Expected) != 3 || len(cov.Collecting) != 1 || cov.Collecting[0] != "kamailio" {
+		t.Fatalf("覆盖面字段异常: %+v", cov)
+	}
+	if len(cov.Missing) != 2 || cov.Missing[0] != "ua-a" || cov.Missing[1] != "ua-b" {
+		t.Fatalf("未采集组件异常: %v", cov.Missing)
+	}
+	if !strings.Contains(cov.Text, "1/3") || !strings.Contains(cov.Text, "未采集") {
+		t.Fatalf("覆盖面文本异常: %q", cov.Text)
+	}
+	note := cov.UncoveredNote()
+	if !strings.Contains(note, "未发现故障") || !strings.Contains(note, "不在判定范围") {
+		t.Fatalf("未覆盖说明异常: %q", note)
+	}
+	// 全覆盖：无 Missing、无说明，文本声明全链路已采集。
+	cov = BuildCoverage(comps, []string{"ua-a", "kamailio", "ua-b"}, []string{"ua-a", "kamailio"})
+	if len(cov.Missing) != 0 || cov.UncoveredNote() != "" {
+		t.Fatalf("全覆盖不应有缺口: %+v", cov)
+	}
+	if !strings.Contains(cov.Text, "3 个组件均已采集") {
+		t.Fatalf("全覆盖文本异常: %q", cov.Text)
+	}
+	// 无拓扑清单：不产出覆盖语义。
+	if cov := BuildCoverage(nil, []string{"x"}, []string{"x"}); cov.Text != "" || cov.UncoveredNote() != "" {
+		t.Fatalf("空清单不应产出覆盖文本: %+v", cov)
 	}
 }
