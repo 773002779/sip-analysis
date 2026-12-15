@@ -47,5 +47,7 @@ VOLUME ["/var/lib/siptrace"]
 WORKDIR /var/lib/siptrace
 
 # server 用法：docker run ... siptrace:lab server -config /etc/siptrace/server.yaml
-# agent 用法由 compose 的 entrypoint 覆盖为 agent-entrypoint.sh。
+# agent 用法（M4 sidecar）：compose 用 network_mode: container:<组件容器>，
+#   command 覆盖为 agent -config /etc/siptrace/agents/<组件>.yaml（抓 eth0）。
+# agent-entrypoint.sh 是 M3 宿主 veth 模式的 legacy 入口，新部署不再使用。
 ENTRYPOINT ["/usr/local/bin/siptrace"]

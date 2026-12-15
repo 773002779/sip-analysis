@@ -165,3 +165,22 @@ func TestUnknownFieldsRejected(t *testing.T) {
 		t.Fatal("未知字段应报错（防拼写错误静默生效）")
 	}
 }
+
+// TestDeployServerConfigValid 守住部署样例：deploy/docker/config/server.yaml
+// 必须能过校验（topology/ai 键拼写、IP 合法、trigger 枚举），改坏会在 CI 暴露。
+func TestDeployServerConfigValid(t *testing.T) {
+	path := "../../deploy/docker/config/server.yaml"
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("部署样例不存在: %v", err)
+	}
+	cfg, err := LoadServer(path)
+	if err != nil {
+		t.Fatalf("部署 server.yaml 不合法: %v", err)
+	}
+	if len(cfg.Topology.Components) != 6 {
+		t.Fatalf("实验室组件清单应 6 个: %d", len(cfg.Topology.Components))
+	}
+	if !cfg.AIEnabled() {
+		t.Fatal("实验室 AI 应启用（指向本地 mock 端点）")
+	}
+}

@@ -38,6 +38,7 @@ func ruleInt01(in Input) *Finding {
 		Severity: SeverityCritical, Confidence: 0.85,
 		Text:     "通话异常中断（无 BYE）",
 		Evidence: []Evidence{msgEvidence(in.Msgs[last], last)},
+		Hop:      in.Msgs[last].Hop, SrcIP: in.Msgs[last].SrcIP, Problem: true,
 	}
 }
 
@@ -54,6 +55,7 @@ func ruleInt02(in Input) *Finding {
 		Severity: SeverityInfo, Confidence: 0.9,
 		Text:     "由 " + m.FromURI + " 发起 BYE",
 		Evidence: []Evidence{msgEvidence(m, bi)},
+		Hop:      m.Hop, SrcIP: m.SrcIP,
 	}
 }
 
@@ -77,6 +79,7 @@ func ruleInt03(in Input) *Finding {
 		Severity: SeverityImportant, Confidence: 0.7,
 		Text:     "通话仅 " + fmtSecs(dur.Milliseconds()),
 		Evidence: []Evidence{msgEvidence(in.Msgs[last], last)},
+		Hop:      in.Msgs[last].Hop, SrcIP: in.Msgs[last].SrcIP, Problem: true,
 	}
 }
 

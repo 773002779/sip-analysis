@@ -14,3 +14,30 @@ retention_days: 7
 
 # B2BUA 两条腿的 From/To 互换时间窗。
 b2bua_window_ms: 2000
+
+# 组件清单（M4）：把观测到的 IP/hop 归属到组件，产出拓扑图与组件段结论。
+# 未登记的 IP 会以 IP 本身作为节点（role=unknown），图不丢流量。
+# 生产按实际机组填写；agent_id 与组件名保持一致（sidecar agent 的约定）。
+topology:
+  components:
+    - {name: ua-a, role: endpoint, ips: ["172.20.0.101"]}
+    - {name: kamailio, role: sip-proxy, ips: ["172.20.0.10"]}
+    - {name: freeswitch, role: b2bua, ips: ["172.20.0.20"]}
+    - {name: rtpengine, role: media-relay, ips: ["172.20.0.30"]}
+    - {name: natsim, role: nat, ips: ["172.20.0.50"]}
+    - {name: ua-b, role: endpoint, ips: ["172.21.0.3"]}
+
+# AI 根因分析（M4）：OpenAI 兼容端点。触发策略 uncovered = 规则未精准定位
+# （无高置信 Problem 结论、知识库也未命中）的问题通话才自动送 AI。
+# api key 只从环境变量 SIPTRACE_AI_API_KEY 读取，绝不写进本文件。
+# 实验室指向本地 mock 端点（compose 里的 siptrace-mockai）；生产替换
+# base_url/model 并 export 密钥即可启用。
+ai:
+  enabled: true
+  base_url: http://172.20.0.1:18081/v1
+  model: mock-rootcause
+  api_key_env: SIPTRACE_AI_API_KEY
+  timeout_ms: 20000
+  max_tokens: 1200
+  temperature: 0
+  trigger: uncovered

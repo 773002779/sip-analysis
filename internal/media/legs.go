@@ -16,6 +16,7 @@ import (
 // LegRow 是一条媒体腿的关联结果。
 type LegRow struct {
 	CallID            string
+	Hop               string // 采集点（agent_id）；单机/回放为空
 	LocalEP, RemoteEP string // "ip:port"
 	OfferCodec        string // offer SDP 编码（编码不匹配规则用）
 	AnswerCodec       string // answer SDP 编码（编码不匹配规则用）

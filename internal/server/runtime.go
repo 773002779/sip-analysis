@@ -12,6 +12,7 @@ import (
 	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
 
 // Runtime 是 server 的内存态：只保留“哪些通话最近有活动”的脏表与
@@ -19,6 +20,8 @@ import (
 type Runtime struct {
 	st  *store.Store
 	cfg config.ServerConfig
+	inv *topology.Inventory
+	aiq *AIQueue // AI 异步队列（cmd 层装配后注入，可为 nil）
 
 	mu         sync.Mutex
 	lastActive map[string]time.Time
@@ -30,10 +33,17 @@ func NewRuntime(st *store.Store, cfg config.ServerConfig) *Runtime {
 	return &Runtime{
 		st:         st,
 		cfg:        cfg,
+		inv:        topology.NewInventory(cfg.Topology.Components),
 		lastActive: map[string]time.Time{},
 		agents:     map[string]time.Time{},
 	}
 }
+
+// Inventory 返回组件清单（测试/诊断用）。
+func (r *Runtime) Inventory() *topology.Inventory { return r.inv }
+
+// SetAIQueue 注入 AI 异步队列（NewRuntime 之后装配，收尾侧自动触发用）。
+func (r *Runtime) SetAIQueue(q *AIQueue) { r.aiq = q }
 
 // Ingest 接收一批 agent 上报：信令按 hop 幂等入库、跳流增量累加，
 // 并刷新通话活动时间（收尾调度依据）。now 用服务器接收时间（NTP 前提下的兜底锚定）。

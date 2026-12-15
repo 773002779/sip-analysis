@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"unicode/utf8"
 
@@ -57,15 +58,70 @@ type AgentConfig struct {
 	StreamIntervalSec int    `yaml:"stream_interval_sec"`
 }
 
+// Component 是拓扑清单里的一个组件（kamailio/FS/rtpengine/终端/…）。
+// Name 与 agent_id/hop 同名时，诊断结论可以直接落到该组件上。
+type Component struct {
+	Name string   `yaml:"name"`
+	Role string   `yaml:"role"` // endpoint|sip-proxy|b2bua|media-relay|nat|other
+	IPs  []string `yaml:"ips"`
+}
+
+// 组件角色（拓扑着色、R-NAT-01 中继白名单与 R-HOP-02 媒体能力门控使用）。
+const (
+	RoleEndpoint   = "endpoint"
+	RoleSIPProxy   = "sip-proxy"
+	RoleB2BUA      = "b2bua"
+	RoleMediaRelay = "media-relay"
+	RoleNAT        = "nat"
+	RoleOther      = "other"
+)
+
+// MediaCapable 判断该角色的组件是否应在通路上看到媒体。信令代理
+// （sip-proxy）通常旁路媒体，不参与 R-HOP-02 的“有信令就该有媒体”比较。
+func MediaCapable(role string) bool {
+	switch role {
+	case RoleSIPProxy:
+		return false
+	case RoleEndpoint, RoleB2BUA, RoleMediaRelay, RoleNAT:
+		return true
+	}
+	return true // 未知角色保持旧行为，避免旧配置静默丢规则
+}
+
+// TopologyConfig 是组件清单配置（自动发现之外的人工标注）。
+type TopologyConfig struct {
+	Components []Component `yaml:"components"`
+}
+
+// AIConfig 是 OpenAI 兼容根因分析配置。APIKey 只从环境变量读取，
+// 不落配置文件；Enabled 为 false 时整条 AI 链路关闭。
+type AIConfig struct {
+	Enabled     *bool   `yaml:"enabled"`
+	BaseURL     string  `yaml:"base_url"`
+	Model       string  `yaml:"model"`
+	APIKeyEnv   string  `yaml:"api_key_env"`
+	TimeoutMs   int     `yaml:"timeout_ms"`
+	MaxTokens   int     `yaml:"max_tokens"`
+	Temperature float64 `yaml:"temperature"`
+	Trigger     string  `yaml:"trigger"` // uncovered|manual|always
+}
+
 // ServerConfig 是 server 角色配置。
 type ServerConfig struct {
-	ListenAddr     string `yaml:"listen_addr"`
-	DBPath         string `yaml:"db"`
-	WebAddr        string `yaml:"web_addr"`
-	Web            *bool  `yaml:"web"`
-	IdleTimeoutSec int    `yaml:"idle_timeout_sec"`
-	RetentionDays  int    `yaml:"retention_days"`
-	B2BUAWindowMs  int64  `yaml:"b2bua_window_ms"`
+	ListenAddr     string         `yaml:"listen_addr"`
+	DBPath         string         `yaml:"db"`
+	WebAddr        string         `yaml:"web_addr"`
+	Web            *bool          `yaml:"web"`
+	IdleTimeoutSec int            `yaml:"idle_timeout_sec"`
+	RetentionDays  int            `yaml:"retention_days"`
+	B2BUAWindowMs  int64          `yaml:"b2bua_window_ms"`
+	Topology       TopologyConfig `yaml:"topology"`
+	AI             AIConfig       `yaml:"ai"`
+}
+
+// AIEnabled 返回 AI 根因分析是否启用：未配置时默认关闭。
+func (c ServerConfig) AIEnabled() bool {
+	return c.AI.Enabled != nil && *c.AI.Enabled
 }
 
 // WebEnabled 返回 Web 界面是否启用：未配置时默认启用。
@@ -136,7 +192,64 @@ func LoadServer(path string) (ServerConfig, error) {
 	if c.IdleTimeoutSec <= 0 || c.RetentionDays <= 0 || c.B2BUAWindowMs <= 0 {
 		return c, fmt.Errorf("取值非法：idle_timeout_sec/retention_days/b2bua_window_ms 必须为正数")
 	}
+	if err := validateTopology(c.Topology); err != nil {
+		return c, err
+	}
+	if err := validateAI(c.AI); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// validateTopology 校验组件清单：名字唯一、角色合法、IP 可解析。
+// 组件清单是可选的：未配置时拓扑图退回“观测 IP 自动成节点”。
+func validateTopology(t TopologyConfig) error {
+	seen := map[string]bool{}
+	for _, cp := range t.Components {
+		if cp.Name == "" {
+			return errors.New("topology.components 存在空 name")
+		}
+		if seen[cp.Name] {
+			return fmt.Errorf("topology.components 组件名重复：%q", cp.Name)
+		}
+		seen[cp.Name] = true
+		switch cp.Role {
+		case "", RoleEndpoint, RoleSIPProxy, RoleB2BUA, RoleMediaRelay, RoleNAT, RoleOther:
+		default:
+			return fmt.Errorf("topology 组件 %q 的 role 非法：%q（可选 endpoint/sip-proxy/b2bua/media-relay/nat/other）", cp.Name, cp.Role)
+		}
+		for _, ip := range cp.IPs {
+			if net.ParseIP(ip) == nil {
+				return fmt.Errorf("topology 组件 %q 的 IP 非法：%q", cp.Name, ip)
+			}
+		}
+	}
+	return nil
+}
+
+// validateAI 只在启用时校验必填项，避免未用 AI 的部署被默认值卡住。
+func validateAI(a AIConfig) error {
+	if a.Enabled == nil || !*a.Enabled {
+		return nil
+	}
+	if a.BaseURL == "" {
+		return errors.New("ai.base_url 为空（OpenAI 兼容端点，如 http://127.0.0.1:11434/v1）")
+	}
+	if a.Model == "" {
+		return errors.New("ai.model 为空")
+	}
+	switch a.Trigger {
+	case "uncovered", "manual", "always":
+	default:
+		return fmt.Errorf("ai.trigger 非法：%q（可选 uncovered/manual/always）", a.Trigger)
+	}
+	if a.TimeoutMs <= 0 || a.MaxTokens <= 0 {
+		return errors.New("ai.timeout_ms/ai.max_tokens 必须为正数")
+	}
+	if a.Temperature < 0 || a.Temperature > 2 {
+		return fmt.Errorf("ai.temperature 非法：%v（0..2）", a.Temperature)
+	}
+	return nil
 }
 
 func decode(path string, out any) error {
@@ -201,5 +314,17 @@ func setServerDefaults(c *ServerConfig) {
 	}
 	if c.B2BUAWindowMs == 0 {
 		c.B2BUAWindowMs = 2000
+	}
+	if c.AI.TimeoutMs == 0 {
+		c.AI.TimeoutMs = 20000
+	}
+	if c.AI.MaxTokens == 0 {
+		c.AI.MaxTokens = 1200
+	}
+	if c.AI.APIKeyEnv == "" {
+		c.AI.APIKeyEnv = "SIPTRACE_AI_API_KEY"
+	}
+	if c.AI.Trigger == "" {
+		c.AI.Trigger = "uncovered"
 	}
 }

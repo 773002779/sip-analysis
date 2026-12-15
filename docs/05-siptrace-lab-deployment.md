@@ -3,6 +3,15 @@
 本文记录把 siptrace 部署进 `192.168.21.142` 上的 SIP/RTP 实验室、并逐项注入
 F1–F7 故障验证定位能力的过程。部署物全部在仓库 `deploy/docker/` 里，可直接复现。
 
+> **M4 更新（2026-12）**：部署模型已从「宿主上 2 个 agent 抓 veth」升级为
+> 「每组件一个 sidecar agent」（6 个：ua-a/kamailio/freeswitch/rtpengine/
+> natsim/ua-b，`network_mode: container:siplab-<组件>-1`），组件归属诊断、
+> 拓扑图、根因分析、AI（mock）与知识库闭环见
+> [docs/06](06-siptrace-topology-rootcause-ai.md)。本文 §2–§4 的 veth 描述
+> 为 M3 历史记录（`agent-entrypoint.sh` 已标 legacy）；F1–F7 场景与排障读数
+> 仍然有效，§9 的两条已知噪声（R-NAT-01 B 侧、R-HOP-01/02 未触发）在 M4
+> 已由中继白名单与 6 采集点布局解决。
+
 ## 1. 环境
 
 | 项 | 值 |
@@ -31,15 +40,18 @@ natsim .50 ────────┘
 ```
         ┌──────────────── siplab_sig 172.20.0.0/24 ────────────────┐
         │ ua-a(.101)   kamailio(.10)   freeswitch(.20)  rtpengine(.30) │
-        └──────┬──────────────┬──────────────────────────────────────┘
-               │ veth         │
-      ┌────────▼───┐    ┌─────▼──────┐
-      │ agent ua-a │    │ agent ua-b │        server（host 网络）
-      │ hop=ua-a   │    │ hop=ua-b   │  gRPC  ─▶ :9090  SQLite + Web :8080
-      └────────────┘    └─────┬──────┘
-                              │ veth（经 natsim）
-                        ua-b 172.21.0.3
+        └─────────────────────────────────────────────────────────┘
+   M4：每组件一个 sidecar agent（network_mode: container:siplab-<组件>-1）
+   直接抓组件 netns 内的 eth0，agent_id=组件名：
+        ua-a ─ kamailio ─ freeswitch ─ rtpengine ─ natsim ─ ua-b(172.21.0.3)
+          │        │          │           │          │         │
+          └────────┴──────────┴─── gRPC（经网段网关 172.20.0.1/172.21.0.1:9090）┘
+                                          server（host 网络：SQLite + Web :8080）
+                                          mockai（host 网络 :18081，AI 链路验证）
 ```
+
+（M3 历史模型：宿主上 agent-ua-a / agent-ua-b 抓对应容器的 host 侧 veth——
+见 §2.1–§2.3 与 legacy 的 `agent-entrypoint.sh`。）
 
 ### 2.1 为什么抓容器 veth，而不是 bridge 主接口
 
@@ -81,13 +93,19 @@ freeswitch；容器 netns 重建后 host 侧 veth 名会变。`agent-entrypoint.
 deploy/docker/
 ├── Dockerfile                 # golang:1.27-bookworm + libpcap-dev 构建
 │                              # debian:bookworm-slim 运行（拷贝 libpcap 依赖闭包）
-├── docker-compose.lab.yml     # server + agent-ua-a + agent-ua-b（host 网络）
-├── agent-entrypoint.sh        # 容器名 → veth 动态解析 + 崩溃/重启跟随
-├── config/server.yaml         # 实验室 server 配置（idle_timeout 10s）
-├── install-lab.sh             # 构建 + 启动 + 健康检查
+├── docker-compose.lab.yml     # server + mockai + 6 个组件 sidecar agent（M4）
+├── config/server.yaml         # 实验室 server 配置（topology 6 组件 + ai mock，idle 10s）
+├── config/agents/*.yaml       # 6 份 sidecar agent 配置（agent_id=组件名，iface eth0）
+├── agent-entrypoint.sh        # [legacy] M3 veth 模式入口（不再被 compose 引用）
+├── watch-agents.sh            # sidecar 生命周期对账（组件重建后自动重挂）
+├── install-lab.sh             # preflight + 构建 + 启动 + 逐 agent/指标校验
 ├── lab-scenarios.sh           # normal + F1–F7 一键验证
 └── lab_report.py              # 按时间点输出通话/腿/流/诊断（兼容 Py2.7）
 ```
+
+指标访问（M4，指标端口在组件 netns 内）：server `http://127.0.0.1:8080/metrics`；
+各 agent 以组件 IP 访问——`172.20.0.101:9101`、`172.20.0.10:9103`、
+`172.20.0.20:9104`、`172.20.0.30:9105`、`172.20.0.50:9106`、`172.21.0.3:9102`。
 
 镜像里没有 apt 包管理器依赖：构建阶段装 `libpcap-dev`，运行阶段只拷贝
 `libpcap.so.0.8` 及其 `libdbus-1/libsystemd/libcap/libgcrypt/...` 依赖闭包。
@@ -315,17 +333,16 @@ Debian 12 的 `libpcap.so.0.8` 依赖 `libdbus-1.so.3`，后者又依赖
 
 ## 9. 已知局限与后续
 
-1. **R-NAT-01 在 B 侧固定报重要**：B 收到的 INVITE 源 IP 是 NAT 后的
-   `172.20.0.50`，SDP c= 是 rtpengine `172.20.0.30`，规则按“SDP 地址 ≠ 信令源”
-   报重要。这是 rtpengine 中继 + NAT 的正常形态，不是故障。M4 的拓扑角色/中继
-   白名单应把 relay 地址排除；当前验证时把它当已知噪声。
+1. **R-NAT-01 在 B 侧固定报重要**（M3 历史噪声，M4 已修复）：M4 起
+   `topology.components` 的 `media-relay`/`b2bua` 角色地址进中继白名单
+   （`Input.RelayIPs`），rtpengine `172.20.0.30` 的 SDP c= 不再报 NAT 不一致。
 2. **F8 TLS 证书过期未验证**：实验室镜像的 Kamailio 5.8.8 + OpenSSL 3.0 对任何
    证书都在握手阶段失败（实验室文档已说明），且本实验终端走 UDP；F8 不在本次
    7 个场景内。
-3. **R-HOP-01/02 未在本实验室触发**：跨 hop 规则要求同一 Call-ID 在 ≥2 个采集点
-   可见。本实验室的 B2BUA 两腿 Call-ID 不同，ua-a/ua-b 各看一条腿；同腿路径上
-   没有第二个采集点。要验证 hop 定位，需要在同一条腿的路径上布两个 agent
-   （例如两台级联 SBC），或给采集点标注拓扑角色（M4）。
+3. **R-HOP-01/02 未在本实验室触发**（M3 布局问题，M4 已解决）：M4 起每组件
+   一个 sidecar（含 kamailio/freeswitch/rtpengine/natsim），同一腿路径上有
+   多个采集点 + `sip-proxy` 角色门控，F1/F6 可稳定触发
+   `R-HOP-02（段定位）`。
 4. **F3 的 488 依赖落地端点**：拨 1002 时 FS 会用默认编码继续桥接；本脚本用
    9196 稳定复现 488。生产排查时以实际响应码为准。
 5. **agent 需要 docker.sock 与宿主 docker CLI**：这是“容器内 agent 抓另一个容器

@@ -20,9 +20,11 @@ func init() {
 }
 
 // ruleNat01 SDP 地址与实际源 IP 不一致：offer 会话级 c= 地址（SDPOfferAddr）
-// 与承载它的首 INVITE 实际源 IP（SrcIP）不同——典型 NAT 场景（私网 c= 地址
-// 对公网信令源；SBC/RTPengine 中继改写属 M3 白名单范畴，M2 一律报告）。
-// 两侧地址均非空才判，任一为空视为证据不足。
+// 与承载它的首 INVITE 实际源 IP（SrcIP）不同。
+//
+// 中继白名单：c= 地址属于 media-relay/b2bua 组件时，这是 rtpengine/SBC
+// 的正常改写（信令源与媒体锚点本就不同），不报 NAT 异常——否则 B 侧每个
+// 正常通话都会带一条“重要”噪声。
 func ruleNat01(in Input) *Finding {
 	if in.SDPOfferAddr == "" {
 		return nil
@@ -34,11 +36,16 @@ func ruleNat01(in Input) *Finding {
 	if in.Msgs[inv].SrcIP == in.SDPOfferAddr {
 		return nil
 	}
+	if in.RelayIPs[in.SDPOfferAddr] {
+		return nil // 已知媒体中继/B2BUA：SDP 改写属正常形态
+	}
 	return &Finding{
 		RuleID: "R-NAT-01", Category: categoryNAT,
 		Severity: SeverityImportant, Confidence: 0.85,
 		Text:     "SDP 连接地址 " + in.SDPOfferAddr + " 与信令源 IP " + in.Msgs[inv].SrcIP + " 不一致",
 		Evidence: []Evidence{msgEvidence(in.Msgs[inv], inv)},
+		Hop:      in.Msgs[inv].Hop, SrcIP: in.Msgs[inv].SrcIP, DstIP: in.SDPOfferAddr,
+		Problem: true,
 	}
 }
 
@@ -70,6 +77,7 @@ func ruleNat02(in Input) *Finding {
 			Severity: SeverityImportant, Confidence: 0.85,
 			Text:     "RTP 源地址 " + s.SrcIP + " 未在 SDP 声明端点中",
 			Evidence: []Evidence{streamEvidence(s, si)},
+			Hop:      s.Hop, SrcIP: s.SrcIP, DstIP: s.DstIP, Problem: true,
 		}
 	}
 	return nil
@@ -87,6 +95,7 @@ func ruleNat03(in Input) *Finding {
 				Severity: SeverityInfo, Confidence: 0.8,
 				Text:     "对端置 port=0（拒收媒体）",
 				Evidence: []Evidence{legEvidence(li)},
+				Hop:      l.Hop,
 			}
 		}
 	}

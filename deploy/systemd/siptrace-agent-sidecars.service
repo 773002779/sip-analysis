@@ -1,0 +1,15 @@
+[Unit]
+Description=siptrace sidecar agents supervisor (watch-agents.sh)
+# 组件容器被 fault 脚本重建后，把 sidecar agent 重新挂到新容器 netns。
+# agent 本体由 docker compose 管理；本服务只做生命周期对账。
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash /opt/siptrace/deploy/docker/watch-agents.sh
+Environment=SIPTRACE_COMPOSE_FILE=/opt/siptrace/deploy/docker/docker-compose.lab.yml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

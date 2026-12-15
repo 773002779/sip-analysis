@@ -1,4 +1,10 @@
 #!/bin/sh
+# [LEGACY] 宿主 veth 模式的 agent 容器入口（M3）。
+# M4 起实验室与生产都改用 sidecar 模式：network_mode: container:<组件容器>，
+# agent 直接抓组件 netns 内的 eth0，不再需要 docker.sock / veth 解析；
+# 当前 compose 已不引用本脚本，仅为「宿主部署、非容器组件」的场景保留。
+#
+# —— 以下为 M3 模式说明 ——
 # siptrace agent 容器入口：把 agent 挂到“目标容器的 veth”上。
 #
 # 为什么不能抓 bridge 主接口：Linux bridge 在同一桥的两个容器之间转发单播时，

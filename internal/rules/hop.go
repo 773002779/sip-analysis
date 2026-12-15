@@ -120,17 +120,24 @@ func ruleHop01(in Input) *Finding {
 			Severity: SeverityImportant, Confidence: 0.8,
 			Text:     text,
 			Evidence: []Evidence{{Type: "msg", Ref: "hop:" + observed[0] + "→" + missing[0], Ts: firstTs[k]}},
+			Hop:      missing[0], PeerHop: observed[0], Problem: true,
 		}
 	}
 	return nil
 }
 
 // ruleHop02 媒体 hop 缺失：某条 RTP 流（五元组同向）在 hop A 观测到、
-// hop B 未观测到，且 B 也观测到了该通话信令 → A↔B 媒体段故障
+// hop B 未观测到，且该流本应可见于 B —— A↔B 媒体段故障
 // （单向/丢包/路由）。
 //
-// 已知局限：在"仅信令节点 + 媒体旁路（RTP bypass）"的拓扑里，正常通话也会
-// 因该 hop 没有媒体而被报成严重；M4 的拓扑角色（hop 角色）将为该判定加门控。
+// 门控一（拓扑角色，Input.MediaHops）：信令代理（sip-proxy）旁路媒体，
+// 没有媒体不是故障，不参与比较；nil 表示无角色信息，保持旧行为。
+//
+// 门控二（SDP 腿端点）：流只有「触碰」了 hop B 自己的 SDP 腿端点
+// （LocalEP/RemoteEP），才对 B 构成预期可见。B2BUA/媒体中继拓扑里，各 hop
+// 看到的是不同段的媒体（如 FS↔rtpengine 的内部段 vs 终端↔rtpengine 的接入
+// 段），端点互不重叠——不看端点会把「别段的流」当成 B 缺媒体，对每个正常
+// 通话产出假阳性。hop 无任何腿端点时（无 SDP/旧数据）保持旧行为全量比较。
 //
 // 先按 DISTINCT hop 归并流（同一 hop 的多条视图取并集、按五元组去重），
 // 再对 hop 两两比较；因此同一 hop 的多条视图不会自比出"hop X→hop X"的
@@ -140,14 +147,21 @@ func ruleHop02(in Input) *Finding {
 	views := hopViewsForCall(in)
 
 	// 只有观测到通话信令（Call 非空）的 hop 才参与媒体段比较；
-	// 同 hop 多条视图的流取并集（五元组去重）。
+	// 同 hop 多条视图的流取并集（五元组去重）、腿端点取并集。
 	union := map[string]map[streamTuple]rtp.StreamStats{}
+	legEPs := map[string]map[string]bool{} // hop → SDP 腿端点集合（"ip:port"）
 	for _, v := range views {
 		if v.Call == nil {
 			continue
 		}
+		if in.MediaHops != nil && !in.MediaHops[v.Hop] {
+			continue // 信令代理等旁路媒体的节点：没有媒体不是故障
+		}
 		if union[v.Hop] == nil {
 			union[v.Hop] = map[streamTuple]rtp.StreamStats{}
+		}
+		if legEPs[v.Hop] == nil {
+			legEPs[v.Hop] = map[string]bool{}
 		}
 		for _, s := range v.Streams {
 			if s.Packets <= 0 {
@@ -156,6 +170,13 @@ func ruleHop02(in Input) *Finding {
 			t := tupleOf(s)
 			if _, ok := union[v.Hop][t]; !ok {
 				union[v.Hop][t] = s
+			}
+		}
+		for _, l := range v.Legs {
+			for _, ep := range []string{l.LocalEP, l.RemoteEP} {
+				if ep != "" {
+					legEPs[v.Hop][ep] = true
+				}
 			}
 		}
 	}
@@ -171,10 +192,10 @@ func ruleHop02(in Input) *Finding {
 	for i := 0; i < len(hops); i++ {
 		for j := i + 1; j < len(hops); j++ {
 			a, b := hops[i], hops[j]
-			if s, ok := firstMissingTuple(union[a], union[b]); ok {
+			if s, ok := firstMissingTuple(union[a], union[b], legEPs[b]); ok {
 				return hopStreamFinding(a, b, s)
 			}
-			if s, ok := firstMissingTuple(union[b], union[a]); ok {
+			if s, ok := firstMissingTuple(union[b], union[a], legEPs[a]); ok {
 				return hopStreamFinding(b, a, s)
 			}
 		}
@@ -208,19 +229,30 @@ func tupleLess(a, b streamTuple) bool {
 }
 
 // firstMissingTuple 返回 present 中不在 other 里的首个流（按五元组排序，
-// 保证确定性）。
-func firstMissingTuple(present, other map[streamTuple]rtp.StreamStats) (rtp.StreamStats, bool) {
+// 保证确定性）。expectedEPs 是「other 侧 hop 的 SDP 腿端点集合」：流只有
+// 触碰其中任一端点才对 other 构成预期可见；集合为空（无 SDP/旧数据）
+// 保持旧行为全量比较。
+func firstMissingTuple(present, other map[streamTuple]rtp.StreamStats, expectedEPs map[string]bool) (rtp.StreamStats, bool) {
 	var missing []streamTuple
 	for t := range present {
-		if _, ok := other[t]; !ok {
-			missing = append(missing, t)
+		if _, ok := other[t]; ok {
+			continue
 		}
+		if len(expectedEPs) > 0 && !touchesEP(t, expectedEPs) {
+			continue // 别段的媒体（端点不在 other 的腿上）：不构成 other 的缺失
+		}
+		missing = append(missing, t)
 	}
 	if len(missing) == 0 {
 		return rtp.StreamStats{}, false
 	}
 	sort.Slice(missing, func(i, j int) bool { return tupleLess(missing[i], missing[j]) })
 	return present[missing[0]], true
+}
+
+// touchesEP 判断流五元组的源/目的端点是否命中 SDP 腿端点集合。
+func touchesEP(t streamTuple, eps map[string]bool) bool {
+	return eps[t.srcIP+":"+strconv.Itoa(t.srcPort)] || eps[t.dstIP+":"+strconv.Itoa(t.dstPort)]
 }
 
 func hopStreamFinding(from, to string, s rtp.StreamStats) *Finding {
@@ -231,6 +263,7 @@ func hopStreamFinding(from, to string, s rtp.StreamStats) *Finding {
 			s.DstIP + ":" + strconv.Itoa(s.DstPort) + " 在 hop " + from +
 			" 观测到，hop " + to + " 未观测到（媒体段缺失）",
 		Evidence: []Evidence{{Type: "stream", Ref: "hop:" + from + "→" + to, Ts: s.LastTs}},
+		Hop:      to, PeerHop: from, SrcIP: s.SrcIP, DstIP: s.DstIP, Problem: true,
 	}
 }
 

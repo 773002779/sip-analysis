@@ -28,6 +28,12 @@ type Input struct {
 	SDPOfferAddr string            // offer SDP 会话级地址（媒体地址类规则用，Task 12）
 	StreamIPs    []string          // RTP 流端去重 IP 列表（媒体地址类规则用，Task 12）
 	Hops         []HopView         // 各 hop 的观测视图（见 HopView：同一 Hop 可有多条，规则须按 Hop 聚合/DISTINCT 计数）
+	// MediaHops 标记哪些 hop 应当看到媒体（信令代理为 false）。nil 表示
+	// 未提供拓扑角色，保持 M3 行为（所有 hop 参与 R-HOP-02）。
+	MediaHops map[string]bool
+	// RelayIPs 是媒体中继/B2BUA 的地址集合：SDP c= 落在这些地址上属正常
+	// 中继改写，R-NAT-01 不再报 NAT 不一致。
+	RelayIPs map[string]bool
 }
 
 // HopView 是单 hop 的一次观测视图（跨 hop 规则用，M3 Task 7 规则消费）。
@@ -90,6 +96,11 @@ type Evidence struct {
 }
 
 // Finding 是一条规则结论。
+//
+// Hop/PeerHop/SrcIP/DstIP 用于组件归属：规则只填原始观测，组件名映射在
+// server 收尾层完成（规则包不依赖拓扑清单）。Problem 表示该结论是否构成
+// 通话故障——提示级观察（BYE 发起方、建立耗时）为 false，媒体/信令异常
+// 即使级别为“提示”（如 DTMF 未协商）也可为 true。
 type Finding struct {
 	RuleID     string
 	Category   string
@@ -97,6 +108,12 @@ type Finding struct {
 	Confidence float64
 	Text       string
 	Evidence   []Evidence
+	Hop        string // 观测/责任 hop（agent_id，通常即组件名）
+	PeerHop    string // 跨 hop 结论的另一端（缺失侧/对端）
+	SrcIP      string // 相关端点（媒体方向或信令源）
+	DstIP      string
+	Problem    bool
+	Cause      string // 自带根因（自定义规则/AI 结论）；空则由 analysis 映射
 }
 
 // RulesEngine 是规则引擎抽象：给定通话聚合输入，返回诊断结论。

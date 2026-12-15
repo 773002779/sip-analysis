@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -98,6 +99,13 @@ func main() {
 			fatal(err.Error())
 		}
 		if err := runStandalone(cfg, scfg); err != nil {
+			fatal(err.Error())
+		}
+	case "mockai":
+		fs := flag.NewFlagSet("mockai", flag.ExitOnError)
+		addr := fs.String("addr", ":18081", "mock OpenAI 兼容服务监听地址")
+		fs.Parse(os.Args[2:])
+		if err := runMockAI(*addr); err != nil {
 			fatal(err.Error())
 		}
 	default:
@@ -241,9 +249,19 @@ func runServer(cfg config.ServerConfig) error {
 		}
 	}()
 
+	// AI 异步队列：收尾侧覆盖度评估自动入队 + 详情页手动触发；
+	// 未启用（ai.enabled=false）时 Run/Enqueue 均为空操作。
+	aiq := server.NewAIQueue(st, cfg, rt.Inventory())
+	rt.SetAIQueue(aiq)
+	go aiq.Run(ctx)
+
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
-		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st)}
+		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
+			Components: cfg.Topology.Components,
+			AIEnabled:  cfg.AIEnabled(),
+			Analyze:    aiq.Enqueue,
+		})}
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Printf("Web 服务退出: %v", err)
@@ -367,7 +385,9 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 	}
 	defer st.Close()
 	rt := server.NewRuntime(st, scfg)
-	httpSrv := &http.Server{Handler: web.New(st)}
+	httpSrv := &http.Server{Handler: web.New(st, web.Options{
+		Components: scfg.Topology.Components,
+	})}
 	go func() {
 		if err := httpSrv.Serve(lis); err != nil && err != http.ErrServerClosed {
 			log.Printf("Web 服务退出: %v", err)
@@ -492,3 +512,29 @@ func usage() {
 }
 
 func fatal(msg string) { fmt.Fprintln(os.Stderr, msg); os.Exit(1) }
+
+// runMockAI 启动本地 mock OpenAI 兼容服务（POST /v1/chat/completions）：
+// 用于实验室验证 AI 根因分析链路（入队/prompt/解析/落库/UI 展示），固定
+// 返回一条合法 JSON 结论，不代表真实模型能力；生产请配置真实端点。
+func runMockAI(addr string) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req) // 只用于日志，丢弃解码错误也能回复
+		log.Printf("mockai: 收到请求 model=%s messages=%d（prompt 不落盘）", req.Model, len(req.Messages))
+		content := `{"root_cause":"（mock 推测）规则未覆盖的异常：观测存在网络侧媒体异常但无高置信结论定位到具体链路段，推测为 NAT/防火墙 UDP 会话处理导致入向媒体受损","segment":"","component":"","confidence":0.55,"problem":true,"chain":["症状：内置规则未能准确定位的问题观测","机理：（mock 推理）UDP 会话在中间设备上被改写或限速","影响：可能出现单通、断续或无声"],"evidence":["mock 服务固定输出，仅用于链路验证"],"next_steps":["核对中间设备的 UDP 会话表","在两端 agent 侧对照抓包确认入向 RTP","将人工确认后的根因反馈进知识库"]}`
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q}}]}`, content)
+	})
+	fmt.Printf("mock OpenAI 服务运行中：http://127.0.0.1%s/v1/chat/completions（Ctrl+C 退出）\n", addr)
+	return http.ListenAndServe(addr, mux)
+}

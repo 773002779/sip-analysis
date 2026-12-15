@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,13 +23,18 @@ type MsgRow struct {
 
 // CallRow 是通话聚合的入库行。
 type CallRow struct {
-	CallID     string
-	From, To   string
-	State      string
-	StartedAt  int64 // unix 毫秒
-	EndedAt    int64
-	HasProblem bool
-	GroupID    string // 跨机关联组 ID；M2 旧行为空
+	CallID        string
+	From, To      string
+	State         string
+	StartedAt     int64 // unix 毫秒
+	EndedAt       int64
+	HasProblem    bool
+	GroupID       string // 跨机关联组 ID；M2 旧行为空
+	DiagSummary   string // 规则结论分级计数摘要
+	RootCause     string // 确定性根因摘要（列表展示）
+	RootCauseJSON string // 完整根因假设（详情 API）
+	AIStatus      string // AI 任务状态：空/queued/running/done/error/skipped
+	AIJSON        string // AI 根因结果（source=ai 的结构化 JSON）
 }
 
 // CallFilter 是列表过滤条件（v1：时间倒序 + limit）。
@@ -97,6 +103,21 @@ func Open(path string) (*Store, error) {
 	// 去重索引引用 hop 列，必须在 migrateM3 之后建；旧 M2 行 hop 为 NULL，不参与索引。
 	if _, err := db.Exec(indexM3SQL); err != nil {
 		return nil, fmt.Errorf("建M3索引: %w", err)
+	}
+	for _, m := range migrateM4 {
+		if _, err := db.Exec(m); err != nil {
+			// 幂等：列已存在时报 duplicate column，忽略后继续。
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M4: %w", err)
+		}
+	}
+	if _, err := db.Exec(schemaM4SQL); err != nil {
+		return nil, fmt.Errorf("建表M4: %w", err)
+	}
+	if _, err := db.Exec(schemaKBSQL); err != nil {
+		return nil, fmt.Errorf("建表KB: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -192,7 +213,8 @@ func (s *Store) UpsertCall(c CallRow) error {
 }
 
 func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
-	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id FROM calls"
+	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id," +
+		"COALESCE(diag_summary,''),COALESCE(root_cause,''),COALESCE(ai_status,'') FROM calls"
 	args := []any{}
 	if f.OnlyProblem {
 		q += " WHERE has_problem=1"
@@ -209,7 +231,8 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 		var c CallRow
 		var hp int
 		var gid sql.NullString
-		if err := rows.Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid); err != nil {
+		if err := rows.Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid,
+			&c.DiagSummary, &c.RootCause, &c.AIStatus); err != nil {
 			return nil, err
 		}
 		c.HasProblem = hp == 1
@@ -222,15 +245,23 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	var c CallRow
 	var hp int
-	var gid sql.NullString
+	var gid, diag, root, ai, rootJSON, aiJSON sql.NullString
 	err := s.db.QueryRow(
-		"SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id FROM calls WHERE call_id=?",
-		callID).Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid)
+		"SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id,"+
+			"COALESCE(diag_summary,''),COALESCE(root_cause,''),COALESCE(root_cause_json,''),"+
+			"COALESCE(ai_status,''),COALESCE(ai_json,'') FROM calls WHERE call_id=?",
+		callID).Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid,
+		&diag, &root, &rootJSON, &ai, &aiJSON)
 	if err != nil {
 		return c, nil, err
 	}
 	c.HasProblem = hp == 1
 	c.GroupID = gid.String
+	c.DiagSummary = diag.String
+	c.RootCause = root.String
+	c.RootCauseJSON = rootJSON.String
+	c.AIStatus = ai.String
+	c.AIJSON = aiJSON.String
 	rows, err := s.db.Query(
 		"SELECT hop,src_ip,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
 		callID)
@@ -300,8 +331,14 @@ type FindingRow struct {
 	Confidence   float64
 	Text         string
 	EvidenceJSON string
-	Source       string // "rule"
+	Source       string // "rule"|"ai"
 	Ts           int64  // unix 毫秒
+	Hop          string // 观测/责任 hop
+	SrcComponent string
+	DstComponent string
+	Segment      string // "A→B" 或单组件
+	Cause        string // 根因摘要（规则/确定性分析）
+	Problem      bool   // 是否构成通话故障（calls.has_problem 依据）
 }
 
 func (s *Store) ReplaceLegs(callID, hop string, rows []LegRow) error {
@@ -399,23 +436,38 @@ func (s *Store) SaveStreams(callID string, rows []StreamRow) error {
 	return tx.Commit()
 }
 
-// ReplaceFindings 删除该通话的全部诊断后重插（单事务，幂等）。
+// ReplaceFindings 删除该通话的规则诊断后重插（单事务，幂等）。
+// AI 结论（source=ai）独立保存，不随规则重算被清掉。
 func (s *Store) ReplaceFindings(callID string, rows []FindingRow) error {
+	return s.replaceFindings(callID, "rule", rows)
+}
+
+// ReplaceAIFindings 只替换该通话的 AI 结论，保留规则结论。
+func (s *Store) ReplaceAIFindings(callID string, rows []FindingRow) error {
+	return s.replaceFindings(callID, "ai", rows)
+}
+
+func (s *Store) replaceFindings(callID, source string, rows []FindingRow) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM diagnoses WHERE call_id=?", callID); err != nil {
+	if _, err := tx.Exec("DELETE FROM diagnoses WHERE call_id=? AND COALESCE(source,'rule')=?", callID, source); err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare("INSERT INTO diagnoses(call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts) VALUES(?,?,?,?,?,?,?,?,?)")
+	stmt, err := tx.Prepare("INSERT INTO diagnoses(call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts," +
+		"hop,src_component,dst_component,segment,is_problem,cause) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range rows {
-		if _, err := stmt.Exec(callID, r.RuleID, r.Category, r.Severity, r.Confidence, r.Text, r.EvidenceJSON, r.Source, r.Ts); err != nil {
+		if r.Source == "" {
+			r.Source = source
+		}
+		if _, err := stmt.Exec(callID, r.RuleID, r.Category, r.Severity, r.Confidence, r.Text, r.EvidenceJSON,
+			r.Source, r.Ts, r.Hop, r.SrcComponent, r.DstComponent, r.Segment, boolInt(r.Problem), r.Cause); err != nil {
 			return err
 		}
 	}
@@ -490,14 +542,16 @@ func (s *Store) SaveFindings(rows []FindingRow) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(
-		"INSERT INTO diagnoses(call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts) VALUES(?,?,?,?,?,?,?,?,?)")
+		"INSERT INTO diagnoses(call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts," +
+			"hop,src_component,dst_component,segment,is_problem,cause) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range rows {
 		if _, err := stmt.Exec(r.CallID, r.RuleID, r.Category, r.Severity, r.Confidence,
-			r.Text, r.EvidenceJSON, r.Source, r.Ts); err != nil {
+			r.Text, r.EvidenceJSON, r.Source, r.Ts, r.Hop, r.SrcComponent, r.DstComponent,
+			r.Segment, boolInt(r.Problem), r.Cause); err != nil {
 			return err
 		}
 	}
@@ -518,6 +572,79 @@ func (s *Store) DiagSummary(callID string) (string, error) {
 		return "", err
 	}
 	return sum, nil
+}
+
+// UpdateCallAnalysis 回写通话级根因（摘要文本 + 结构化 JSON）。
+func (s *Store) UpdateCallAnalysis(callID, rootCause, rootCauseJSON string) error {
+	_, err := s.db.Exec("UPDATE calls SET root_cause=?, root_cause_json=? WHERE call_id=?",
+		rootCause, rootCauseJSON, callID)
+	return err
+}
+
+// UpdateCallAI 回写 AI 任务状态与结果。
+func (s *Store) UpdateCallAI(callID, status, aiJSON string) error {
+	_, err := s.db.Exec("UPDATE calls SET ai_status=?, ai_json=? WHERE call_id=?", status, aiJSON, callID)
+	return err
+}
+
+// SetCallProblem 设置单条通话的问题标记（AI 复核后校正用）。
+func (s *Store) SetCallProblem(callID string, problem bool) error {
+	_, err := s.db.Exec("UPDATE calls SET has_problem=? WHERE call_id=?", boolInt(problem), callID)
+	return err
+}
+
+// UpdateGroupProblem 把组级问题标记同步到 B2BUA 两腿：任一条腿判定为问题，
+// 整个逻辑通话都应在列表里标红（否则 A/B 腿只标一条，用户看到“漏标”）。
+func (s *Store) UpdateGroupProblem(groupID string, problem bool) error {
+	if groupID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE calls SET has_problem=? WHERE call_id=? OR call_id IN
+		(SELECT call_id FROM call_groups WHERE group_id=?)`, boolInt(problem), groupID, groupID)
+	return err
+}
+
+// GroupHasProblem 返回组内是否已有任意一条腿被标记为问题。
+func (s *Store) GroupHasProblem(groupID string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(has_problem),0) FROM calls WHERE call_id=? OR call_id IN
+		(SELECT call_id FROM call_groups WHERE group_id=?)`, groupID, groupID).Scan(&n)
+	return n == 1, err
+}
+
+// UpsertAIJob 入队一次 AI 分析（按 call_id 去重）。相同内容哈希已完成时不重复
+// 入队，由调用方先查 AIJobStatus。
+func (s *Store) UpsertAIJob(callID, hash string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,hash,status,attempts,error,created_at,updated_at)
+		VALUES(?,?,'queued',0,'',?,?)
+		ON CONFLICT(call_id) DO UPDATE SET hash=excluded.hash,status='queued',
+			attempts=0,error='',updated_at=excluded.updated_at`, callID, hash, now, now)
+	return err
+}
+
+// AIJobStatus 返回任务内容哈希与状态；无任务时返回空串。
+func (s *Store) AIJobStatus(callID string) (hash, status string, err error) {
+	err = s.db.QueryRow("SELECT COALESCE(hash,''),COALESCE(status,'') FROM ai_jobs WHERE call_id=?", callID).
+		Scan(&hash, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return hash, status, err
+}
+
+// SetAIJobStatus 更新任务状态（running/done/error）与错误信息。
+func (s *Store) SetAIJobStatus(callID, status, errMsg string, now int64) error {
+	_, err := s.db.Exec(`UPDATE ai_jobs SET status=?, error=?, updated_at=?,
+		attempts=attempts+CASE WHEN ?='running' THEN 1 ELSE 0 END WHERE call_id=?`,
+		status, errMsg, now, status, callID)
+	return err
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // CallFull 返回通话五元组详情：calls 行 + 信令消息 + 媒体腿 + RTP 流 + 诊断结论。
@@ -586,7 +713,10 @@ func (s *Store) listStreams(callID string) ([]StreamRow, error) {
 
 func (s *Store) listFindings(callID string) ([]FindingRow, error) {
 	rows, err := s.db.Query(
-		"SELECT call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts FROM diagnoses WHERE call_id=? ORDER BY id",
+		"SELECT call_id,rule_id,category,severity,confidence,text,evidence_json,source,ts,"+
+			"COALESCE(hop,''),COALESCE(src_component,''),COALESCE(dst_component,''),"+
+			"COALESCE(segment,''),COALESCE(is_problem,0),COALESCE(cause,'') "+
+			"FROM diagnoses WHERE call_id=? ORDER BY id",
 		callID)
 	if err != nil {
 		return nil, err
@@ -595,10 +725,13 @@ func (s *Store) listFindings(callID string) ([]FindingRow, error) {
 	var out []FindingRow
 	for rows.Next() {
 		var r FindingRow
+		var prob int
 		if err := rows.Scan(&r.CallID, &r.RuleID, &r.Category, &r.Severity, &r.Confidence,
-			&r.Text, &r.EvidenceJSON, &r.Source, &r.Ts); err != nil {
+			&r.Text, &r.EvidenceJSON, &r.Source, &r.Ts, &r.Hop, &r.SrcComponent, &r.DstComponent,
+			&r.Segment, &prob, &r.Cause); err != nil {
 			return nil, err
 		}
+		r.Problem = prob == 1
 		out = append(out, r)
 	}
 	return out, rows.Err()

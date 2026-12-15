@@ -1,0 +1,160 @@
+package store
+
+import (
+	"testing"
+	"time"
+
+	"siptrace/internal/rules"
+)
+
+func TestFingerprint(t *testing.T) {
+	rows := []FindingRow{
+		{RuleID: "R-HOP-02", Segment: "natsim→ua-b", Problem: true},
+		{RuleID: "R-MEDIA-03", Segment: "natsim→ua-b", Problem: true},
+		{RuleID: "R-MEDIA-03", Segment: "natsim→ua-b", Problem: true}, // 重复项去重
+		{RuleID: "R-SIG-04", Segment: "", Problem: false},             // 非问题不参与
+	}
+	want := "R-HOP-02@natsim→ua-b|R-MEDIA-03@natsim→ua-b"
+	if got := Fingerprint(rows); got != want {
+		t.Fatalf("指纹应为 %q, 实际 %q", want, got)
+	}
+	if Fingerprint(nil) != "" {
+		t.Fatal("无问题结论时指纹应为空串")
+	}
+}
+
+func TestKBCRUDAndMatch(t *testing.T) {
+	st := openTestStore(t)
+	fp := "R-HOP-02@natsim→ua-b|R-MEDIA-03@natsim→ua-b"
+	id, err := st.InsertKB(KBEntry{Fingerprint: fp, RuleIDs: []string{"R-HOP-02"},
+		Segment: "natsim→ua-b", RootCause: "NAT 会话过期", SourceCall: "c1", CreatedAt: 1})
+	if err != nil {
+		t.Fatalf("写入知识库失败: %v", err)
+	}
+	if id == 0 {
+		t.Fatal("应返回自增 ID")
+	}
+
+	hits, err := st.KBByFingerprint(fp)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("指纹应命中 1 条: %v %v", err, hits)
+	}
+	if hits[0].RootCause != "NAT 会话过期" || hits[0].HitCount != 0 {
+		t.Fatalf("命中案例字段异常: %+v", hits[0])
+	}
+	if hits, _ := st.KBByFingerprint("other"); len(hits) != 0 {
+		t.Fatal("未登记指纹不应命中")
+	}
+	if hits, _ := st.KBByFingerprint(""); hits != nil {
+		t.Fatal("空指纹不应查询")
+	}
+
+	if err := st.BumpKBHits(fp); err != nil {
+		t.Fatalf("累加命中失败: %v", err)
+	}
+	hits, _ = st.KBByFingerprint(fp)
+	if hits[0].HitCount != 1 {
+		t.Fatalf("命中计数应为 1: %+v", hits[0])
+	}
+
+	list, err := st.ListKB()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("知识库列表应有 1 条: %v %v", err, list)
+	}
+	if err := st.DeleteKB(id); err != nil {
+		t.Fatalf("删除知识库失败: %v", err)
+	}
+	if list, _ = st.ListKB(); len(list) != 0 {
+		t.Fatal("删除后应为空")
+	}
+}
+
+func TestInsertKBRejectsEmptyFingerprint(t *testing.T) {
+	st := openTestStore(t)
+	if _, err := st.InsertKB(KBEntry{RootCause: "x"}); err == nil {
+		t.Fatal("空指纹应报错")
+	}
+}
+
+func TestCustomRulesPersistence(t *testing.T) {
+	st := openTestStore(t)
+	r := rules.CustomRule{ID: "C-0001", Title: "知识库反馈", Severity: rules.SeverityImportant,
+		Confidence: 0.9, Problem: true, RuleIDs: []string{"R-HOP-02", "R-MEDIA-03"},
+		Segment: "natsim→ua-b", Text: "已知案例", Cause: "NAT 会话过期", Enabled: true, CreatedAt: 9}
+	if err := st.SaveCustomRule(r); err != nil {
+		t.Fatalf("写入自定义规则失败: %v", err)
+	}
+	// 覆盖更新（enabled=false）后 Active 不含、List 含。
+	r.Enabled = false
+	if err := st.SaveCustomRule(r); err != nil {
+		t.Fatalf("更新自定义规则失败: %v", err)
+	}
+	if act, _ := st.ActiveCustomRules(); len(act) != 0 {
+		t.Fatalf("停用规则不应出现在 Active: %+v", act)
+	}
+	all, err := st.ListCustomRules()
+	if err != nil || len(all) != 1 {
+		t.Fatalf("列表应含 1 条: %v %v", err, all)
+	}
+	got := all[0]
+	if got.ID != "C-0001" || !got.Problem || got.Cause != "NAT 会话过期" ||
+		len(got.RuleIDs) != 2 || got.RuleIDs[1] != "R-MEDIA-03" {
+		t.Fatalf("回读字段异常: %+v", got)
+	}
+	if err := st.DeleteCustomRule("C-0001"); err != nil {
+		t.Fatalf("删除自定义规则失败: %v", err)
+	}
+	if all, _ = st.ListCustomRules(); len(all) != 0 {
+		t.Fatal("删除后应为空")
+	}
+}
+
+func TestTakeAIJobQueuesAndClaims(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now().UnixMilli()
+	if _, ok, err := st.TakeAIJob(now); err != nil || ok {
+		t.Fatalf("空队列应返回 false: %v %v", err, ok)
+	}
+	if err := st.UpsertAIJob("c1", "h1", now); err != nil {
+		t.Fatalf("入队失败: %v", err)
+	}
+	if err := st.UpsertAIJob("c2", "h2", now); err != nil {
+		t.Fatalf("入队失败: %v", err)
+	}
+	got, ok, err := st.TakeAIJob(now)
+	if err != nil || !ok || got != "c1" {
+		t.Fatalf("应取出最早任务 c1: %v %v %q", err, ok, got)
+	}
+	if _, status, _ := st.AIJobStatus("c1"); status != "running" {
+		t.Fatalf("取出的任务应标记 running, 实际 %q", status)
+	}
+	if _, ok, _ := st.TakeAIJob(now); !ok {
+		t.Fatal("c2 应可取出")
+	}
+	if _, ok, _ := st.TakeAIJob(now); ok {
+		t.Fatal("队列取空后应返回 false")
+	}
+}
+
+func TestLoadGroupFallbackAndDedup(t *testing.T) {
+	st := openTestStore(t)
+	// 无组数据：退回单条通话（不存在也不报错，只是空观测）。
+	g, msgs, legs, streams, err := st.LoadGroup("nosuch")
+	if err != nil {
+		t.Fatalf("未知通话不应报错: %v", err)
+	}
+	if g.GroupID != "nosuch" || len(g.Members) != 1 || msgs != nil || legs != nil || streams != nil {
+		t.Fatalf("退回单条通话的空观测: %+v", g)
+	}
+}
+
+func TestFingerprintExcludesDerivedFindings(t *testing.T) {
+	rows := []FindingRow{
+		{RuleID: "R-MEDIA-03", Category: "媒体质量", Segment: "a→b", Problem: true},
+		{RuleID: "AI-01", Source: "ai", Segment: "", Problem: true},        // AI 结论：派生
+		{RuleID: "C-0001", Category: "custom", Segment: "a→b", Problem: true}, // 自定义规则：派生
+	}
+	if got := Fingerprint(rows); got != "R-MEDIA-03@a→b" {
+		t.Fatalf("派生结论不应进指纹: %q", got)
+	}
+}

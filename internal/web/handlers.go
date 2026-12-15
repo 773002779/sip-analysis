@@ -4,12 +4,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
+	"time"
 
+	"siptrace/internal/analysis"
+	"siptrace/internal/rules"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -60,10 +66,18 @@ func hopsOfParts(msgs []store.MsgRow, legs []store.LegRow, streams []store.Strea
 	return out
 }
 
-// handleCallDetail 返回通话详情 JSON：{call, msgs, legs, streams, findings, hops}
-// （store.CallFull + hopsOfParts）。404/500 语义与 M1 一致：CallFull 对不存在的
-// 通话经 CallDetail 返回 sql.ErrNoRows → 404。
-func handleCallDetail(st *store.Store) http.HandlerFunc {
+// groupData 是同一 B2BUA 组（或单条通话）的合并观测（JSON 展示层）。
+type groupData struct {
+	GroupID  string             `json:"groupId"`
+	Members  []string           `json:"members"`
+	Calls    []store.CallRow    `json:"calls"`
+	Findings []store.FindingRow `json:"findings"`
+}
+
+// handleCallDetail 返回通话详情 JSON：
+// {call, msgs, legs, streams, findings, hops, diagSummary, group, analysis, topology, sequence, ai, aiEnabled}
+func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
+	inv := topology.NewInventory(o.Components)
 	return func(w http.ResponseWriter, r *http.Request) {
 		callID := r.PathValue("callID")
 		c, msgs, legs, streams, findings, err := st.CallFull(callID)
@@ -76,10 +90,283 @@ func handleCallDetail(st *store.Store) http.HandlerFunc {
 			http.Error(w, "查询通话详情失败", http.StatusInternalServerError)
 			return
 		}
+		g, gmsgs, glegs, gstreams, err := st.LoadGroup(callID)
+		if err != nil {
+			log.Printf("查询通话组失败: %v", err)
+			g = store.GroupData{GroupID: callID, Members: []string{callID}, Calls: []store.CallRow{c}, Findings: findings}
+			gmsgs, glegs, gstreams = msgs, legs, streams
+		}
+		gd := groupData(g)
+		refs := findingRefs(gd.Findings)
+		graph := topology.Build(inv, gmsgs, glegs, gstreams, refs)
+		ladder := topology.BuildLadder(inv, gmsgs, refs)
+
+		// 知识库命中：症状指纹与人工确认案例匹配时展示已知根因。
+		knowledge := []store.KBEntry{}
+		if fp := store.Fingerprint(gd.Findings); fp != "" {
+			if hits, err := st.KBByFingerprint(fp); err == nil {
+				knowledge = hits
+			} else {
+				log.Printf("知识库查询失败（Call-ID=%s）：%v", callID, err)
+			}
+		}
+
 		writeJSON(w, map[string]any{
 			"call": c, "msgs": msgs, "legs": legs,
 			"streams": streams, "findings": findings,
-			"hops": hopsOfParts(msgs, legs, streams),
+			"hops":        hopsOfParts(msgs, legs, streams),
+			"diagSummary": c.DiagSummary,
+			"group":       gd,
+			"analysis":    groupAnalysis(st, g, c),
+			"topology":    graph,
+			"sequence":    ladder,
+			"knowledge":   knowledge,
+			"aiEnabled":   o.AIEnabled && o.Analyze != nil,
+			"ai":          aiView(c),
 		})
 	}
+}
+
+// handleAnalyze 手动触发一次 AI 深度诊断（异步）。
+func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		callID := r.PathValue("callID")
+		if !o.AIEnabled || o.Analyze == nil {
+			http.Error(w, "AI 未配置（server.yaml 的 ai.enabled=false）", http.StatusConflict)
+			return
+		}
+		if _, _, err := st.CallDetail(callID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "通话不存在", http.StatusNotFound)
+				return
+			}
+			http.Error(w, "查询通话失败", http.StatusInternalServerError)
+			return
+		}
+		if err := o.Analyze(callID); err != nil {
+			http.Error(w, "AI 分析入队失败: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		writeJSON(w, map[string]any{"status": "queued", "callId": callID})
+	}
+}
+
+func findingRefs(rows []store.FindingRow) []topology.FindingRef {
+	out := make([]topology.FindingRef, 0, len(rows))
+	for _, f := range rows {
+		out = append(out, topology.FindingRef{
+			RuleID: f.RuleID, Hop: f.Hop, SrcIP: f.SrcComponent, DstIP: f.DstComponent,
+			Segment: f.Segment, Severity: f.Severity, Problem: f.Problem,
+		})
+	}
+	return out
+}
+
+// groupAnalysis 合并组内各腿的根因假设，取最严重的一条作为主结论。
+func groupAnalysis(st *store.Store, g store.GroupData, c store.CallRow) analysis.Result {
+	var all []analysis.Hypothesis
+	seen := map[string]bool{}
+	for _, m := range g.Calls {
+		if m.RootCauseJSON == "" {
+			continue
+		}
+		var res analysis.Result
+		if err := json.Unmarshal([]byte(m.RootCauseJSON), &res); err != nil {
+			continue
+		}
+		for _, h := range res.All {
+			k := h.Title + "|" + h.Segment
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			all = append(all, h)
+		}
+	}
+	if len(all) == 0 {
+		// 旧数据没有落库根因：用库里的结论现场算一次。
+		findings := make([]rules.Finding, 0, len(g.Findings))
+		for _, f := range g.Findings {
+			findings = append(findings, rules.Finding{
+				RuleID: f.RuleID, Category: f.Category, Severity: f.Severity,
+				Confidence: f.Confidence, Text: f.Text, Problem: f.Problem,
+				Hop: f.Hop, SrcIP: f.SrcComponent, DstIP: f.DstComponent,
+			})
+		}
+		res := analysis.Analyze(nil, findings, topology.NewInventory(nil))
+		if res.Primary != nil {
+			res.Summary = res.Primary.Title
+			if res.Primary.Segment != "" {
+				res.Summary += "（" + res.Primary.Segment + "）"
+			}
+		}
+		return res
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if rank(all[i].Severity) != rank(all[j].Severity) {
+			return rank(all[i].Severity) > rank(all[j].Severity)
+		}
+		return all[i].Confidence > all[j].Confidence
+	})
+	res := analysis.Result{All: all, Source: "rule"}
+	p := all[0]
+	res.Primary = &p
+	res.Summary = p.Title
+	if p.Segment != "" {
+		res.Summary += "（" + p.Segment + "）"
+	}
+	return res
+}
+
+func rank(sev string) int {
+	switch sev {
+	case rules.SeverityCritical:
+		return 3
+	case rules.SeverityImportant:
+		return 2
+	case rules.SeverityInfo:
+		return 1
+	}
+	return 0
+}
+
+// aiView 把库里的 AI 结果转成前端可直接用的结构。
+func aiView(c store.CallRow) map[string]any {
+	v := map[string]any{"status": c.AIStatus}
+	if c.AIJSON != "" {
+		var raw any
+		if err := json.Unmarshal([]byte(c.AIJSON), &raw); err == nil {
+			v["result"] = raw
+		}
+	}
+	return v
+}
+
+// handleFeedback 是人工反馈闭环入口：把确认/修正后的根因写入知识库；
+// 勾选 writeRule 时同步生成一条自定义规则（收尾引擎运行时加载评估，
+// 无需改代码重新编译）。
+func handleFeedback(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		callID := r.PathValue("callID")
+		var req struct {
+			RootCause string `json:"rootCause"`
+			Component string `json:"component"`
+			Notes     string `json:"notes"`
+			WriteRule bool   `json:"writeRule"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "请求体不是合法 JSON", http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(req.RootCause) == "" {
+			http.Error(w, "rootCause 不能为空", http.StatusBadRequest)
+			return
+		}
+		g, _, _, _, err := st.LoadGroup(callID)
+		if err != nil {
+			log.Printf("查询通话组失败（反馈 Call-ID=%s）：%v", callID, err)
+			http.Error(w, "查询通话失败", http.StatusInternalServerError)
+			return
+		}
+		fp := store.Fingerprint(g.Findings)
+		if fp == "" {
+			http.Error(w, "该通话没有问题结论，无法形成症状指纹", http.StatusBadRequest)
+			return
+		}
+		segment, ruleIDs := feedbackTarget(g.Findings)
+		now := time.Now().UnixMilli()
+		id, err := st.InsertKB(store.KBEntry{
+			Fingerprint: fp, RuleIDs: ruleIDs, Segment: segment,
+			RootCause: req.RootCause, Component: req.Component, Notes: req.Notes,
+			SourceCall: callID, CreatedAt: now,
+		})
+		if err != nil {
+			log.Printf("写入知识库失败（Call-ID=%s）：%v", callID, err)
+			http.Error(w, "写入知识库失败", http.StatusInternalServerError)
+			return
+		}
+		var ruleID string
+		if req.WriteRule {
+			ruleID = nextCustomRuleID(st)
+			if err := st.SaveCustomRule(rules.CustomRule{
+				ID: ruleID, Title: "知识库反馈：" + clip(req.RootCause, 24),
+				Severity: rules.SeverityImportant, Confidence: 0.9, Problem: true,
+				RuleIDs: ruleIDs, Segment: segment,
+				Text:  "人工确认根因（案例 #" + strconv.FormatInt(id, 10) + "）",
+				Cause: req.RootCause, Enabled: true, CreatedAt: now,
+			}); err != nil {
+				log.Printf("写入自定义规则失败（Call-ID=%s）：%v", callID, err)
+				http.Error(w, "写入自定义规则失败", http.StatusInternalServerError)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeJSON(w, map[string]any{"kbId": id, "ruleId": ruleID})
+	}
+}
+
+// handleListKB 返回知识库案例列表（管理页用）。
+func handleListKB(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		entries, err := st.ListKB()
+		if err != nil {
+			log.Printf("查询知识库失败: %v", err)
+			http.Error(w, "查询知识库失败", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, entries)
+	}
+}
+
+// feedbackTarget 从组内问题结论取反馈锚点：段取最严重问题结论的组件段，
+// 规则集合取全部问题结论的 ruleID 去重升序。AI 结论（source=ai）不参与：
+// 它是本通话的分析产物而非可复现症状，进自定义规则条件后新通话永远
+// 命不中（新通话没有 AI 结论）。
+func feedbackTarget(findings []store.FindingRow) (segment string, ruleIDs []string) {
+	seen := map[string]bool{}
+	var best *store.FindingRow
+	for i := range findings {
+		f := findings[i]
+		if !f.Problem || f.Source == "ai" {
+			continue
+		}
+		if !seen[f.RuleID] {
+			seen[f.RuleID] = true
+			ruleIDs = append(ruleIDs, f.RuleID)
+		}
+		if best == nil || rank(f.Severity) > rank(best.Severity) ||
+			(rank(f.Severity) == rank(best.Severity) && f.Segment != "" && best.Segment == "") {
+			best = &findings[i]
+		}
+	}
+	sort.Strings(ruleIDs)
+	if best != nil {
+		segment = best.Segment
+	}
+	return segment, ruleIDs
+}
+
+// nextCustomRuleID 生成下一个自定义规则 ID（C-0001 起，顺延）。
+func nextCustomRuleID(st *store.Store) string {
+	rs, err := st.ListCustomRules()
+	if err != nil {
+		return "C-0001" // 查询失败时退回起始 ID（保存会失败并返回错误）
+	}
+	max := 0
+	for _, r := range rs {
+		var n int
+		if _, err := fmt.Sscanf(r.ID, "C-%d", &n); err == nil && n > max {
+			max = n
+		}
+	}
+	return fmt.Sprintf("C-%04d", max+1)
+}
+
+func clip(s string, n int) string {
+	rs := []rune(strings.TrimSpace(s))
+	if len(rs) <= n {
+		return string(rs)
+	}
+	return string(rs[:n]) + "…"
 }

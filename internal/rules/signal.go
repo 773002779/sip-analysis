@@ -45,6 +45,7 @@ func ruleSig01(in Input) *Finding {
 		Severity: SeverityImportant, Confidence: 0.9,
 		Text:     "呼叫未收到最终响应（超时）",
 		Evidence: []Evidence{msgEvidence(in.Msgs[inv], inv)},
+		Hop:      in.Msgs[inv].Hop, SrcIP: in.Msgs[inv].SrcIP, Problem: true,
 	}
 }
 
@@ -64,15 +65,21 @@ func ruleSig02(in Input) *Finding {
 			Severity: SeverityImportant, Confidence: 0.95,
 			Text:     "呼叫被 " + strconv.Itoa(code) + " 拒绝",
 			Evidence: []Evidence{msgEvidence(m, i)},
+			Hop:      m.Hop, SrcIP: m.SrcIP, Problem: true,
 		}
 	}
 	return nil
 }
 
-// ruleSig03 SIP 重传：同 (hop, CallID, CSeqMethod, 请求/响应方向, 方法/状态码)
-// 的消息出现 >=2 次。hop 必须参与键：多 hop 收尾会把各采集点的消息合并进同一
-// 对话，同一条信令在 kam1/fs1 各被采集一次不是重传；同一 hop 内的重复仍按
-// 原语义计次。单机管线消息 Hop 为空串，行为与修复前一致。
+// ruleSig03 SIP 重传：同 (hop, CallID, CSeqMethod, 方向, 原文) 的消息出现
+// >=2 次。原文参与键是代理/B2BUA 场景的关键：kamailio 会把同一条 INVITE
+// 收进来再转发出去，入/出两份报文的方法/CSeq/Call-ID 完全相同，但 Via/
+// Route/Content-Length 已被改写，原文不同——它们是转发而不是重传。真正的
+// SIP 重传按 RFC 3261 是字节相同的重发，原文相同。
+//
+// hop 必须参与键：多 hop 收尾会把各采集点的消息合并进同一对话，同一条信令
+// 在 kam1/fs1 各被采集一次不是重传；同一 hop 内的重复仍按原语义计次。
+// 单机管线消息 Hop 为空串，行为与修复前一致（原文相同才计重传）。
 // 单条规则只出一条结论：取最早出现的那组重复。
 func ruleSig03(in Input) *Finding {
 	groups := map[string][]int{} // key → 消息下标列表
@@ -83,6 +90,7 @@ func ruleSig03(in Input) *Finding {
 		} else {
 			k += "resp|" + strconv.Itoa(statusCode(m.Status))
 		}
+		k += "|" + m.Raw
 		groups[k] = append(groups[k], i)
 	}
 	bestKey, bestFirst := "", -1
@@ -99,11 +107,13 @@ func ruleSig03(in Input) *Finding {
 	for _, i := range is {
 		ev = append(ev, msgEvidence(in.Msgs[i], i))
 	}
+	first := in.Msgs[is[0]]
 	return &Finding{
 		RuleID: "R-SIG-03", Category: categorySignal,
 		Severity: SeverityInfo, Confidence: 0.8,
 		Text:     "信令重传 " + strconv.Itoa(len(is)) + " 次",
 		Evidence: ev,
+		Hop:      first.Hop, SrcIP: first.SrcIP,
 	}
 }
 
@@ -131,6 +141,7 @@ func ruleSig04(in Input) *Finding {
 			Severity: SeverityInfo, Confidence: 0.7,
 			Text:     "呼叫建立耗时 " + fmtSecs(gap),
 			Evidence: []Evidence{msgEvidence(in.Msgs[inv], inv), msgEvidence(m, inv+1+j)},
+			Hop:      in.Msgs[inv].Hop, SrcIP: in.Msgs[inv].SrcIP,
 		}
 	}
 	return nil
@@ -165,6 +176,7 @@ func ruleSig05(in Input) *Finding {
 		Severity: SeverityImportant, Confidence: 0.75,
 		Text:     "180 后 " + fmtSecs(gap) + " 无后续消息",
 		Evidence: []Evidence{msgEvidence(in.Msgs[last180], last180), msgEvidence(in.Msgs[last], last)},
+		Hop:      in.Msgs[last180].Hop, SrcIP: in.Msgs[last180].SrcIP, Problem: true,
 	}
 }
 

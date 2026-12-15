@@ -1,0 +1,14 @@
+# kamailio 侧车 agent（sidecar）：network_mode: container:siplab-kamailio-1，
+# 直接抓组件容器 netns 内的 eth0（无需 docker.sock / veth 解析）。
+# 指标端口绑定在组件 netns 内，从宿主以组件 IP 访问（如 172.20.0.10:9103/metrics）。
+agent_id: kamailio
+host: kamailio
+server_addr: 172.20.0.1:9090
+metrics_addr: 0.0.0.0:9103
+iface: eth0
+bpf: "udp and (port 5060 or (portrange 10000-65535))"
+ring_dir: /var/lib/siptrace/pcap/kamailio
+ring_bytes: 2147483648
+batch_ms: 200
+queue_size: 4096
+stream_interval_sec: 5
