@@ -41,7 +41,9 @@ while :; do
             continue
         fi
         echo "watch-agents: $agent 未运行（$comp 已重建？），重挂 sidecar"
-        if ! docker compose -f "$COMPOSE_FILE" up -d --no-deps "agent-${a}" >/dev/null 2>&1; then
+        # --force-recreate 必须带：compose 复用旧容器配置时，netns 目标仍是
+        # 旧组件容器 ID（已被 fault 重建替换），start 会报 No such container。
+        if ! docker compose -f "$COMPOSE_FILE" up -d --no-deps --force-recreate "agent-${a}" >/dev/null 2>&1; then
             echo "watch-agents: 重挂 agent-${a} 失败（组件容器可能尚未就绪），下轮重试" >&2
         fi
     done
