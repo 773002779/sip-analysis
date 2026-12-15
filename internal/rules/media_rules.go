@@ -11,6 +11,7 @@ import (
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
 	"siptrace/internal/rtp"
+	"siptrace/internal/sip"
 )
 
 // categoryMedia 媒体类规则的统一分类（diagnoses.category 入库值，
@@ -229,15 +230,14 @@ func ruleMedia07(in Input) *Finding {
 // 对 INVITE 的 2xx answer SDP 不带——RFC2833/telephone-event 没协商上，
 // IVR/按键类业务可能收不到 DTMF。只判 offer 有、answer 无的方向：终端本来
 // 就不支持 telephone-event 时不应报。级别取提示：DTMF 也可能走带内或 SIP INFO。
+//
+// offer 判定用「任一 INVITE」而非首个：多采集点下首个 INVITE 可能是中间
+// 组件改写过的副本（如代理剥离编码），发送方的原始 offer 才代表终端能力。
 func ruleMedia08(in Input) *Finding {
-	inv := firstInvite(in.Msgs)
-	if inv < 0 {
+	if anyInviteWithTelephoneEvent(in.Msgs) < 0 {
 		return nil
 	}
-	if !strings.Contains(sdpBody(in.Msgs[inv].Raw), "telephone-event") {
-		return nil
-	}
-	for i, m := range in.Msgs[inv+1:] {
+	for i, m := range in.Msgs {
 		if m.IsRequest || m.CSeqMethod != "INVITE" || statusCode(m.Status)/100 != 2 {
 			continue
 		}
@@ -252,11 +252,25 @@ func ruleMedia08(in Input) *Finding {
 			RuleID: "R-MEDIA-08", Category: categoryMedia,
 			Severity: SeverityInfo, Confidence: 0.8,
 			Text:     "SDP 未协商 telephone-event（RFC2833/DTMF 可能失效）",
-			Evidence: []Evidence{msgEvidence(m, inv+1+i)},
+			Evidence: []Evidence{msgEvidence(m, i)},
 			Hop:      m.Hop, SrcIP: m.SrcIP, Problem: true,
 		}
 	}
 	return nil
+}
+
+// anyInviteWithTelephoneEvent 返回首个 SDP 带 telephone-event 的 INVITE
+// 下标（无则 -1）。
+func anyInviteWithTelephoneEvent(msgs []*sip.Message) int {
+	for i, m := range msgs {
+		if !m.IsRequest || m.Method != "INVITE" {
+			continue
+		}
+		if strings.Contains(sdpBody(m.Raw), "telephone-event") {
+			return i
+		}
+	}
+	return -1
 }
 
 // sdpBody 取 SIP 消息体（首个空行之后）；无空行/无体返回空串。
