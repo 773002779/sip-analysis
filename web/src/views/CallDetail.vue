@@ -13,10 +13,12 @@ const selectedMsg = ref(-1) // 时序表选中行（展开报文原文）；再�
 async function load() { data.value = await callDetail(props.id) }
 onMounted(load)
 
-async function runAnalyze() {
+async function runAnalyze(symptom = '') {
   try {
-    await analyzeCall(props.id)
-    msg.value = 'AI 分析已入队，稍后刷新查看结果（约 2–5 秒）。'
+    await analyzeCall(props.id, symptom)
+    msg.value = symptom
+      ? '已结合故障现象发起 AI 诊断，稍后刷新查看结果（约 2–5 秒）。'
+      : 'AI 分析已入队，稍后刷新查看结果（约 2–5 秒）。'
     setTimeout(load, 3000)
     setTimeout(load, 8000)
   } catch (e) {

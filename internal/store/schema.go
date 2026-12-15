@@ -118,6 +118,12 @@ var migrateM4 = []string{
 	`ALTER TABLE calls ADD COLUMN ai_json TEXT`,
 }
 
+// migrateM5 是症状驱动再诊断的加列（幂等）：用户报告的故障现象随任务
+// 持久化，worker 消费时并入 prompt（结合历史观测与现象重新诊断）。
+var migrateM5 = []string{
+	`ALTER TABLE ai_jobs ADD COLUMN symptom TEXT`,
+}
+
 const schemaM4SQL = `
 CREATE TABLE IF NOT EXISTS ai_jobs (
     call_id    TEXT PRIMARY KEY,

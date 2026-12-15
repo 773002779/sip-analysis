@@ -163,26 +163,26 @@ func (s *Store) DeleteCustomRule(id string) error {
 	return err
 }
 
-// TakeAIJob 取出最早的 queued 任务并标记 running（单 worker 消费）。
-// 无任务返回 false。
-func (s *Store) TakeAIJob(now int64) (string, bool, error) {
-	var callID string
-	err := s.db.QueryRow("SELECT call_id FROM ai_jobs WHERE status='queued' ORDER BY created_at LIMIT 1").Scan(&callID)
+// TakeAIJob 取出最早的 queued 任务并标记 running（单 worker 消费），返回
+// call_id 与用户报告的故障现象（历史任务为空串）。无任务返回 false。
+func (s *Store) TakeAIJob(now int64) (string, string, bool, error) {
+	var callID, symptom string
+	err := s.db.QueryRow("SELECT call_id,COALESCE(symptom,'') FROM ai_jobs WHERE status='queued' ORDER BY created_at LIMIT 1").Scan(&callID, &symptom)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	res, err := s.db.Exec("UPDATE ai_jobs SET status='running', updated_at=? WHERE call_id=? AND status='queued'", now, callID)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 { // 被并发抢走：放弃本轮
-		return "", false, nil
+		return "", "", false, nil
 	}
-	return callID, true, nil
+	return callID, symptom, true, nil
 }
 
 // GroupData 是同一 B2BUA 组（或单条通话）的合并观测（web 详情与 AI prompt 共用）。

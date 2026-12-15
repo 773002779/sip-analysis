@@ -505,3 +505,57 @@ func TestCallDetailCoverage(t *testing.T) {
 		t.Fatalf("覆盖面文本异常: %q", d.Coverage.Text)
 	}
 }
+
+// TestAnalyzeWithSymptom 症状驱动再诊断：POST analyze 可带 {"symptom": ...}，
+// 服务端把现象透传给 AI 队列入队回调；body 缺省/空 JSON 同样可用（无现象）。
+func TestAnalyzeWithSymptom(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "an.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
+	var gotSymptom string
+	seen := false
+	srv := httptest.NewServer(New(st, Options{
+		AIEnabled: true,
+		Analyze:   func(callID, symptom string) error { seen = true; gotSymptom = symptom; return nil },
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"带现象", `{"symptom":"通话单通"}`, "通话单通"},
+		{"空对象", `{}`, ""},
+		{"空body", "", ""},
+	} {
+		resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s: code=%d", tc.name, resp.StatusCode)
+		}
+		if !seen {
+			t.Fatalf("%s: 未调用 Analyze", tc.name)
+		}
+		if gotSymptom != tc.want {
+			t.Fatalf("%s: symptom=%q want=%q", tc.name, gotSymptom, tc.want)
+		}
+		seen = false
+	}
+
+	// 现象超长（>2000 字符）拒绝。
+	long := strings.Repeat("x", 2001)
+	resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "application/json",
+		strings.NewReader(`{"symptom":"`+long+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("超长现象应 400, 实际 %d", resp.StatusCode)
+	}
+}

@@ -179,7 +179,9 @@ func coverageView(st *store.Store, o Options, hops []string) topology.Coverage {
 	return topology.BuildCoverage(o.Components, ids, hops)
 }
 
-// handleAnalyze 手动触发一次 AI 深度诊断（异步）。
+// handleAnalyze 手动触发一次 AI 深度诊断（异步）。可选 body
+// {"symptom": "用户描述的故障现象"}：症状驱动再诊断——结合该通话的
+// 历史观测（信令/媒体/规则结论）与现象重新推理，正常/异常通话都可触发。
 func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		callID := r.PathValue("callID")
@@ -195,7 +197,20 @@ func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
 			http.Error(w, "查询通话失败", http.StatusInternalServerError)
 			return
 		}
-		if err := o.Analyze(callID); err != nil {
+		symptom := ""
+		if r.Body != nil { // body 可选：无 body/空 JSON 视为无现象
+			var req struct {
+				Symptom string `json:"symptom"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				symptom = strings.TrimSpace(req.Symptom)
+			}
+		}
+		if len(symptom) > 2000 {
+			http.Error(w, "故障现象过长（≤2000 字符）", http.StatusBadRequest)
+			return
+		}
+		if err := o.Analyze(callID, symptom); err != nil {
 			http.Error(w, "AI 分析入队失败: "+err.Error(), http.StatusInternalServerError)
 			return
 		}

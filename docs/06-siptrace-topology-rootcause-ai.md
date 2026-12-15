@@ -145,6 +145,11 @@ ai:
 - 实验室验证用 `siptrace mockai -addr :18081`（compose 的 `siptrace-mockai`
   服务）——固定返回一条合法 JSON，只验证链路，不代表真实模型能力；生产改
   `base_url/model` 并 export `SIPTRACE_AI_API_KEY` 即启用。
+- **症状驱动再诊断**：列表页任一通话（正常/异常皆可）可展开「AI 诊断」
+  输入用户报告的故障现象 → `POST /api/calls/{id}/analyze {"symptom": ...}`；
+  现象随任务入库（`ai_jobs.symptom`）并入 prompt（与历史信令/媒体/规则观测
+  互相对照再推理），参与内容哈希——同一通话补充/更换现象会重新入队。详情页
+  根因面板的 AI 按钮同样可附带现象。现象只作为额外线索，不改变输出 schema。
 
 ## 6. 知识库闭环 + 自定义规则（`kb_entries` / `custom_rules`）
 

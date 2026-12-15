@@ -176,6 +176,8 @@ func Parse(content string) (Diagnosis, error) {
 }
 
 // PromptInput 是构建 prompt 所需的全部观测（来自同一 B2BUA 组的合并）。
+// Symptom 是用户报告的故障现象（症状驱动再诊断时非空）：作为额外线索
+// 与历史观测一并交给模型。
 type PromptInput struct {
 	Call       store.CallRow
 	Msgs       []store.MsgRow
@@ -183,6 +185,7 @@ type PromptInput struct {
 	Streams    []store.StreamRow
 	Findings   []store.FindingRow
 	Components []config.Component
+	Symptom    string
 }
 
 // BuildPrompt 生成 system/user 两条消息：角色 + 输出 schema 固定，
@@ -190,6 +193,8 @@ type PromptInput struct {
 func BuildPrompt(in PromptInput) (system, user string) {
 	system = `你是 SIP/VoIP 通信网络的故障诊断专家。你会收到一次通话的结构化观测数据：
 组件清单、内置规则诊断结论、SDP 媒体腿、RTP 流统计、SIP 信令时间线。
+若用户报告了故障现象，请把现象与观测互相对照：解释现象能否由观测解释、
+指向哪个组件/链路段；观测与现象矛盾时如实指出。
 请基于这些元数据推理这次通话异常的根因（如定位到哪个组件/链路段、什么机理、
 下一步如何验证），不要编造观测里不存在的事实。
 只输出一个 JSON 对象（不要多余文字），字段：
@@ -204,6 +209,10 @@ func BuildPrompt(in PromptInput) (system, user string) {
 	c := in.Call
 	fmt.Fprintf(&b, "通话 %s：from=%s to=%s 状态=%s 问题=%v 起止=%d..%d\n",
 		c.CallID, c.From, c.To, c.State, c.HasProblem, c.StartedAt, c.EndedAt)
+
+	if in.Symptom != "" {
+		fmt.Fprintf(&b, "用户报告的故障现象（人工输入，作为诊断线索）：%s\n", in.Symptom)
+	}
 
 	if len(in.Components) > 0 {
 		b.WriteString("组件清单：")

@@ -130,3 +130,20 @@ func TestBuildPromptMetadataOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildPromptSymptom 用户报告的故障现象必须进 prompt（症状驱动再诊断），
+// 且与观测数据并列；无现象时不输出该段落。
+func TestBuildPromptSymptom(t *testing.T) {
+	in := PromptInput{
+		Call: store.CallRow{CallID: "c1", From: "a@x", To: "b@y", State: "已结束"},
+		Symptom: "用户投诉：通话前 30 秒有声，之后对方声音消失",
+	}
+	_, user := BuildPrompt(in)
+	if !strings.Contains(user, "用户报告的故障现象") ||
+		!strings.Contains(user, "通话前 30 秒有声，之后对方声音消失") {
+		t.Fatalf("现象应进入 prompt:\n%s", user)
+	}
+	if user2 := func() string { _, u := BuildPrompt(PromptInput{Call: in.Call}); return u }(); strings.Contains(user2, "故障现象") {
+		t.Fatal("无现象时不应输出现象段落")
+	}
+}

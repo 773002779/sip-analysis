@@ -112,26 +112,26 @@ func TestCustomRulesPersistence(t *testing.T) {
 func TestTakeAIJobQueuesAndClaims(t *testing.T) {
 	st := openTestStore(t)
 	now := time.Now().UnixMilli()
-	if _, ok, err := st.TakeAIJob(now); err != nil || ok {
+	if _, _, ok, err := st.TakeAIJob(now); err != nil || ok {
 		t.Fatalf("空队列应返回 false: %v %v", err, ok)
 	}
-	if err := st.UpsertAIJob("c1", "h1", now); err != nil {
+	if err := st.UpsertAIJob("c1", "h1", "", now); err != nil {
 		t.Fatalf("入队失败: %v", err)
 	}
-	if err := st.UpsertAIJob("c2", "h2", now); err != nil {
+	if err := st.UpsertAIJob("c2", "h2", "", now); err != nil {
 		t.Fatalf("入队失败: %v", err)
 	}
-	got, ok, err := st.TakeAIJob(now)
+	got, _, ok, err := st.TakeAIJob(now)
 	if err != nil || !ok || got != "c1" {
 		t.Fatalf("应取出最早任务 c1: %v %v %q", err, ok, got)
 	}
 	if _, status, _ := st.AIJobStatus("c1"); status != "running" {
 		t.Fatalf("取出的任务应标记 running, 实际 %q", status)
 	}
-	if _, ok, _ := st.TakeAIJob(now); !ok {
+	if _, _, ok, _ := st.TakeAIJob(now); !ok {
 		t.Fatal("c2 应可取出")
 	}
-	if _, ok, _ := st.TakeAIJob(now); ok {
+	if _, _, ok, _ := st.TakeAIJob(now); ok {
 		t.Fatal("队列取空后应返回 false")
 	}
 }
@@ -156,5 +156,18 @@ func TestFingerprintExcludesDerivedFindings(t *testing.T) {
 	}
 	if got := Fingerprint(rows); got != "R-MEDIA-03@a→b" {
 		t.Fatalf("派生结论不应进指纹: %q", got)
+	}
+}
+
+// TestAIJobSymptomRoundTrip 症状驱动再诊断：现象随任务入库、出队时取回；
+// 参与内容哈希的差异化由 server 层测试覆盖，这里钉住存储往返。
+func TestAIJobSymptomRoundTrip(t *testing.T) {
+	s := open(t)
+	if err := s.UpsertAIJob("c1", "h1", "通话单通，对方听不到我", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	id, symptom, ok, err := s.TakeAIJob(time.Now().UnixMilli())
+	if err != nil || !ok || id != "c1" || symptom != "通话单通，对方听不到我" {
+		t.Fatalf("出队异常: id=%q symptom=%q ok=%v err=%v", id, symptom, ok, err)
 	}
 }

@@ -30,6 +30,9 @@ export function listCalls(params = {}) {
   return get(`/api/calls${qs ? '?' + qs : ''}`)
 }
 export const callDetail = (id) => get(`/api/calls/${encodeURIComponent(id)}`)
-export const analyzeCall = (id) => post(`/api/calls/${encodeURIComponent(id)}/analyze`)
+// analyzeCall 手动触发 AI 深度诊断；symptom 为用户报告的故障现象
+// （症状驱动再诊断，正常/异常通话都可触发），可为空。
+export const analyzeCall = (id, symptom = '') =>
+  post(`/api/calls/${encodeURIComponent(id)}/analyze`, symptom ? { symptom } : {})
 export const feedbackCall = (id, payload) => post(`/api/calls/${encodeURIComponent(id)}/feedback`, payload)
 export const listKB = () => get('/api/kb')

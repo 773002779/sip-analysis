@@ -18,6 +18,7 @@ const form = ref({ rootCause: '', component: '', notes: '', writeRule: true })
 const busy = ref(false)
 const done = ref('')
 const err = ref('')
+const symptom = ref('') // AI 深度诊断附带的现象（症状驱动再诊断，可选）
 
 const primary = computed(() => props.analysis?.primary || null)
 const aiResult = computed(() => props.ai?.result || null)
@@ -89,9 +90,13 @@ function submitFeedback() {
       <textarea v-model="form.notes" rows="1" placeholder="备注/处置（可选）"></textarea>
       <div class="row">
         <button class="btn btn-primary" :disabled="busy" @click="submitFeedback">提交反馈</button>
-        <button v-if="aiEnabled && !aiResult" class="btn btn-ghost ai" :disabled="busy" @click="emit('analyze')">AI 深度诊断</button>
+        <button v-if="aiEnabled && !aiResult" class="btn btn-ghost ai" :disabled="busy"
+          @click="emit('analyze', symptom.trim())">AI 深度诊断</button>
         <span v-if="done" class="ok">{{ done }}</span>
         <span v-if="err" class="err">{{ err }}</span>
+      </div>
+      <div v-if="aiEnabled && !aiResult" class="symptom">
+        <textarea v-model="symptom" rows="1" placeholder="用户报告的故障现象（可选），随 AI 诊断一并提交"></textarea>
       </div>
     </section>
   </div>
@@ -113,6 +118,7 @@ h4 { margin: 6px 0; color: var(--text-2); font-size: 13px; }
 .notes { color: var(--text-2); font-size: 12px; margin: 2px 0 0; }
 .feedback textarea, .feedback input { width: 100%; box-sizing: border-box; margin: 4px 0; }
 .feedback .row { display: flex; gap: 12px; align-items: center; }
+.symptom textarea { width: 100%; box-sizing: border-box; margin: 6px 0 0; resize: vertical; }
 .ok { color: var(--ok); font-size: 12px; }
 .err { color: var(--danger); font-size: 12px; }
 button.ai { color: var(--primary); border-color: var(--primary); }

@@ -122,6 +122,14 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schemaM4SQL); err != nil {
 		return nil, fmt.Errorf("建表M4: %w", err)
 	}
+	for _, m := range migrateM5 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M5: %w", err)
+		}
+	}
 	if _, err := db.Exec(schemaKBSQL); err != nil {
 		return nil, fmt.Errorf("建表KB: %w", err)
 	}
@@ -654,12 +662,14 @@ func (s *Store) GroupHasProblem(groupID string) (bool, error) {
 }
 
 // UpsertAIJob 入队一次 AI 分析（按 call_id 去重）。相同内容哈希已完成时不重复
-// 入队，由调用方先查 AIJobStatus。
-func (s *Store) UpsertAIJob(callID, hash string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,hash,status,attempts,error,created_at,updated_at)
-		VALUES(?,?,'queued',0,'',?,?)
+// 入队，由调用方先查 AIJobStatus。symptom 是用户报告的故障现象（可为空），
+// 参与内容哈希——同一通话补充/更换现象会重新入队再诊断。
+func (s *Store) UpsertAIJob(callID, hash, symptom string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,hash,status,attempts,error,symptom,created_at,updated_at)
+		VALUES(?,?, 'queued',0,'',?,?,?)
 		ON CONFLICT(call_id) DO UPDATE SET hash=excluded.hash,status='queued',
-			attempts=0,error='',updated_at=excluded.updated_at`, callID, hash, now, now)
+		attempts=0,error='',symptom=excluded.symptom,updated_at=excluded.updated_at`,
+		callID, hash, symptom, now, now)
 	return err
 }
 
