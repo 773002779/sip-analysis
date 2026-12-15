@@ -154,3 +154,44 @@ ai:
    根因、不再送 AI；勾选写规则 → `custom_rules` 生效（同症状通话直接产出
    「人工确认根因」结论）。
 5. 生命周期：fault.sh 重建组件容器 → supervisor 自动重挂 sidecar。
+
+## 8. 实测结果（2026-12-16，192.168.21.142 实验室）
+
+部署：6 sidecar + server + mockai 一次启动成功；指标 6/6 可达
+（组件 IP × 910x）。watch-agents 在 fault 重建后自动重挂全部 agent。
+
+| 场景 | 结论 | 问题标记 | 组件段/根因 |
+|---|---|---|---|
+| 基线 normal | 无（仅提示级 R-INT-02/R-SIG-04） | False | 「未发现故障」 |
+| F1 单通 | R-MEDIA-03（严重） | True（组内两腿同步） | `rtpengine→ua-b`，hop=natsim |
+| F2 ACK 丢失 | R-HOP-01 + R-SIG-03（重传 11 次） | True | 「ACK 在 kamailio,ua-a 观测到、freeswitch 未观测到」 |
+| F3 488 | R-SIG-02 | True | 呼叫被 488 拒绝（编码协商失败，FS 段） |
+| F4 DTMF | R-MEDIA-08 | True | `hop=kamailio seg=kamailio`——改写点即故障点；FS 侧 `LAB_DTMF_DIGITS=` 为空佐证 |
+| F5 503 | R-SIG-02（第三路 9196） | True | 呼叫被 503 拒绝（并发上限，FS） |
+| F6 NAT 老化 | R-MEDIA-07 | True（组内两腿同步） | rtpengine→ua-b 入向停止 |
+| F7 注册掉线 | R-SIG-02 | True | 呼叫被 404 拒绝（注册缺失） |
+
+闭环实测（F1 样本）：
+
+- AI 手动触发：`POST analyze` → `ai_jobs` queued → mock 端点 → `ai_status=done`、
+  `diagnoses(source=ai, AI-01)`、面板展示 chain/evidence/next_steps；
+- 反馈：`POST feedback`（rootCause=natsim iptables 丢 RTP、writeRule=true）→
+  `kb_entries #1`（指纹 `R-MEDIA-03@rtpengine→ua-b`）+ `custom_rules C-0001`；
+- 同类故障复跑：详情页「知识库命中（1 条同类案例）」直接展示人工根因；
+  `C-0001（重要）人工确认根因（案例 #1）` 落库且带人工根因文本；
+  AI 未被触发（`ai_status` 空——规则精准命中 + 知识库命中即覆盖）。
+
+截图：`docs/lab-results/m4/`（列表页含根因列；详情页含拓扑图/阶梯/根因面板/
+知识库命中/反馈表单）。
+
+过程中修掉的三个多采集点才暴露的问题：
+
+1. **R-HOP-02 端点触碰门控**：B2BUA/中继拓扑各 hop 看到的是不同段媒体
+   （FS↔rtpengine 内部段 vs 终端接入段），不看端点会把别段流当对端缺媒体
+   （基线通话复现）；
+2. **R-MEDIA-08 按 hop 配对**：同一 answer 有改写前/后两份副本，跨 hop 的
+   副本不能证明协商成功（F4 复现：kamailio 剥离点即定位点）；
+3. **R-MEDIA-07 陈旧流守卫**：组件重启后端口复用，hop 流表旧流关联进新
+   通话（基线复现：通话结束前 1583s 停止的“幽灵流”）。
+   另修 `feedbackTarget`/`Fingerprint` 排除 AI 与自定义规则派生结论，
+   否则指纹漂移导致知识库匹配错位。
