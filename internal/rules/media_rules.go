@@ -204,9 +204,16 @@ func ruleMedia07(in Input) *Finding {
 	if in.Call.EndedAt.Sub(in.Call.StartedAt) < 10*time.Second {
 		return nil
 	}
+	startMs := in.Call.StartedAt.UnixMilli()
 	endMs := in.Call.EndedAt.UnixMilli()
 	for i, s := range in.Streams {
 		if s.Packets < 50 || s.LastTs <= 0 {
+			continue
+		}
+		// 陈旧流守卫：流的收包早于通话开始 60s 以上，说明是端口复用下
+		// 上一通电话的流（hop 流表按五元组关联、无时间窗），不能当作
+		// 本通话“中途停止”的证据。
+		if s.LastTs < startMs-60_000 {
 			continue
 		}
 		gap := endMs - s.LastTs
