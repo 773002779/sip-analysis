@@ -11,7 +11,6 @@ import (
 	"siptrace/internal/dialog"
 	"siptrace/internal/media"
 	"siptrace/internal/rtp"
-	"siptrace/internal/sip"
 )
 
 // categoryMedia 媒体类规则的统一分类（diagnoses.category 入库值，
@@ -226,27 +225,31 @@ func ruleMedia07(in Input) *Finding {
 	return nil
 }
 
-// ruleMedia08 DTMF 协商缺失：offer 的 SDP 带 telephone-event，但同一通话
-// 对 INVITE 的 2xx answer SDP 不带——RFC2833/telephone-event 没协商上，
+// ruleMedia08 DTMF 协商缺失：同一 hop 上，offer 的 SDP 带 telephone-event
+// 而对 INVITE 的 2xx answer SDP 不带——RFC2833/telephone-event 没协商上，
 // IVR/按键类业务可能收不到 DTMF。只判 offer 有、answer 无的方向：终端本来
 // 就不支持 telephone-event 时不应报。级别取提示：DTMF 也可能走带内或 SIP INFO。
 //
-// offer 判定用「任一 INVITE」而非首个：多采集点下首个 INVITE 可能是中间
-// 组件改写过的副本（如代理剥离编码），发送方的原始 offer 才代表终端能力。
+// 配对按 hop 而非全量消息：多采集点下同一 answer 有改写前/后两份副本
+// （如代理剥离 telephone-event），只有「该 hop 收到的 answer 不带」才是该
+// hop 的协商结果；跨 hop 的另一份副本不能证明协商成功。
 func ruleMedia08(in Input) *Finding {
-	if anyInviteWithTelephoneEvent(in.Msgs) < 0 {
-		return nil
+	offerTE := map[string]bool{} // hop → 该 hop 观测的 INVITE offer 带 telephone-event
+	for _, m := range in.Msgs {
+		if m.IsRequest && m.Method == "INVITE" && strings.Contains(sdpBody(m.Raw), "telephone-event") {
+			offerTE[m.Hop] = true
+		}
 	}
 	for i, m := range in.Msgs {
 		if m.IsRequest || m.CSeqMethod != "INVITE" || statusCode(m.Status)/100 != 2 {
 			continue
 		}
-		body := sdpBody(m.Raw)
-		if body == "" {
-			continue
+		if !offerTE[m.Hop] {
+			continue // 该 hop 的 offer 不带：answer 不带属正常（终端能力如此）
 		}
-		if strings.Contains(body, "telephone-event") {
-			return nil
+		body := sdpBody(m.Raw)
+		if body == "" || strings.Contains(body, "telephone-event") {
+			continue // 该 hop 的 answer 已协商上
 		}
 		return &Finding{
 			RuleID: "R-MEDIA-08", Category: categoryMedia,
@@ -257,20 +260,6 @@ func ruleMedia08(in Input) *Finding {
 		}
 	}
 	return nil
-}
-
-// anyInviteWithTelephoneEvent 返回首个 SDP 带 telephone-event 的 INVITE
-// 下标（无则 -1）。
-func anyInviteWithTelephoneEvent(msgs []*sip.Message) int {
-	for i, m := range msgs {
-		if !m.IsRequest || m.Method != "INVITE" {
-			continue
-		}
-		if strings.Contains(sdpBody(m.Raw), "telephone-event") {
-			return i
-		}
-	}
-	return -1
 }
 
 // sdpBody 取 SIP 消息体（首个空行之后）；无空行/无体返回空串。
