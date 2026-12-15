@@ -320,13 +320,15 @@ func handleListKB(st *store.Store) http.HandlerFunc {
 }
 
 // feedbackTarget 从组内问题结论取反馈锚点：段取最严重问题结论的组件段，
-// 规则集合取全部问题结论的 ruleID 去重升序。
+// 规则集合取全部问题结论的 ruleID 去重升序。AI 结论（source=ai）不参与：
+// 它是本通话的分析产物而非可复现症状，进自定义规则条件后新通话永远
+// 命不中（新通话没有 AI 结论）。
 func feedbackTarget(findings []store.FindingRow) (segment string, ruleIDs []string) {
 	seen := map[string]bool{}
 	var best *store.FindingRow
 	for i := range findings {
 		f := findings[i]
-		if !f.Problem {
+		if !f.Problem || f.Source == "ai" {
 			continue
 		}
 		if !seen[f.RuleID] {
