@@ -105,7 +105,9 @@ type SipRecord struct {
 	Status        string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
 	IsRequest     bool                   `protobuf:"varint,5,opt,name=is_request,json=isRequest,proto3" json:"is_request,omitempty"`
 	SrcIp         string                 `protobuf:"bytes,6,opt,name=src_ip,json=srcIp,proto3" json:"src_ip,omitempty"`
-	Raw           string                 `protobuf:"bytes,7,opt,name=raw,proto3" json:"raw,omitempty"` // SIP 原文（server 侧据此解析 SDP）
+	Raw           string                 `protobuf:"bytes,7,opt,name=raw,proto3" json:"raw,omitempty"`                         // SIP 原文（server 侧据此解析 SDP）
+	DstIp         string                 `protobuf:"bytes,8,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`        // 目的 IP：时间线展示「源 → 目的」
+	DstPort       int32                  `protobuf:"varint,9,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"` // 目的端口（信令通常 5060）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -187,6 +189,20 @@ func (x *SipRecord) GetRaw() string {
 		return x.Raw
 	}
 	return ""
+}
+
+func (x *SipRecord) GetDstIp() string {
+	if x != nil {
+		return x.DstIp
+	}
+	return ""
+}
+
+func (x *SipRecord) GetDstPort() int32 {
+	if x != nil {
+		return x.DstPort
+	}
+	return 0
 }
 
 type StreamDelta struct {
@@ -376,7 +392,7 @@ const file_ingest_proto_rawDesc = "" +
 	"\n" +
 	"sent_at_ms\x18\x03 \x01(\x03R\bsentAtMs\x12/\n" +
 	"\x03sip\x18\x04 \x03(\v2\x1d.siptrace.ingest.v1.SipRecordR\x03sip\x129\n" +
-	"\astreams\x18\x05 \x03(\v2\x1f.siptrace.ingest.v1.StreamDeltaR\astreams\"\xb1\x01\n" +
+	"\astreams\x18\x05 \x03(\v2\x1f.siptrace.ingest.v1.StreamDeltaR\astreams\"\xe3\x01\n" +
 	"\tSipRecord\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x13\n" +
 	"\x05ts_ms\x18\x02 \x01(\x03R\x04tsMs\x12\x16\n" +
@@ -385,7 +401,9 @@ const file_ingest_proto_rawDesc = "" +
 	"\n" +
 	"is_request\x18\x05 \x01(\bR\tisRequest\x12\x15\n" +
 	"\x06src_ip\x18\x06 \x01(\tR\x05srcIp\x12\x10\n" +
-	"\x03raw\x18\a \x01(\tR\x03raw\"\xd7\x02\n" +
+	"\x03raw\x18\a \x01(\tR\x03raw\x12\x15\n" +
+	"\x06dst_ip\x18\b \x01(\tR\x05dstIp\x12\x19\n" +
+	"\bdst_port\x18\t \x01(\x05R\adstPort\"\xd7\x02\n" +
 	"\vStreamDelta\x12\x15\n" +
 	"\x06src_ip\x18\x01 \x01(\tR\x05srcIp\x12\x15\n" +
 	"\x06dst_ip\x18\x02 \x01(\tR\x05dstIp\x12\x19\n" +

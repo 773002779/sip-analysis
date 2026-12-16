@@ -25,6 +25,8 @@ message SipRecord {
   bool is_request = 5;
   string src_ip = 6;
   string raw = 7;        // SIP 原文（server 侧据此解析 SDP）
+  string dst_ip = 8;     // 目的 IP：时间线展示「源 → 目的」
+  int32 dst_port = 9;    // 目的端口（信令通常 5060）
 }
 
 message StreamDelta {

@@ -14,7 +14,9 @@ type MsgRow struct {
 	CallID    string
 	Hop       string // agent_id；M2 旧路径为空串
 	SrcIP     string
-	Ts        int64 // unix 毫秒
+	DstIP     string // 目的 IP：时间线展示「源 → 目的」；M5 之前入库的行为空
+	DstPort   int    // 目的端口（信令通常 5060）；同上
+	Ts        int64  // unix 毫秒
 	Method    string
 	Status    string
 	IsRequest bool
@@ -130,6 +132,14 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("迁移M5: %w", err)
 		}
 	}
+	for _, m := range migrateM6 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M6: %w", err)
+		}
+	}
 	if _, err := db.Exec(schemaKBSQL); err != nil {
 		return nil, fmt.Errorf("建表KB: %w", err)
 	}
@@ -165,7 +175,7 @@ func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO signaling_msgs
-		(call_id,hop,ts,method,status,is_request,raw,src_ip) VALUES(?,?,?,?,?,?,?,?)`)
+		(call_id,hop,ts,method,status,is_request,raw,src_ip,dst_ip,dst_port) VALUES(?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -179,17 +189,26 @@ func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 		if r.SrcIP != "" {
 			srcIP = r.SrcIP
 		}
-		if _, err := stmt.Exec(r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw, srcIP); err != nil {
+		dstIP := any(nil)
+		if r.DstIP != "" {
+			dstIP = r.DstIP
+		}
+		dstPort := any(nil)
+		if r.DstPort > 0 {
+			dstPort = r.DstPort
+		}
+		if _, err := stmt.Exec(r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw,
+			srcIP, dstIP, dstPort); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// ListMsgsByCall 返回通话的全部信令（含 hop/src_ip），按时间与插入顺序排序。
+// ListMsgsByCall 返回通话的全部信令（含 hop/src_ip/dst_ip），按时间与插入顺序排序。
 func (s *Store) ListMsgsByCall(callID string) ([]MsgRow, error) {
 	rows, err := s.db.Query(
-		"SELECT call_id,hop,src_ip,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
+		"SELECT call_id,hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
 		callID)
 	if err != nil {
 		return nil, err
@@ -199,12 +218,16 @@ func (s *Store) ListMsgsByCall(callID string) ([]MsgRow, error) {
 	for rows.Next() {
 		var m MsgRow
 		var ir int
-		var hop, srcIP sql.NullString
-		if err := rows.Scan(&m.CallID, &hop, &srcIP, &m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
+		var hop, srcIP, dstIP sql.NullString
+		var dstPort sql.NullInt64
+		if err := rows.Scan(&m.CallID, &hop, &srcIP, &dstIP, &dstPort,
+			&m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
 			return nil, err
 		}
 		m.Hop = hop.String
 		m.SrcIP = srcIP.String
+		m.DstIP = dstIP.String
+		m.DstPort = int(dstPort.Int64)
 		m.IsRequest = ir == 1
 		out = append(out, m)
 	}
@@ -302,7 +325,7 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	c.AIStatus = ai.String
 	c.AIJSON = aiJSON.String
 	rows, err := s.db.Query(
-		"SELECT hop,src_ip,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
+		"SELECT hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
 		callID)
 	if err != nil {
 		return c, nil, err
@@ -312,13 +335,17 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	for rows.Next() {
 		var m MsgRow
 		var ir int
-		var hop, srcIP sql.NullString
-		if err := rows.Scan(&hop, &srcIP, &m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
+		var hop, srcIP, dstIP sql.NullString
+		var dstPort sql.NullInt64
+		if err := rows.Scan(&hop, &srcIP, &dstIP, &dstPort,
+			&m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
 			return c, nil, err
 		}
 		m.CallID = callID
 		m.Hop = hop.String
 		m.SrcIP = srcIP.String
+		m.DstIP = dstIP.String
+		m.DstPort = int(dstPort.Int64)
 		m.IsRequest = ir == 1
 		msgs = append(msgs, m)
 	}

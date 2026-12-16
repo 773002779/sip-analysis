@@ -82,6 +82,46 @@ func TestSaveMsgsAndDetail(t *testing.T) {
 	}
 }
 
+// TestMsgsDstRoundTrip 验证信令目的端（时间线「源→目的」）落库与读取；
+// 旧行 dst 为 NULL 时读成零值（UI 显示 —），不影响其它字段。
+func TestMsgsDstRoundTrip(t *testing.T) {
+	s := open(t)
+	s.UpsertCall(CallRow{CallID: "d1", From: "100", To: "200", State: "ended"})
+	if err := s.SaveMsgsHop("ua-a", []MsgRow{{
+		CallID: "d1", Ts: 1000, Method: "INVITE", IsRequest: true,
+		SrcIP: "172.20.0.101", DstIP: "172.20.0.10", DstPort: 5060, Raw: "INVITE sip:x SIP/2.0",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// 无目的端的行（pcap 回放等旧路径）也要能写入与读取。
+	if err := s.SaveMsgsHop("ua-a", []MsgRow{{
+		CallID: "d1", Ts: 2000, Method: "BYE", IsRequest: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := s.ListMsgsByCall("d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("msgs=%d", len(msgs))
+	}
+	if msgs[0].DstIP != "172.20.0.10" || msgs[0].DstPort != 5060 {
+		t.Errorf("dst 未落库: %+v", msgs[0])
+	}
+	if msgs[1].DstIP != "" || msgs[1].DstPort != 0 {
+		t.Errorf("空目的端应读成零值: %+v", msgs[1])
+	}
+	// CallFull 与 ListMsgsByCall 的列口径必须一致。
+	_, full, _, _, _, err := s.CallFull("d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != 2 || full[0].DstIP != "172.20.0.10" || full[0].DstPort != 5060 {
+		t.Errorf("CallFull dst 不一致: %+v", full)
+	}
+}
+
 func TestWALMode(t *testing.T) {
 	// WAL 打开后 journal_mode 查询应返回 wal
 	_ = open(t) // Open 内部断言失败会 t.Fatal；这里只验证不 panic

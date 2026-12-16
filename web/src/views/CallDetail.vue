@@ -2,13 +2,15 @@
 import { computed, onMounted, ref } from 'vue'
 import { analyzeCall, callDetail, feedbackCall } from '../api'
 import CallTopology from '../components/CallTopology.vue'
+import RawModal from '../components/RawModal.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
 
 const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
-const selectedMsg = ref(-1) // 时序表选中行（展开报文原文）；再点同一条收起
+const topoOpen = ref(true) // 组件拓扑展开/收起（标题栏点击切换）
+const modalRow = ref(null) // 时序表弹框中的报文行；null 表示关闭
 
 async function load() { data.value = await callDetail(props.id) }
 onMounted(load)
@@ -37,22 +39,34 @@ async function runFeedback(payload) {
   }
 }
 
-// 时序表展示：首条消息为相对零点，逐条带 hop/方向/方法；
-// 点击行展开该报文原文（再点同一条收起）。
+// 时序表展示：首条消息为相对零点，逐条带 hop/方向/源→目的/方法；
+// 点击行弹框展示该报文原文（带复制）。
+// dst 取 agent 抓到的目的 IP:端口（M5 之前的旧数据为空，显示 —）。
 const seq = computed(() => {
   const ms = data.value?.msgs || []
   if (!ms.length) return []
   const t0 = ms[0].Ts || 0
   return ms.map((m, i) => ({
     i, ts: m.Ts, rel: t0 ? m.Ts - t0 : 0,
-    hop: m.Hop || '—', src: m.SrcIP || '', dir: m.IsRequest ? '→ 请求' : '← 响应',
+    hop: m.Hop || '—', src: m.SrcIP || '',
+    dst: m.DstIP ? `${m.DstIP}${m.DstPort ? ':' + m.DstPort : ''}` : '',
+    dir: m.IsRequest ? '→ 请求' : '← 响应',
     label: m.Method || m.Status || '—', raw: m.Raw || '',
   }))
 })
-function toggleMsg(i) {
-  selectedMsg.value = selectedMsg.value === i ? -1 : i
-}
-const selected = computed(() => (data.value?.msgs || [])[selectedMsg.value] || null)
+function openMsg(m) { modalRow.value = m }
+const modalMeta = computed(() => {
+  const m = modalRow.value
+  if (!m) return []
+  return [
+    `#${m.i + 1}`,
+    `采集点 ${m.hop}`,
+    `${m.label}`,
+    `${m.src || '—'} → ${m.dst || '—'}`,
+    tsText(m.ts),
+    `相对 ${m.rel} ms`,
+  ]
+})
 
 // 采集覆盖面：部分采集时显式声明「结论仅覆盖已采集段」。
 const coverage = computed(() => data.value?.coverage || null)
@@ -124,39 +138,42 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
     </div>
 
     <div class="card">
-      <h3>组件拓扑</h3>
-      <CallTopology v-if="data.topology && data.topology.nodes && data.topology.nodes.length"
-        :topo="data.topology" :streams="data.streams || []" />
-      <p v-else class="empty">无拓扑观测</p>
+      <h3 class="card-toggle" :aria-expanded="topoOpen" @click="topoOpen = !topoOpen">
+        <span>组件拓扑</span>
+        <span class="toggle-hint">{{ topoOpen ? '收起 ▾' : '展开 ▸' }}</span>
+      </h3>
+      <div v-if="topoOpen">
+        <CallTopology v-if="data.topology && data.topology.nodes && data.topology.nodes.length"
+          :topo="data.topology" :streams="data.streams || []" />
+        <p v-else class="empty">无拓扑观测</p>
+      </div>
     </div>
 
     <div class="card">
-      <h3>信令时序<span class="meta" style="margin-left:12px">点击行查看报文原文</span></h3>
+      <h3>信令时序<span class="meta" style="margin-left:12px">点击行弹框查看报文原文（可复制）</span></h3>
       <table class="tb" v-if="seq.length">
         <thead>
-          <tr><th>#</th><th>时间</th><th>相对</th><th>采集点</th><th>源地址</th><th>方向</th><th>Method/Status</th></tr>
+          <tr>
+            <th>#</th><th>时间</th><th>相对</th><th>采集点</th>
+            <th>源地址</th><th>目的地址</th><th>方向</th><th>Method/Status</th>
+          </tr>
         </thead>
         <tbody>
-          <tr v-for="m in seq" :key="m.i" :class="{ clickable: true, selected: selectedMsg === m.i, rowprob: false }"
-            @click="toggleMsg(m.i)">
+          <tr v-for="m in seq" :key="m.i" class="clickable" @click="openMsg(m)">
             <td class="mono">{{ m.i + 1 }}</td>
             <td class="mono">{{ tsText(m.ts) }}</td>
             <td class="mono">{{ m.rel }} ms</td>
             <td>{{ m.hop }}</td>
             <td class="mono">{{ m.src || '—' }}</td>
+            <td class="mono">{{ m.dst || '—' }}</td>
             <td :style="{ color: m.dir.includes('请求') ? '#2f6fed' : '#12805c' }">{{ m.dir }}</td>
             <td class="mono">{{ m.label }}</td>
           </tr>
         </tbody>
       </table>
       <p v-else class="empty">无信令观测</p>
-      <div v-if="selected" style="margin-top: 12px">
-        <p class="meta" style="margin: 0 0 4px">
-          报文原文 #{{ selectedMsg + 1 }} · 采集点 {{ selected.Hop || '—' }} ·
-          {{ selected.Method || selected.Status }} · 源 {{ selected.SrcIP || '—' }}
-        </p>
-        <pre class="raw">{{ selected.Raw }}</pre>
-      </div>
+      <RawModal v-if="modalRow" :title="`报文原文 #${modalRow.i + 1} · ${modalRow.label}`"
+        :meta="modalMeta" :text="modalRow.raw" @close="modalRow = null" />
     </div>
 
     <div class="card">

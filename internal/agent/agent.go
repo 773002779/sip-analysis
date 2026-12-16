@@ -184,14 +184,16 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			continue
 		}
 		metrics.IncPackets("sip")
-		srcIP := ""
+		srcIP, dstIP := "", ""
 		if nl := pkt.NetworkLayer(); nl != nil {
-			srcIP = nl.NetworkFlow().Src().String()
+			f := nl.NetworkFlow()
+			srcIP, dstIP = f.Src().String(), f.Dst().String()
 		}
 		pending = append(pending, &ingestpb.SipRecord{
 			CallId: toValidUTF8(m.CallID), TsMs: ci.Timestamp.UnixMilli(),
 			Method: toValidUTF8(m.Method), Status: toValidUTF8(m.Status), IsRequest: m.IsRequest,
-			SrcIp: toValidUTF8(srcIP), Raw: toValidUTF8(m.Raw),
+			SrcIp: toValidUTF8(srcIP), DstIp: toValidUTF8(dstIP), DstPort: int32(udp.DstPort),
+			Raw: toValidUTF8(m.Raw),
 		})
 		if len(pending) >= sipBatchFlush {
 			enqueue(nil) // 满 100 条立即发一批，不等 ticker
