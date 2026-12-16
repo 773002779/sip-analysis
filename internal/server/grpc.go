@@ -42,7 +42,8 @@ func sipRecordsToRows(in []*ingestpb.SipRecord) []store.MsgRow {
 	out := make([]store.MsgRow, 0, len(in))
 	for _, r := range in {
 		out = append(out, store.MsgRow{CallID: r.GetCallId(), Ts: r.GetTsMs(), Method: r.GetMethod(),
-			Status: r.GetStatus(), IsRequest: r.GetIsRequest(), SrcIP: r.GetSrcIp(), Raw: r.GetRaw()})
+			Status: r.GetStatus(), IsRequest: r.GetIsRequest(), SrcIP: r.GetSrcIp(),
+			DstIP: r.GetDstIp(), DstPort: int(r.GetDstPort()), Raw: r.GetRaw()})
 	}
 	return out
 }

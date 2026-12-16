@@ -124,6 +124,13 @@ var migrateM5 = []string{
 	`ALTER TABLE ai_jobs ADD COLUMN symptom TEXT`,
 }
 
+// migrateM6 是信令目的端的加列（幂等）：时间线展示「源 → 目的」。
+// 旧库（M5 及之前）的行这两列为 NULL，UI 显示 —，不影响其它字段。
+var migrateM6 = []string{
+	`ALTER TABLE signaling_msgs ADD COLUMN dst_ip TEXT`,
+	`ALTER TABLE signaling_msgs ADD COLUMN dst_port INTEGER`,
+}
+
 const schemaM4SQL = `
 CREATE TABLE IF NOT EXISTS ai_jobs (
     call_id    TEXT PRIMARY KEY,

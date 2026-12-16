@@ -3,8 +3,11 @@
 // 展示形式（参考媒体路径图）：组件为圆角框（名称+IP），RTP 为带方向的
 // 箭头线并标注端点端口（媒体按端点对各一条线，A/B 腿天然分开），
 // 信令按组件对合并为一条弧线（方法与条数）。异常组件/媒体段标红加 ⚠。
-// 线条分离用「弧顶高度」而非 curveness 直觉值：rise 固定像素（30/55/80），
-// 同一对组件的多条媒体线各占一档，远距离连线不会拱到画布外。
+//
+// 布局：组件按拓扑顺序横排，但**上下交错**（奇数位下沉一行）——完整链路上
+// 相邻节点一高一低，直连段的斜率把平行边/标签自然拉开，不会挤在一条水平
+// 线上；媒体弧向一侧抬（分档错开），信令弧向另一侧压，两类连线各占一半
+// 垂直空间。弧顶高度用固定像素换算 curveness，远距离连线不会拱出画布。
 // 数据：GET /api/calls/{id} 的 topology（nodes/signaling/media/order）+ streams。
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
@@ -16,6 +19,16 @@ const props = defineProps({
 const el = ref(null)
 let chart = null
 
+// 两行交错布局参数：上行为偶数位、下行为奇数位；行高差 = 150px。
+const ROW_TOP = 104
+const ROW_BOTTOM = 254
+const PAD_X = 70 // 首尾节点到画布边缘
+const GAP_MIN = 150 // 节点中心最小水平间距（再挤就横向滚动）
+const GAP_MAX = 220
+const NODE_W = 124
+const NODE_H = 50
+const CHART_H = 430
+
 // ip → 组件节点 ID（未登记 IP 的节点 ID 即 IP 本身，ips 含它自己）。
 function ipNodeMap(topo) {
   const m = {}
@@ -26,35 +39,53 @@ function ipNodeMap(topo) {
 function render() {
   if (!chart || !props.topo) return
   const t = props.topo
+  const order = t.order || []
+  const n = Math.max(order.length, 1)
   const idx = {}
-  t.order.forEach((id, i) => { idx[id] = i })
-  const ipToNode = ipNodeMap(t)
-  const width = Math.max(t.order.length, 1) * 170 + 80
-  const NY = 170 // 节点行 y
+  order.forEach((id, i) => { idx[id] = i })
 
-  const nodes = (t.nodes || []).map((n) => ({
-    id: n.id,
-    x: 60 + (idx[n.id] ?? 0) * 170,
-    y: NY,
-    symbol: 'roundRect',
-    symbolSize: [124, 50],
-    itemStyle: n.problem
-      ? { color: '#fdecea', borderColor: '#d92d20', borderWidth: 2.5, shadowBlur: 6, shadowColor: 'rgba(217,45,32,0.4)' }
-      : { color: '#ffffff', borderColor: '#5b7bb4', borderWidth: 1.5 },
-    label: {
-      show: true,
-      formatter: () => `{n|${n.id}}\n{i|${(n.ips || [])[0] || n.role || ''}}`,
-      rich: {
-        n: { fontSize: 13, fontWeight: 600, color: n.problem ? '#b42318' : '#1f2937', lineHeight: 18, align: 'center' },
-        i: { fontSize: 10, color: '#64748b', lineHeight: 13, align: 'center' },
+  // 画布宽度取容器宽度：节点均分；过密时保底 150px 间距（画布可拖拽平移）。
+  const avail = (el.value && el.value.clientWidth) || 1080
+  const gapX = n > 1
+    ? Math.min(GAP_MAX, Math.max(GAP_MIN, (avail - PAD_X * 2) / (n - 1)))
+    : 0
+  const width = Math.max(avail, PAD_X * 2 + gapX * (n - 1))
+
+  // 节点坐标：横向按拓扑顺序，纵向奇偶交错（一高一低）。
+  const pos = {} // id → {x, y}
+  const nodes = (t.nodes || []).map((nd) => {
+    const i = idx[nd.id] ?? 0
+    const x = PAD_X + i * gapX
+    const y = i % 2 === 0 ? ROW_TOP : ROW_BOTTOM
+    pos[nd.id] = { x, y }
+    return {
+      id: nd.id,
+      x,
+      y,
+      symbol: 'roundRect',
+      symbolSize: [NODE_W, NODE_H],
+      itemStyle: nd.problem
+        ? { color: '#fdecea', borderColor: '#d92d20', borderWidth: 2.5, shadowBlur: 6, shadowColor: 'rgba(217,45,32,0.4)' }
+        : { color: '#ffffff', borderColor: '#5b7bb4', borderWidth: 1.5 },
+      label: {
+        show: true,
+        formatter: () => `{n|${nd.id}}\n{i|${(nd.ips || [])[0] || nd.role || ''}}`,
+        rich: {
+          n: { fontSize: 13, fontWeight: 600, color: nd.problem ? '#b42318' : '#1f2937', lineHeight: 18, align: 'center' },
+          i: { fontSize: 10, color: '#64748b', lineHeight: 13, align: 'center' },
+        },
       },
-    },
-    // 节点信息挂到 data 上，tooltip formatter 里取。
-    compInfo: { id: n.id, role: n.role, ips: (n.ips || []).join(','), problem: n.problem, findings: n.findings },
-  }))
+      // 节点信息挂到 data 上，tooltip formatter 里取。
+      compInfo: { id: nd.id, role: nd.role, ips: (nd.ips || []).join(','), problem: nd.problem, findings: nd.findings },
+    }
+  })
 
-  const pos = {}
-  for (const n of nodes) pos[n.id] = n.x
+  // 组件对之间的弧线长度用两端点实际距离（含竖向错位），保证弧顶高度一致。
+  const span = (a, b) => {
+    const pa = pos[a] || { x: 0, y: 0 }
+    const pb = pos[b] || { x: 0, y: 0 }
+    return Math.max(Math.hypot(pb.x - pa.x, pb.y - pa.y), GAP_MIN)
+  }
 
   // 媒体线：按方向性端点对各一条（去重多采集点对同一流的重复观测，取包数最多者）。
   const best = new Map() // "srcIP:port>dstIP:port" → stream
@@ -81,15 +112,16 @@ function render() {
   const mediaLinks = []
   for (const [, list] of pairMedia) {
     // 同对内先按方向分组，再按源端口排序——同方向共用弧档，档位错开。
-    list.sort((a, b) => (a.from === b.from ? a.s.SrcPort - b.s.SrcPort : (pos[a.from] - pos[b.from])))
+    list.sort((a, b) => (a.from === b.from ? a.s.SrcPort - b.s.SrcPort
+      : (pos[a.from].x - pos[b.from].x)))
     let rise = 0
     let lastFrom = null
     for (const m of list) {
       if (m.from !== lastFrom) { rise = 0; lastFrom = m.from }
-      else rise = rise === 0 ? 32 : rise + 26 // 同方向第二条起错开一档
-      const dist = Math.abs(pos[m.to] - pos[m.from]) || 170
-      const c = (2 * (26 + rise)) / dist
-      const sign = pos[m.from] <= pos[m.to] ? 1 : -1
+      else rise = rise === 0 ? 30 : rise + 26 // 同方向第二条起错开一档
+      const dist = span(m.from, m.to)
+      const c = (2 * (24 + rise)) / dist // 抬到弧顶 24/54/80px，不与节点重叠
+      const sign = (pos[m.from]?.x ?? 0) <= (pos[m.to]?.x ?? 0) ? 1 : -1 // 统一向画布上方拱
       const problem = problemDir.has(m.from + '>' + m.to)
       mediaLinks.push({
         source: m.from, target: m.to,
@@ -113,7 +145,7 @@ function render() {
     }
   }
 
-  // 信令线：同组件对合并为一条（双向消息数/方法聚合），统一走行下方。
+  // 信令线：同组件对合并为一条（双向消息数/方法聚合），统一向画布下方拱。
   const sig = new Map()
   for (const e of t.signaling || []) {
     const k = e.from < e.to ? e.from + '|' + e.to : e.to + '|' + e.from
@@ -126,8 +158,8 @@ function render() {
   const sigLinks = []
   for (const [k, a] of sig) {
     const [from, to] = k.split('|')
-    const dist = Math.abs(pos[to] - pos[from]) || 170
-    const c = -(2 * 64) / dist // 固定弧顶 64px，方向朝下（负号）
+    const dist = span(from, to)
+    const c = -(2 * 76) / dist // 弧顶固定 76px，朝下（负号），与媒体分居两侧
     sigLinks.push({
       source: from, target: to,
       lineStyle: { color: a.problem ? '#d92d20' : '#98a2b3', width: 1.5, type: 'solid', curveness: c },
@@ -159,11 +191,11 @@ function render() {
           }
           return ''
         }
-        const n = p.data.compInfo
-        if (!n) return ''
-        return `${n.id}（${n.role}）<br/>IP：${n.ips}` +
-          (n.problem ? '<br/>⚠ 异常组件' : '') +
-          (n.findings ? `<br/>问题结论 ${n.findings} 条` : '')
+        const nd = p.data.compInfo
+        if (!nd) return ''
+        return `${nd.id}（${nd.role}）<br/>IP：${nd.ips}` +
+          (nd.problem ? '<br/>⚠ 异常组件' : '') +
+          (nd.findings ? `<br/>问题结论 ${nd.findings} 条` : '')
       },
     },
     series: [{
@@ -175,24 +207,32 @@ function render() {
     }],
   }, true)
   // graph layout:'none' 需要显式画布尺寸支撑坐标。
-  chart.resize({ width, height: 340 })
+  chart.resize({ width, height: CHART_H })
+}
+
+function onResize() {
+  if (chart) render()
 }
 
 onMounted(() => {
   chart = echarts.init(el.value)
   render()
+  window.addEventListener('resize', onResize)
 })
 watch(() => props.topo, render, { deep: false })
 watch(() => props.streams, render, { deep: false })
-onBeforeUnmount(() => chart && chart.dispose())
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  if (chart) chart.dispose()
+})
 </script>
 
 <template>
   <div>
-    <div ref="el" style="width: 100%; height: 340px"></div>
+    <div ref="el" style="width: 100%" :style="{ height: CHART_H + 'px' }"></div>
     <p class="meta" style="margin: 4px 0 0">
-      <span style="color: #12b76a">─▶ RTP 媒体（端口→端口）</span>
-      <span style="margin-left: 16px; color: #98a2b3">── 信令</span>
+      <span style="color: #12b76a">─▶ RTP 媒体（端口→端口，向上一侧）</span>
+      <span style="margin-left: 16px; color: #98a2b3">── 信令（向下一侧）</span>
       <span style="margin-left: 16px; color: #d92d20">⚠ 红 = 异常组件/媒体段</span>
       <span style="margin-left: 16px; color: var(--text-3)">悬停查看详情，可拖拽缩放</span>
     </p>

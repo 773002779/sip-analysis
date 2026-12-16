@@ -59,6 +59,16 @@ body {
 }
 .card .meta { color: var(--text-2); font-size: 12.5px; margin: 4px 0; }
 .empty { color: var(--text-3); padding: 8px 0; }
+/* 可折叠卡片标题：整条标题栏可点击展开/收起，右侧提示文字不抢焦点。 */
+.card > h3.card-toggle {
+  display: flex; align-items: center; justify-content: space-between;
+  cursor: pointer; user-select: none;
+}
+.card > h3.card-toggle:hover { color: var(--primary); }
+.card > h3.card-toggle:hover .toggle-hint { color: var(--primary); }
+.card > h3.card-toggle .toggle-hint {
+  font-size: 12px; font-weight: 400; color: var(--text-3); white-space: nowrap;
+}
 
 /* 表格 */
 table.tb { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -95,6 +105,7 @@ table.tb tr.selected td { background: #eef3fd; }
 .btn-ghost { border-color: var(--border-strong); color: var(--text-2); background: #fff; }
 .btn-ghost:hover { color: var(--primary); border-color: var(--primary); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-sm { padding: 4px 12px; font-size: 12.5px; }
 
 /* 表单控件 */
 input[type="text"], input[type="datetime-local"], select, textarea {
@@ -126,3 +137,24 @@ pre.raw {
   font-family: Consolas, "SF Mono", Menlo, monospace; font-size: 12px;
   color: #334155; white-space: pre-wrap; word-break: break-all;
 }
+
+/* 报文弹框：遮罩 + 居中面板，正文可滚动，头部固定关闭、底部固定复制。 */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+}
+.modal {
+  background: var(--card); border-radius: 10px; box-shadow: 0 12px 40px rgba(16, 24, 40, 0.24);
+  width: min(920px, 100%); max-height: 100%;
+  display: flex; flex-direction: column; padding: 16px 20px;
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.modal-head strong { font-size: 15px; }
+.modal-meta { margin: 6px 0 10px; }
+pre.raw.modal-raw {
+  margin: 0; max-height: min(62vh, 560px); flex: 1 1 auto; min-height: 120px;
+}
+.modal-foot { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.modal-foot .meta { margin: 0; }
