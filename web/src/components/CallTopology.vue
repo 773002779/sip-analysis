@@ -23,9 +23,10 @@ let chart = null
 const ROW_TOP = 104
 const ROW_BOTTOM = 254
 const PAD_X = 70 // 首尾节点到画布边缘
-const GAP_MIN = 132 // 节点中心最小水平间距：再挤就横向溢出（节点宽 124）
+const GAP_MIN = 132 // 节点中心最小水平间距：再挤就横向溢出
 const GAP_MAX = 200
 const NODE_W = 124
+const NODE_W_NARROW = 104 // 链路较长（节点多）时收窄节点，给连线/标签留间距
 const NODE_H = 50
 const CHART_H = 430
 
@@ -45,12 +46,15 @@ function render() {
   order.forEach((id, i) => { idx[id] = i })
   const ipToNode = ipNodeMap(t)
 
-  // 画布宽度取容器宽度：节点均分；过密时保底 150px 间距（画布可拖拽平移）。
+  // 画布宽度取容器宽度：节点均分；过密时保底 GAP_MIN 间距（画布可拖拽平移）。
   const avail = (el.value && el.value.clientWidth) || 1080
   const gapX = n > 1
     ? Math.min(GAP_MAX, Math.max(GAP_MIN, (avail - PAD_X * 2) / (n - 1)))
     : 0
   const width = Math.max(avail, PAD_X * 2 + gapX * (n - 1))
+  // 节点多（完整链路 7–8 个组件）时收窄节点框：ECharts 会把整图（含标签）
+  // 缩放到画布内，节点窄一点才能让相邻节点之间留出连线与标签的位置。
+  const nodeW = n >= 7 ? NODE_W_NARROW : NODE_W
 
   // 节点坐标：横向按拓扑顺序，纵向奇偶交错（一高一低）。
   const pos = {} // id → {x, y}
@@ -64,7 +68,7 @@ function render() {
       x,
       y,
       symbol: 'roundRect',
-      symbolSize: [NODE_W, NODE_H],
+      symbolSize: [nodeW, NODE_H],
       itemStyle: nd.problem
         ? { color: '#fdecea', borderColor: '#d92d20', borderWidth: 2.5, shadowBlur: 6, shadowColor: 'rgba(217,45,32,0.4)' }
         : { color: '#ffffff', borderColor: '#5b7bb4', borderWidth: 1.5 },
