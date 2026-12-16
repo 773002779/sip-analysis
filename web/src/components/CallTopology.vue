@@ -23,8 +23,8 @@ let chart = null
 const ROW_TOP = 104
 const ROW_BOTTOM = 254
 const PAD_X = 70 // 首尾节点到画布边缘
-const GAP_MIN = 150 // 节点中心最小水平间距（再挤就横向滚动）
-const GAP_MAX = 220
+const GAP_MIN = 132 // 节点中心最小水平间距：再挤就横向溢出（节点宽 124）
+const GAP_MAX = 200
 const NODE_W = 124
 const NODE_H = 50
 const CHART_H = 430
@@ -43,6 +43,7 @@ function render() {
   const n = Math.max(order.length, 1)
   const idx = {}
   order.forEach((id, i) => { idx[id] = i })
+  const ipToNode = ipNodeMap(t)
 
   // 画布宽度取容器宽度：节点均分；过密时保底 150px 间距（画布可拖拽平移）。
   const avail = (el.value && el.value.clientWidth) || 1080
@@ -100,7 +101,7 @@ function render() {
   for (const s of best.values()) {
     const from = ipToNode[s.SrcIP] || s.SrcIP
     const to = ipToNode[s.DstIP] || s.DstIP
-    if (from === to) continue
+    if (from === to || !pos[from] || !pos[to]) continue
     const k = from < to ? from + '|' + to : to + '|' + from
     if (!pairMedia.has(k)) pairMedia.set(k, [])
     pairMedia.get(k).push({ from, to, s })
@@ -113,7 +114,7 @@ function render() {
   for (const [, list] of pairMedia) {
     // 同对内先按方向分组，再按源端口排序——同方向共用弧档，档位错开。
     list.sort((a, b) => (a.from === b.from ? a.s.SrcPort - b.s.SrcPort
-      : (pos[a.from].x - pos[b.from].x)))
+      : ((pos[a.from]?.x ?? 0) - (pos[b.from]?.x ?? 0))))
     let rise = 0
     let lastFrom = null
     for (const m of list) {
@@ -158,6 +159,7 @@ function render() {
   const sigLinks = []
   for (const [k, a] of sig) {
     const [from, to] = k.split('|')
+    if (!pos[from] || !pos[to]) continue
     const dist = span(from, to)
     const c = -(2 * 76) / dist // 弧顶固定 76px，朝下（负号），与媒体分居两侧
     sigLinks.push({
