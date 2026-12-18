@@ -59,9 +59,9 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: 安装依赖并构建
+      - name: 安装依赖、单元测试并构建
         working-directory: web
-        run: npm ci && npm run build
+        run: npm ci && npm test && npm run build
       - name: 校验 web/dist 与源码同步
         run: |
           git status --porcelain -- web/dist
