@@ -2,6 +2,8 @@
 # 直接抓组件容器 netns 内的 eth0（无需 docker.sock / veth 解析）。
 # 指标端口绑定在组件 netns 内，从宿主以组件 IP 访问（如 172.20.0.30:9105/metrics）。
 agent_id: rtpengine
+project: default
+env: default
 host: rtpengine
 server_addr: 172.20.0.1:9090
 metrics_addr: 0.0.0.0:9105

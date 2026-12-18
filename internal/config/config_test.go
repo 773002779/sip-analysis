@@ -184,3 +184,42 @@ func TestDeployServerConfigValid(t *testing.T) {
 		t.Fatal("实验室 AI 应启用（指向本地 mock 端点）")
 	}
 }
+
+func TestAgentTenantDefaultsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	write := func(s string) {
+		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\n")
+	c, err := LoadAgent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Project != "default" || c.Env != "default" {
+		t.Fatalf("project/env 默认值应为 default/default，got %q/%q", c.Project, c.Env)
+	}
+
+	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: demo\nenv: lab\n")
+	c, err = LoadAgent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Project != "demo" || c.Env != "lab" {
+		t.Fatalf("project/env 未生效：%q/%q", c.Project, c.Env)
+	}
+
+	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: bad/name\n")
+	if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "project") {
+		t.Fatalf("非法 project 应报含 project 的中文错误，got %v", err)
+	}
+
+	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: \"\"\n")
+	c, err = LoadAgent(path)
+	if err != nil || c.Env != "default" {
+		t.Fatalf("空 env 应回落 default，got %q err=%v", c.Env, err)
+	}
+}

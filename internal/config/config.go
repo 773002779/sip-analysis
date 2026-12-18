@@ -19,25 +19,30 @@ const MaxAgentIDLen = 64
 // ValidateAgentID 校验 agent_id：非空、长度 ≤ 64 字节、字符集 [A-Za-z0-9._-]。
 // 配置加载、gRPC 上报与单机直连共用这一处规则，避免三处校验漂移。
 // 错误信息为中文，并给出整个 id（非 ASCII 字符按 rune 展示，不输出乱码单字节）。
-func ValidateAgentID(id string) error {
-	if id == "" {
-		return errors.New("agent_id 为空")
+func ValidateAgentID(id string) error { return validateName("agent_id", id) }
+
+// ValidateTenantName 校验 project/env：与 agent_id 相同的长度与字符集规则。
+func ValidateTenantName(kind, v string) error { return validateName(kind, v) }
+
+func validateName(kind, v string) error {
+	if v == "" {
+		return fmt.Errorf("%s 为空", kind)
 	}
-	if len(id) > MaxAgentIDLen {
-		return fmt.Errorf("agent_id 过长（%d 字节，最多 %d）：%q", len(id), MaxAgentIDLen, id)
+	if len(v) > MaxAgentIDLen {
+		return fmt.Errorf("%s 过长（%d 字节，最多 %d）：%q", kind, len(v), MaxAgentIDLen, v)
 	}
-	for i := 0; i < len(id); {
-		c := id[i]
+	for i := 0; i < len(v); {
+		c := v[i]
 		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
 			c == '.' || c == '_' || c == '-' {
 			i++
 			continue
 		}
-		r, size := utf8.DecodeRuneInString(id[i:])
+		r, size := utf8.DecodeRuneInString(v[i:])
 		if r == utf8.RuneError && size == 1 {
-			return fmt.Errorf("agent_id 含非法字节 %#x（id=%q；仅允许字母、数字、'.'、'_'、'-'）", id[i], id)
+			return fmt.Errorf("%s 含非法字节 %#x（值=%q；仅允许字母、数字、'.'、'_'、'-'）", kind, v[i], v)
 		}
-		return fmt.Errorf("agent_id 含非法字符 %q（id=%q；仅允许字母、数字、'.'、'_'、'-'）", r, id)
+		return fmt.Errorf("%s 含非法字符 %q（值=%q；仅允许字母、数字、'.'、'_'、'-'）", kind, r, v)
 	}
 	return nil
 }
@@ -45,6 +50,8 @@ func ValidateAgentID(id string) error {
 // AgentConfig 是 agent 角色配置。
 type AgentConfig struct {
 	AgentID           string `yaml:"agent_id"`
+	Project           string `yaml:"project"` // 项目（租户）；默认 default
+	Env               string `yaml:"env"`     // 环境（一套集群）；默认 default
 	Host              string `yaml:"host"`
 	ServerAddr        string `yaml:"server_addr"`
 	MetricsAddr       string `yaml:"metrics_addr"`
@@ -142,6 +149,12 @@ func LoadAgent(path string) (AgentConfig, error) {
 	if err := ValidateAgentID(c.AgentID); err != nil {
 		return c, err
 	}
+	if err := ValidateTenantName("project", c.Project); err != nil {
+		return c, err
+	}
+	if err := ValidateTenantName("env", c.Env); err != nil {
+		return c, err
+	}
 	if c.ServerAddr == "" {
 		return c, errors.New("配置缺少 server_addr")
 	}
@@ -163,6 +176,12 @@ func LoadStandalone(path string) (AgentConfig, error) {
 		return c, errors.New("配置缺少 agent_id")
 	}
 	if err := ValidateAgentID(c.AgentID); err != nil {
+		return c, err
+	}
+	if err := ValidateTenantName("project", c.Project); err != nil {
+		return c, err
+	}
+	if err := ValidateTenantName("env", c.Env); err != nil {
 		return c, err
 	}
 	if err := validateAgentValues(c); err != nil {
@@ -271,6 +290,12 @@ func decode(path string, out any) error {
 }
 
 func setAgentDefaults(c *AgentConfig) {
+	if c.Project == "" {
+		c.Project = "default"
+	}
+	if c.Env == "" {
+		c.Env = "default"
+	}
 	if c.MetricsAddr == "" {
 		c.MetricsAddr = ":9100"
 	}
