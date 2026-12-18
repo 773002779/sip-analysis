@@ -164,6 +164,14 @@ func TestMigrateM7Tenant(t *testing.T) {
 		t.Fatalf("应有两租户同名 hop 跳流，got %d err=%v", n, err)
 	}
 
+	// 同名自定义规则在两个项目下各自从 C-0001 起（复合主键 (project, id)）。
+	if _, err := st.db.Exec(`INSERT INTO custom_rules(project,id,title,text) VALUES('demo','C-0001','t2','x')`); err != nil {
+		t.Fatalf("自定义规则复合主键未生效: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM custom_rules WHERE id='C-0001'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("应有两项目同名自定义规则，got %d err=%v", n, err)
+	}
+
 	// 同一报文在两个租户各存一份；同租户完全重复仍被去重。
 	res, err := st.db.Exec(`INSERT OR IGNORE INTO signaling_msgs(project,env,call_id,hop,ts,method,status,is_request,raw)
 		VALUES('default','default','c1','kamailio',1000,'INVITE','',1,'raw-1')`)

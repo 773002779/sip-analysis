@@ -449,9 +449,9 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		RelayIPs:     r.relayIPs(project, env),
 	}
 	findings := rules.Evaluate(inp)
-	// 自定义规则（知识库反馈「写入规则」生成）：条件命中则追加结论，
-	// 与内置规则同一套落库/根因链路。
-	findings = append(findings, r.evalCustomRules(inp, findings, inv)...)
+	// 自定义规则（知识库反馈「写入规则」生成）：按通话项目加载，条件命中
+	// 则追加结论，与内置规则同一套落库/根因链路。
+	findings = append(findings, r.evalCustomRules(inp, findings, inv, project)...)
 	// server 侧没有本地采集管线，规则命中计数在这里补齐（与 pipeline 同口径：
 	// 每条 finding 一次，低基数 rule_id × severity）。重复收尾会重复计数，
 	// 与幂等落库不同——计数器语义是“评估次数”而非“去重后的结论数”。
@@ -529,21 +529,22 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	}
 	// 覆盖度评估：规则已精准定位（Problem 且置信度达标）或知识库命中
 	// 已知根因时不再送 AI；未覆盖的问题通话按 ai.trigger 策略自动入队。
-	r.autoEnqueueAI(callID, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(rows))
+	// 知识库匹配按通话项目隔离：命中该项目已确认的根因才算已覆盖。
+	r.autoEnqueueAI(callID, project, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(rows))
 	return nil
 }
 
 // autoEnqueueAI 在知识库命中（计为已覆盖并累加命中数）后按策略触发 AI。
-func (r *Runtime) autoEnqueueAI(callID string, hasProblem, covered bool, fp string) {
+func (r *Runtime) autoEnqueueAI(callID, project string, hasProblem, covered bool, fp string) {
 	if r.aiq == nil || !hasProblem {
 		return
 	}
 	if !covered && fp != "" {
-		if hits, err := r.st.KBByFingerprint(fp); err != nil {
+		if hits, err := r.st.KBByFingerprint(project, fp); err != nil {
 			log.Printf("知识库匹配失败（Call-ID=%s）：%v", callID, err)
 		} else if len(hits) > 0 {
 			covered = true
-			if err := r.st.BumpKBHits(fp); err != nil {
+			if err := r.st.BumpKBHits(project, fp); err != nil {
 				log.Printf("知识库命中计数失败（Call-ID=%s）：%v", callID, err)
 			}
 		}

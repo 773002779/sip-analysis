@@ -11,7 +11,8 @@ import (
 // 自带根因的结论。评估由 server 收尾侧驱动（组件段需 analysis.SegmentOf
 // 计算，规则包不依赖分析包）；与内置规则并行，无需改代码重新编译。
 type CustomRule struct {
-	ID         string   `json:"id"`         // 自定义规则 ID，如 C-0001
+	Project    string   `json:"project"`  // 所属项目（空=default；各项目独立编号）
+	ID         string   `json:"id"`         // 自定义规则 ID，如 C-0001（项目内唯一）
 	Title      string   `json:"title"`
 	Severity   string   `json:"severity"`   // info|important|critical
 	Confidence float64  `json:"confidence"`

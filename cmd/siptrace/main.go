@@ -251,7 +251,7 @@ func runServer(cfg config.ServerConfig) error {
 
 	// AI 异步队列：收尾侧覆盖度评估自动入队 + 详情页手动触发；
 	// 未启用（ai.enabled=false）时 Run/Enqueue 均为空操作。
-	aiq := server.NewAIQueue(st, cfg, rt.Inventory())
+	aiq := server.NewAIQueue(st, cfg)
 	rt.SetAIQueue(aiq)
 	go aiq.Run(ctx)
 

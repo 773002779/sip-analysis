@@ -30,12 +30,11 @@ type AIQueue struct {
 	st  *store.Store
 	cfg config.ServerConfig
 	cl  *ai.Client
-	inv *topology.Inventory
 }
 
 // NewAIQueue 构造队列；未启用 AI 时 client 为 nil，全部方法为空操作。
-func NewAIQueue(st *store.Store, cfg config.ServerConfig, inv *topology.Inventory) *AIQueue {
-	q := &AIQueue{st: st, cfg: cfg, inv: inv}
+func NewAIQueue(st *store.Store, cfg config.ServerConfig) *AIQueue {
+	q := &AIQueue{st: st, cfg: cfg}
 	if cfg.AIEnabled() {
 		q.cl = ai.NewClient(cfg.AI)
 	}
@@ -206,11 +205,12 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 	return q.st.SetAIJobStatus(callID, "done", "", now)
 }
 
-// evalCustomRules 加载启用中的自定义规则（知识库反馈「写入规则」生成）
-// 并在收尾时评估：组件段由 analysis.SegmentOf 计算（规则包不依赖分析包），
-// 最终响应码取通话最后非 1xx 响应。inv 是该通话租户的组件清单。
-func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding, inv *topology.Inventory) []rules.Finding {
-	rs, err := r.st.ActiveCustomRules()
+// evalCustomRules 加载该通话项目启用中的自定义规则（知识库反馈「写入规则」
+// 生成，按项目隔离）并在收尾时评估：组件段由 analysis.SegmentOf 计算
+// （规则包不依赖分析包），最终响应码取通话最后非 1xx 响应。inv 是该
+// 通话租户的组件清单。
+func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding, inv *topology.Inventory, project string) []rules.Finding {
+	rs, err := r.st.ActiveCustomRules(project)
 	if err != nil {
 		log.Printf("加载自定义规则失败: %v", err)
 		return nil

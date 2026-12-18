@@ -12,9 +12,11 @@ import (
 )
 
 // KBEntry 是知识库案例：人工反馈确认的根因。新通话症状指纹命中时
-// 直接展示已知根因（并计为已覆盖，不再送 AI）。
+// 直接展示已知根因（并计为已覆盖，不再送 AI）。按项目隔离：写入空
+// project 落 default，读写都只在本项目内（spec §8：只按项目、不按环境）。
 type KBEntry struct {
 	ID          int64    `json:"id"`
+	Project     string   `json:"project"`
 	Fingerprint string   `json:"fingerprint"`
 	RuleIDs     []string `json:"ruleIds"`
 	Segment     string   `json:"segment,omitempty"`
@@ -26,57 +28,55 @@ type KBEntry struct {
 	CreatedAt   int64    `json:"createdAt"`
 }
 
-// InsertKB 写入一条人工确认的根因案例。
+// InsertKB 写入一条人工确认的根因案例（空 project 落 default）。
 func (s *Store) InsertKB(e KBEntry) (int64, error) {
 	if e.Fingerprint == "" {
 		return 0, errors.New("知识库案例需要非空症状指纹")
 	}
 	ids, _ := json.Marshal(e.RuleIDs)
-	res, err := s.db.Exec(`INSERT INTO kb_entries(fingerprint,rule_ids,segment,root_cause,component,notes,source_call,created_at)
-		VALUES(?,?,?,?,?,?,?,?)`,
-		e.Fingerprint, string(ids), e.Segment, e.RootCause, e.Component, e.Notes, e.SourceCall, e.CreatedAt)
+	res, err := s.db.Exec(`INSERT INTO kb_entries(project,fingerprint,rule_ids,segment,root_cause,component,notes,source_call,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`,
+		defaultTenant(e.Project), e.Fingerprint, string(ids), e.Segment, e.RootCause, e.Component, e.Notes, e.SourceCall, e.CreatedAt)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
-// ListKB 返回全部知识库案例（时间倒序）。
-func (s *Store) ListKB() ([]KBEntry, error) {
-	rows, err := s.db.Query(`SELECT id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
+// ListKB 返回某项目的知识库案例（时间倒序）。project 为空表示不过滤
+// （过渡期管理页未带项目参数；M7.4 接口收口后按登录项目取）。
+func (s *Store) ListKB(project string) ([]KBEntry, error) {
+	q := `SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
 		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries ORDER BY id DESC`)
-	if err != nil {
-		return nil, err
+		FROM kb_entries`
+	args := []any{}
+	if project != "" {
+		q += " WHERE project=?"
+		args = append(args, project)
 	}
-	defer rows.Close()
-	var out []KBEntry
-	for rows.Next() {
-		var e KBEntry
-		var ids string
-		if err := rows.Scan(&e.ID, &e.Fingerprint, &ids, &e.Segment, &e.RootCause,
-			&e.Component, &e.Notes, &e.SourceCall, &e.HitCount, &e.CreatedAt); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(ids), &e.RuleIDs)
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	q += " ORDER BY id DESC"
+	return s.scanKB(s.db.Query(q, args...))
 }
 
-// KBByFingerprint 按症状指纹查命中的案例（只读，页面展示用）。
-// 指纹为空不查询：无问题结论的通话不参与知识库匹配。
-func (s *Store) KBByFingerprint(fp string) ([]KBEntry, error) {
+// KBByFingerprint 按项目查症状指纹命中的案例（只读，页面展示用）。
+// 传入空 project 视为 default（与写入口径一致）。指纹为空不查询：
+// 无问题结论的通话不参与知识库匹配。
+func (s *Store) KBByFingerprint(project, fp string) ([]KBEntry, error) {
 	if fp == "" {
 		return nil, nil
 	}
-	return s.kbByFingerprint(fp)
+	rows, err := s.db.Query(`SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
+		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
+		FROM kb_entries WHERE project=? AND fingerprint=? ORDER BY id`,
+		defaultTenant(project), fp)
+	if err != nil {
+		return nil, err
+	}
+	return s.scanKB(rows, err)
 }
 
-func (s *Store) kbByFingerprint(fp string) ([]KBEntry, error) {
-	rows, err := s.db.Query(`SELECT id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
-		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries WHERE fingerprint=? ORDER BY id`, fp)
+// scanKB 把查询结果行解析为 KBEntry 切片（err 非 nil 时原样返回）。
+func (s *Store) scanKB(rows *sql.Rows, err error) ([]KBEntry, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func (s *Store) kbByFingerprint(fp string) ([]KBEntry, error) {
 	for rows.Next() {
 		var e KBEntry
 		var ids string
-		if err := rows.Scan(&e.ID, &e.Fingerprint, &ids, &e.Segment, &e.RootCause,
+		if err := rows.Scan(&e.Project, &e.ID, &e.Fingerprint, &ids, &e.Segment, &e.RootCause,
 			&e.Component, &e.Notes, &e.SourceCall, &e.HitCount, &e.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -95,48 +95,53 @@ func (s *Store) kbByFingerprint(fp string) ([]KBEntry, error) {
 	return out, rows.Err()
 }
 
-// BumpKBHits 给指纹命中的全部案例累加命中计数（收尾覆盖度判定真正
-// “用上”知识库时才计，页面浏览不计数）。
-func (s *Store) BumpKBHits(fp string) error {
+// BumpKBHits 给本项目指纹命中的全部案例累加命中计数（收尾覆盖度判定
+// 真正“用上”知识库时才计，页面浏览不计数）。
+func (s *Store) BumpKBHits(project, fp string) error {
 	if fp == "" {
 		return nil
 	}
-	_, err := s.db.Exec("UPDATE kb_entries SET hit_count=hit_count+1 WHERE fingerprint=?", fp)
+	_, err := s.db.Exec("UPDATE kb_entries SET hit_count=hit_count+1 WHERE project=? AND fingerprint=?",
+		defaultTenant(project), fp)
 	return err
 }
 
-// DeleteKB 删除一条知识库案例。
-func (s *Store) DeleteKB(id int64) error {
-	_, err := s.db.Exec("DELETE FROM kb_entries WHERE id=?", id)
+// DeleteKB 删除某项目一条知识库案例（带项目条件，避免跨项目越权删除）。
+func (s *Store) DeleteKB(project string, id int64) error {
+	_, err := s.db.Exec("DELETE FROM kb_entries WHERE project=? AND id=?", defaultTenant(project), id)
 	return err
 }
 
 // SaveCustomRule 写入/更新一条自定义规则（知识库反馈「写入规则」生成）。
+// 主键是 (project,id)：不同项目各自从 C-0001 起，空 project 落 default。
 func (s *Store) SaveCustomRule(r rules.CustomRule) error {
 	ids, _ := json.Marshal(r.RuleIDs)
-	_, err := s.db.Exec(`INSERT INTO custom_rules(id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET title=excluded.title,severity=excluded.severity,
+	_, err := s.db.Exec(`INSERT INTO custom_rules(project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(project,id) DO UPDATE SET title=excluded.title,severity=excluded.severity,
 		confidence=excluded.confidence,problem=excluded.problem,rule_ids=excluded.rule_ids,
 		segment=excluded.segment,sip_code=excluded.sip_code,text=excluded.text,cause=excluded.cause,
 		enabled=excluded.enabled`,
-		r.ID, r.Title, r.Severity, r.Confidence, boolInt(r.Problem), string(ids),
+		defaultTenant(r.Project), r.ID, r.Title, r.Severity, r.Confidence, boolInt(r.Problem), string(ids),
 		r.Segment, r.SIPCode, r.Text, r.Cause, boolInt(r.Enabled), r.CreatedAt)
 	return err
 }
 
-// ListCustomRules 返回全部自定义规则。
-func (s *Store) ListCustomRules() ([]rules.CustomRule, error) {
-	return s.listCustomRules("SELECT id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at FROM custom_rules ORDER BY id")
+// ListCustomRules 返回某项目的全部自定义规则（空 project 视为 default）。
+func (s *Store) ListCustomRules(project string) ([]rules.CustomRule, error) {
+	return s.listCustomRules(`SELECT project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at
+		FROM custom_rules WHERE project=? ORDER BY id`, defaultTenant(project))
 }
 
-// ActiveCustomRules 返回启用的自定义规则（收尾引擎评估用）。
-func (s *Store) ActiveCustomRules() ([]rules.CustomRule, error) {
-	return s.listCustomRules("SELECT id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at FROM custom_rules WHERE enabled=1 ORDER BY id")
+// ActiveCustomRules 返回某项目启用中的自定义规则（收尾引擎评估用；
+// 空.project 视为 default）。
+func (s *Store) ActiveCustomRules(project string) ([]rules.CustomRule, error) {
+	return s.listCustomRules(`SELECT project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at
+		FROM custom_rules WHERE project=? AND enabled=1 ORDER BY id`, defaultTenant(project))
 }
 
-func (s *Store) listCustomRules(q string) ([]rules.CustomRule, error) {
-	rows, err := s.db.Query(q)
+func (s *Store) listCustomRules(q string, args ...any) ([]rules.CustomRule, error) {
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +151,7 @@ func (s *Store) listCustomRules(q string) ([]rules.CustomRule, error) {
 		var r rules.CustomRule
 		var ids string
 		var prob, en int
-		if err := rows.Scan(&r.ID, &r.Title, &r.Severity, &r.Confidence, &prob, &ids,
+		if err := rows.Scan(&r.Project, &r.ID, &r.Title, &r.Severity, &r.Confidence, &prob, &ids,
 			&r.Segment, &r.SIPCode, &r.Text, &r.Cause, &en, &r.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -157,9 +162,10 @@ func (s *Store) listCustomRules(q string) ([]rules.CustomRule, error) {
 	return out, rows.Err()
 }
 
-// DeleteCustomRule 删除一条自定义规则。
-func (s *Store) DeleteCustomRule(id string) error {
-	_, err := s.db.Exec("DELETE FROM custom_rules WHERE id=?", id)
+// DeleteCustomRule 删除某项目一条自定义规则（带项目条件，避免跨项目
+// 越权删除同名 ID）。
+func (s *Store) DeleteCustomRule(project, id string) error {
+	_, err := s.db.Exec("DELETE FROM custom_rules WHERE project=? AND id=?", defaultTenant(project), id)
 	return err
 }
 

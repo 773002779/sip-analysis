@@ -24,18 +24,18 @@ func TestAutoEnqueueTriggerSemantics(t *testing.T) {
 	st := openTestStore(t)
 	cfg := aiTestConfig("uncovered", "http://127.0.0.1:1/v1")
 	rt := NewRuntime(st, cfg)
-	q := NewAIQueue(st, cfg, rt.Inventory())
+	q := NewAIQueue(st, cfg)
 	rt.SetAIQueue(q)
 	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
 	st.UpsertCall(store.CallRow{CallID: "c2", HasProblem: true})
 
 	// 规则未覆盖的问题通话：入队。
-	rt.autoEnqueueAI("c1", true, false, "")
+	rt.autoEnqueueAI("c1", "default", true, false, "")
 	if _, status, err := st.AIJobStatus("c1"); err != nil || status != "queued" {
 		t.Fatalf("未覆盖问题通话应入队: status=%q err=%v", status, err)
 	}
 	// 规则已精准定位（covered=true）：不入队。
-	rt.autoEnqueueAI("c2", true, true, "")
+	rt.autoEnqueueAI("c2", "default", true, true, "")
 	if _, status, _ := st.AIJobStatus("c2"); status != "" {
 		t.Fatalf("已覆盖通话不应入队: status=%q", status)
 	}
@@ -44,11 +44,11 @@ func TestAutoEnqueueTriggerSemantics(t *testing.T) {
 	if _, err := st.InsertKB(store.KBEntry{Fingerprint: "R-X@seg", RootCause: "已知根因", CreatedAt: 1}); err != nil {
 		t.Fatal(err)
 	}
-	rt.autoEnqueueAI("c3", true, false, "R-X@seg")
+	rt.autoEnqueueAI("c3", "default", true, false, "R-X@seg")
 	if _, status, _ := st.AIJobStatus("c3"); status != "" {
 		t.Fatalf("知识库命中应跳过 AI: status=%q", status)
 	}
-	kb, _ := st.KBByFingerprint("R-X@seg")
+	kb, _ := st.KBByFingerprint("default", "R-X@seg")
 	if kb[0].HitCount != 1 {
 		t.Fatalf("知识库命中计数应为 1: %+v", kb[0])
 	}
@@ -66,10 +66,10 @@ func TestAutoEnqueueManualAndAlways(t *testing.T) {
 		st := openTestStore(t)
 		cfg := aiTestConfig(tc.trigger, "http://127.0.0.1:1/v1")
 		rt := NewRuntime(st, cfg)
-		q := NewAIQueue(st, cfg, rt.Inventory())
+		q := NewAIQueue(st, cfg)
 		rt.SetAIQueue(q)
 		st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
-		rt.autoEnqueueAI("c1", true, tc.covered, "")
+		rt.autoEnqueueAI("c1", "default", true, tc.covered, "")
 		if _, status, _ := st.AIJobStatus("c1"); status != tc.want {
 			t.Fatalf("trigger=%s covered=%v: status=%q want=%q", tc.trigger, tc.covered, status, tc.want)
 		}
@@ -79,10 +79,10 @@ func TestAutoEnqueueManualAndAlways(t *testing.T) {
 func TestAutoEnqueueDisabledAI(t *testing.T) {
 	st := openTestStore(t)
 	rt := NewRuntime(st, testServerConfig()) // 未启用 AI
-	q := NewAIQueue(st, testServerConfig(), rt.Inventory())
+	q := NewAIQueue(st, testServerConfig())
 	rt.SetAIQueue(q)
 	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
-	rt.autoEnqueueAI("c1", true, false, "")
+	rt.autoEnqueueAI("c1", "default", true, false, "")
 	if _, status, _ := st.AIJobStatus("c1"); status != "" {
 		t.Fatalf("未启用 AI 不应入队: %q", status)
 	}
@@ -123,8 +123,7 @@ func TestQueueProcessWritesDiagnosis(t *testing.T) {
 	st := openTestStore(t)
 	srv := mockAIServer(t, validAIDiagnosis)
 	cfg := aiTestConfig("uncovered", srv.URL+"/v1")
-	rt := NewRuntime(st, cfg)
-	q := NewAIQueue(st, cfg, rt.Inventory())
+	q := NewAIQueue(st, cfg)
 
 	// 通话已有低置信度问题结论（规则未覆盖）+ 两条腿。
 	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
@@ -182,8 +181,7 @@ func TestQueueProcessErrorMarksError(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg := aiTestConfig("uncovered", srv.URL+"/v1")
-	rt := NewRuntime(st, cfg)
-	q := NewAIQueue(st, cfg, rt.Inventory())
+	q := NewAIQueue(st, cfg)
 
 	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
 	if err := q.Enqueue("c1", ""); err != nil {

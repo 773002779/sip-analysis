@@ -378,7 +378,7 @@ func TestFeedbackCreatesKBAndCustomRule(t *testing.T) {
 	if out.KBID == 0 || out.RuleID != "C-0001" {
 		t.Fatalf("返回异常: %+v", out)
 	}
-	kb, err := st.ListKB()
+	kb, err := st.ListKB("default")
 	if err != nil || len(kb) != 1 {
 		t.Fatalf("知识库应 1 条: %v %+v", err, kb)
 	}
@@ -386,7 +386,7 @@ func TestFeedbackCreatesKBAndCustomRule(t *testing.T) {
 		kb[0].Segment != "natsim→ua-b" || len(kb[0].RuleIDs) != 1 || kb[0].RuleIDs[0] != "R-MEDIA-03" {
 		t.Fatalf("知识库字段异常: %+v", kb[0])
 	}
-	rules, err := st.ListCustomRules()
+	rules, err := st.ListCustomRules("default")
 	if err != nil || len(rules) != 1 {
 		t.Fatalf("自定义规则应 1 条: %v %+v", err, rules)
 	}
@@ -424,6 +424,63 @@ func TestKBListEndpoint(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&entries)
 	if len(entries) != 1 || entries[0].RootCause != "r" {
 		t.Fatalf("知识库列表异常: %+v", entries)
+	}
+}
+
+// TestFeedbackAndKBProjectIsolation 反馈写入的知识库/自定义规则带通话项目
+// （w1 属 demo），/api/kb 按 project 查询参数过滤。
+func TestFeedbackAndKBProjectIsolation(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "fbp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended", Project: "demo"})
+	st.ReplaceFindings("w1", []store.FindingRow{{
+		CallID: "w1", RuleID: "R-MEDIA-03", Severity: "严重", Confidence: 0.9,
+		Text: "媒体单向", Source: "rule", Problem: true, Segment: "natsim→ua-b", Hop: "ua-b",
+	}})
+	srv := httptest.NewServer(New(st))
+	defer srv.Close()
+	body := `{"rootCause":"demo 项目根因","writeRule":true}`
+	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("反馈应 201, 实际 %d", resp.StatusCode)
+	}
+
+	// 知识库写入带通话项目；/api/kb 按 project 过滤。
+	listKB := func(q string) []store.KBEntry {
+		resp, err := http.Get(srv.URL + "/api/kb" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var entries []store.KBEntry
+		json.NewDecoder(resp.Body).Decode(&entries)
+		return entries
+	}
+	kb := listKB("?project=demo")
+	if len(kb) != 1 || kb[0].Project != "demo" || kb[0].RootCause != "demo 项目根因" {
+		t.Fatalf("demo 项目知识库异常: %+v", kb)
+	}
+	if got := listKB("?project=other"); len(got) != 0 {
+		t.Fatalf("其他项目不应看到 demo 案例: %+v", got)
+	}
+
+	// 自定义规则同落 demo 项目，ID 从该项目的 C-0001 起。
+	rules, err := st.ListCustomRules("demo")
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("demo 规则应 1 条: %v %+v", err, rules)
+	}
+	if rules[0].ID != "C-0001" || rules[0].Project != "demo" || rules[0].Cause != "demo 项目根因" {
+		t.Fatalf("自定义规则字段异常: %+v", rules[0])
+	}
+	if got, _ := st.ListCustomRules("other"); len(got) != 0 {
+		t.Fatalf("其他项目不应有规则: %+v", got)
 	}
 }
 

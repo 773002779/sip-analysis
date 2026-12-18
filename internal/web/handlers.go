@@ -149,10 +149,11 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 		graph := topology.Build(inv, gmsgs, glegs, gstreams, refs)
 		ladder := topology.BuildLadder(inv, gmsgs, refs)
 
-		// 知识库命中：症状指纹与人工确认案例匹配时展示已知根因。
+		// 知识库命中：症状指纹与该通话项目已确认的案例匹配时展示已知根因
+		// （按项目隔离，project 已归一化非空）。
 		knowledge := []store.KBEntry{}
 		if fp := store.Fingerprint(gd.Findings); fp != "" {
-			if hits, err := st.KBByFingerprint(fp); err == nil {
+			if hits, err := st.KBByFingerprint(project, fp); err == nil {
 				knowledge = hits
 			} else {
 				log.Printf("知识库查询失败（Call-ID=%s）：%v", callID, err)
@@ -356,6 +357,17 @@ func handleFeedback(st *store.Store) http.HandlerFunc {
 			http.Error(w, "查询通话失败", http.StatusInternalServerError)
 			return
 		}
+		// 反馈命中的项目取自该通话：知识库案例/自定义规则落到通话所属
+		// 项目，其他项目不受影响（空回落 default）。组内无成员说明通话
+		// 不存在（LoadGroup 对缺失通话返回空观测）。
+		if len(g.Calls) == 0 {
+			http.Error(w, "通话不存在", http.StatusNotFound)
+			return
+		}
+		project := g.Calls[0].Project
+		if project == "" {
+			project = "default"
+		}
 		fp := store.Fingerprint(g.Findings)
 		if fp == "" {
 			http.Error(w, "该通话没有问题结论，无法形成症状指纹", http.StatusBadRequest)
@@ -364,7 +376,7 @@ func handleFeedback(st *store.Store) http.HandlerFunc {
 		segment, ruleIDs := feedbackTarget(g.Findings)
 		now := time.Now().UnixMilli()
 		id, err := st.InsertKB(store.KBEntry{
-			Fingerprint: fp, RuleIDs: ruleIDs, Segment: segment,
+			Project: project, Fingerprint: fp, RuleIDs: ruleIDs, Segment: segment,
 			RootCause: req.RootCause, Component: req.Component, Notes: req.Notes,
 			SourceCall: callID, CreatedAt: now,
 		})
@@ -375,9 +387,9 @@ func handleFeedback(st *store.Store) http.HandlerFunc {
 		}
 		var ruleID string
 		if req.WriteRule {
-			ruleID = nextCustomRuleID(st)
+			ruleID = nextCustomRuleID(st, project)
 			if err := st.SaveCustomRule(rules.CustomRule{
-				ID: ruleID, Title: "知识库反馈：" + clip(req.RootCause, 24),
+				Project: project, ID: ruleID, Title: "知识库反馈：" + clip(req.RootCause, 24),
 				Severity: rules.SeverityImportant, Confidence: 0.9, Problem: true,
 				RuleIDs: ruleIDs, Segment: segment,
 				Text:  "人工确认根因（案例 #" + strconv.FormatInt(id, 10) + "）",
@@ -393,10 +405,12 @@ func handleFeedback(st *store.Store) http.HandlerFunc {
 	}
 }
 
-// handleListKB 返回知识库案例列表（管理页用）。
+// handleListKB 返回知识库案例列表（管理页用）。按 project 查询参数过滤；
+// 本阶段仍为公开路由（M7.4 下线收口），无参数时不过滤，与通话列表口径一致。
 func handleListKB(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		entries, err := st.ListKB()
+		project := strings.TrimSpace(r.URL.Query().Get("project"))
+		entries, err := st.ListKB(project)
 		if err != nil {
 			log.Printf("查询知识库失败: %v", err)
 			http.Error(w, "查询知识库失败", http.StatusInternalServerError)
@@ -434,9 +448,10 @@ func feedbackTarget(findings []store.FindingRow) (segment string, ruleIDs []stri
 	return segment, ruleIDs
 }
 
-// nextCustomRuleID 生成下一个自定义规则 ID（C-0001 起，顺延）。
-func nextCustomRuleID(st *store.Store) string {
-	rs, err := st.ListCustomRules()
+// nextCustomRuleID 生成该项目下一个自定义规则 ID（C-0001 起，顺延）。
+// 编号按项目独立：不同项目各自从 C-0001 起（主键 (project,id)）。
+func nextCustomRuleID(st *store.Store, project string) string {
+	rs, err := st.ListCustomRules(project)
 	if err != nil {
 		return "C-0001" // 查询失败时退回起始 ID（保存会失败并返回错误）
 	}

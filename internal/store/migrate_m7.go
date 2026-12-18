@@ -9,6 +9,7 @@ import (
 // migrateM7 把单租户库升级为 (project, env) 租户模型：
 //   - 给业务表加租户列（默认 default，旧行自动回填，旧代码不传租户仍可插入）；
 //   - 重建 agents/rtp_hop_streams 主键为租户复合键（同名 agent/hop 跨租户共存）；
+//   - 重建 custom_rules 主键为 (project, id)（规则 ID 按项目独立编号）；
 //   - 去重索引加入租户，避免不同租户的相同报文互相吞掉；
 //   - 建 projects/env_configs 表并补租户维度索引。
 //
@@ -50,6 +51,9 @@ func migrateM7(db *sql.DB) error {
 		return err
 	}
 	if err := rebuildHopStreamsM7(tx); err != nil {
+		return err
+	}
+	if err := rebuildCustomRulesM7(tx); err != nil {
 		return err
 	}
 
@@ -144,6 +148,51 @@ func rebuildAgentsM7(tx *sql.Tx) error {
 	for _, q := range steps {
 		if _, err := tx.Exec(q); err != nil {
 			return fmt.Errorf("重建 agents: %w", err)
+		}
+	}
+	return nil
+}
+
+// rebuildCustomRulesM7 把 custom_rules 主键从 (id) 重建为 (project, id)：
+// 自定义规则 ID 按项目独立编号（不同项目各自从 C-0001 起），同名 ID 跨项目
+// 共存。知识库反馈「写入规则」按通话项目落库，收尾引擎按项目加载。
+func rebuildCustomRulesM7(tx *sql.Tx) error {
+	pk, err := pkColumns(tx, "custom_rules")
+	if err != nil {
+		return fmt.Errorf("读取 custom_rules 主键: %w", err)
+	}
+	if sameCols(pk, []string{"project", "id"}) {
+		return nil
+	}
+	// 列白名单：CREATE TABLE 与 INSERT SELECT 的列必须成对出现；
+	// custom_rules 将来新增列时必须同步加到这两处，否则重建会静默丢列。
+	steps := []string{
+		`CREATE TABLE custom_rules_m7(
+			project TEXT NOT NULL DEFAULT 'default',
+			id TEXT NOT NULL,
+			title TEXT NOT NULL,
+			severity TEXT NOT NULL DEFAULT 'important',
+			confidence REAL NOT NULL DEFAULT 0.8,
+			problem INTEGER NOT NULL DEFAULT 1,
+			rule_ids TEXT NOT NULL DEFAULT '[]',
+			segment TEXT NOT NULL DEFAULT '',
+			sip_code TEXT NOT NULL DEFAULT '',
+			text TEXT NOT NULL,
+			cause TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER,
+			PRIMARY KEY(project, id))`,
+		`INSERT INTO custom_rules_m7(project,id,title,severity,confidence,problem,rule_ids,
+			segment,sip_code,text,cause,enabled,created_at)
+			SELECT COALESCE(NULLIF(project,''),'default'), id, title, severity, confidence,
+				problem, rule_ids, segment, sip_code, text, cause, enabled, created_at
+			FROM custom_rules`,
+		`DROP TABLE custom_rules`,
+		`ALTER TABLE custom_rules_m7 RENAME TO custom_rules`,
+	}
+	for _, q := range steps {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("重建 custom_rules: %w", err)
 		}
 	}
 	return nil
