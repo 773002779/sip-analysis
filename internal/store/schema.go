@@ -218,3 +218,53 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_msgs_dedup_m7
     ON signaling_msgs(project, env, call_id, hop, ts, is_request, method, status, raw)
     WHERE hop IS NOT NULL;
 `
+
+// schemaM72SQL 是管理员认证、会话、审计与运行时设置（M7.2，幂等）。
+const schemaM72SQL = `
+CREATE TABLE IF NOT EXISTS admins (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL,              -- super | project
+    project       TEXT NOT NULL DEFAULT '',   -- 项目管理员绑定项目；super 为空
+    disabled      INTEGER NOT NULL DEFAULT 0,
+    must_change   INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER,
+    last_login_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    admin_id   INTEGER NOT NULL,
+    created_at INTEGER,
+    expires_at INTEGER,
+    ip         TEXT,
+    user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at);
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id   INTEGER,
+    username   TEXT,
+    project    TEXT,
+    action     TEXT,
+    target     TEXT,
+    detail     TEXT,
+    ip         TEXT,
+    created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit(created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_project ON admin_audit(project, created_at);
+CREATE TABLE IF NOT EXISTS settings (
+    scope      TEXT NOT NULL,   -- global | project:<name>
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER,
+    updated_by TEXT,
+    PRIMARY KEY(scope, key)
+);
+`
+
+// indexM72SQL 依赖 admin_audit/settings 表已建。
+const indexM72SQL = `
+CREATE INDEX IF NOT EXISTS idx_admins_project ON admins(project);
+`
