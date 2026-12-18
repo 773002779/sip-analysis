@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -117,5 +118,37 @@ func TestValidatePasswordEqualsUsername(t *testing.T) {
 	}
 	if err := ValidatePassword("admin12345", "admin123456"); err != nil {
 		t.Fatalf("与用户名不同的合法密码被拒: %v", err)
+	}
+}
+
+func TestPasswordHashShapeAndSalt(t *testing.T) {
+	enc, err := HashPassword("correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(enc, "$")
+	salt, err := base64.RawStdEncoding.DecodeString(parts[2])
+	if err != nil || len(salt) != 16 {
+		t.Fatalf("盐应为 16 字节: %d err=%v", len(salt), err)
+	}
+	key, err := base64.RawStdEncoding.DecodeString(parts[3])
+	if err != nil || len(key) != 32 {
+		t.Fatalf("哈希应为 32 字节: %d err=%v", len(key), err)
+	}
+	enc2, err := HashPassword("correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Split(enc2, "$")[2] == parts[2] {
+		t.Fatal("两次哈希的盐应不同")
+	}
+}
+
+func TestValidatePasswordCountsRunes(t *testing.T) {
+	if err := ValidatePassword("admin", strings.Repeat("密", 10)); err != nil {
+		t.Fatalf("10 个汉字应通过（长度按字符计）: %v", err)
+	}
+	if err := ValidatePassword("admin", strings.Repeat("密", 9)); err == nil {
+		t.Fatal("9 个汉字应报错")
 	}
 }
