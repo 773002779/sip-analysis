@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -326,16 +328,99 @@ func TestAdminConfigDefaultsAndValidation(t *testing.T) {
 	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadServer(path); err == nil {
-		t.Fatal("session_hours=0 应报错")
+	if _, err := LoadServer(path); err == nil || !strings.Contains(err.Error(), "session_hours") {
+		t.Fatalf("session_hours=0 应报含 session_hours 的错误，got %v", err)
 	}
 
 	badKey := "db: x.db\nadmin:\n  master_key: \"not-a-key\"\n"
 	if err := os.WriteFile(path, []byte(badKey), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadServer(path); err == nil {
-		t.Fatal("非法 master_key 应在启动时报错")
+	if _, err := LoadServer(path); err == nil || !strings.Contains(err.Error(), "master_key") {
+		t.Fatalf("非法 master_key 应在启动时报含 master_key 的错误，got %v", err)
+	}
+
+	// 合法主密钥不应被启动期校验误杀：64 位 hex 与 32 字节 base64 各加载一次。
+	validKeys := map[string]string{
+		"64 位 hex":     strings.Repeat("ab", 32),
+		"32 字节 base64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x01}, 32)),
+	}
+	for name, key := range validKeys {
+		t.Run("合法 master_key "+name, func(t *testing.T) {
+			body := "db: x.db\nadmin:\n  master_key: \"" + key + "\"\n"
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c, err := LoadServer(path)
+			if err != nil {
+				t.Fatalf("合法 %s master_key 不应被拒: %v", name, err)
+			}
+			if c.Admin.MasterKey != key {
+				t.Fatalf("master_key 原值未保留：got %q", c.Admin.MasterKey)
+			}
+			if c.Admin.SessionHours != 12 {
+				t.Fatalf("未配置 session_hours 时应回落 12，got %d", c.Admin.SessionHours)
+			}
+		})
+	}
+}
+
+// TestParseMasterKey 覆盖 AES-256 主密钥的两种合法编码与边界拒绝：
+// 64 位 hex / 32 字节 base64 成功且长度为 32；空白串、31 字节 base64、
+// 63 位 hex 与非 hex 的 64 字符均报错。
+func TestParseMasterKey(t *testing.T) {
+	hexKey := strings.Repeat("ab", 32) // 64 字符 hex → 32 字节
+	raw := bytes.Repeat([]byte{0xab}, 32)
+	b64Key := base64.StdEncoding.EncodeToString(raw)
+	b64Key31 := base64.StdEncoding.EncodeToString(raw[:31])
+
+	cases := []struct {
+		name    string
+		in      string
+		wantLen int    // 0 表示期望报错
+		wantErr string // wantLen == 0 时要求错误包含的片段
+	}{
+		{"64 位十六进制", hexKey, 32, ""},
+		{"32 字节 base64", b64Key, 32, ""},
+		{"前后空白", "  " + hexKey + "\n\t ", 32, ""},
+		{"31 字节 base64", b64Key31, 0, "非法"},
+		{"63 位十六进制", strings.Repeat("a", 63), 0, "非法"},
+		{"64 字符非 hex", strings.Repeat("z", 64), 0, "非法"},
+		{"空串", "", 0, "为空"},
+		{"纯空白", "   ", 0, "为空"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := ParseMasterKey(tc.in)
+			if tc.wantLen == 0 {
+				if err == nil {
+					t.Fatalf("ParseMasterKey(%q) 应报错，got %d 字节", tc.in, len(b))
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("错误应包含 %q，got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseMasterKey(%q) 应成功: %v", tc.in, err)
+			}
+			if len(b) != tc.wantLen {
+				t.Fatalf("ParseMasterKey(%q) 长度应为 %d，got %d", tc.in, tc.wantLen, len(b))
+			}
+		})
+	}
+
+	// 同一密钥的 hex 与 base64 编码必须解出相同字节。
+	hb, err := ParseMasterKey(hexKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bb, err := ParseMasterKey(b64Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(hb, bb) {
+		t.Fatalf("hex 与 base64 同值应解出相同字节：%x vs %x", hb, bb)
 	}
 }
 
@@ -343,11 +428,21 @@ func TestValidateComponents(t *testing.T) {
 	if err := ValidateComponents([]Component{{Name: "a", Role: RoleEndpoint, IPs: []string{"10.0.0.1"}}}); err != nil {
 		t.Fatalf("合法组件被拒: %v", err)
 	}
-	if err := ValidateComponents([]Component{{Name: "a"}, {Name: "a"}}); err == nil {
-		t.Fatal("重复组件名应报错")
+	if err := ValidateComponents([]Component{{Name: "", Role: RoleEndpoint}}); err == nil ||
+		!strings.Contains(err.Error(), "空 name") {
+		t.Fatalf("空 name 应报含“空 name”的错误，got %v", err)
 	}
-	if err := ValidateComponents([]Component{{Name: "a", IPs: []string{"bad-ip"}}}); err == nil {
-		t.Fatal("非法 IP 应报错")
+	if err := ValidateComponents([]Component{{Name: "a"}, {Name: "a"}}); err == nil ||
+		!strings.Contains(err.Error(), "组件名重复") {
+		t.Fatalf("重复组件名应报含“组件名重复”的错误，got %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "a", Role: "bogus"}}); err == nil ||
+		!strings.Contains(err.Error(), "role 非法") || !strings.Contains(err.Error(), "bogus") {
+		t.Fatalf("非法 role 应报含 role 非法/bogus 的错误，got %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "a", IPs: []string{"bad-ip"}}}); err == nil ||
+		!strings.Contains(err.Error(), "IP 非法") || !strings.Contains(err.Error(), "bad-ip") {
+		t.Fatalf("非法 IP 应报含 IP 非法/bad-ip 的错误，got %v", err)
 	}
 }
 
