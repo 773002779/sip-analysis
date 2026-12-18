@@ -71,6 +71,10 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("PUT /api/admin/settings/ai", adminAuth(o.Admin, handleAdminPutAI(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminPutAIKey(st, o.Admin)))
 		mux.HandleFunc("DELETE /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminDeleteAIKey(st, o.Admin)))
+		// 环境组件清单：项目管理员只能改自己项目的环境（越权 404）；保存/删除后失效清单缓存。
+		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminGetEnvComponents(st, o.ServerConfig.Topology.Components)))
+		mux.HandleFunc("PUT /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminPutEnvComponents(st, o.Admin, o.Inventories)))
+		mux.HandleFunc("DELETE /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminDeleteEnvComponents(st, o.Admin, o.Inventories)))
 	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
