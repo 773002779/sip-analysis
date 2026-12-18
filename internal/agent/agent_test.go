@@ -100,7 +100,8 @@ func TestRunSendsSIPAndStreams(t *testing.T) {
 	}
 	defer ring.Close()
 	sink := &fakeSink{}
-	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", Project: "demo", Env: "lab",
+		BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
 	batchesBefore := counterValue(t, "siptrace_agent_batches_total")
 	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
 		t.Fatal(err)
@@ -116,6 +117,9 @@ func TestRunSendsSIPAndStreams(t *testing.T) {
 		}
 		if b.SentAtMs <= 0 {
 			t.Fatalf("批次 SentAtMs 应为正数，got %d", b.SentAtMs)
+		}
+		if b.Project != "demo" || b.Env != "lab" {
+			t.Fatalf("批次租户应为 demo/lab，got %q/%q", b.Project, b.Env)
 		}
 		sipRecords = append(sipRecords, b.Sip...)
 	}
