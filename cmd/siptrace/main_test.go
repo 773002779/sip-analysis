@@ -62,6 +62,14 @@ func TestLoadStandaloneRequiresSource(t *testing.T) {
 	}
 }
 
+// 无 -config 的单机默认值必须带上租户字段，避免 standalone 采集写出空 project/env。
+func TestDefaultAgentConfigTenantDefaults(t *testing.T) {
+	cfg := defaultAgentConfig()
+	if cfg.Project != "default" || cfg.Env != "default" {
+		t.Fatalf("默认租户应为 default/default，got %q/%q", cfg.Project, cfg.Env)
+	}
+}
+
 // 维护协程启动即执行一次保留清理：短命进程也无需等 24h ticker。
 func TestRunMaintenancePurgesOnStartup(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))

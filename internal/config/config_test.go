@@ -194,32 +194,136 @@ func TestAgentTenantDefaultsAndValidation(t *testing.T) {
 		}
 	}
 
-	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\n")
-	c, err := LoadAgent(path)
+	t.Run("缺省为 default/default", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\n")
+		c, err := LoadAgent(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Project != "default" || c.Env != "default" {
+			t.Fatalf("project/env 默认值应为 default/default，got %q/%q", c.Project, c.Env)
+		}
+	})
+
+	t.Run("显式值生效", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: demo\nenv: lab\n")
+		c, err := LoadAgent(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Project != "demo" || c.Env != "lab" {
+			t.Fatalf("project/env 未生效：%q/%q", c.Project, c.Env)
+		}
+	})
+
+	t.Run("空 project 回落 default", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: \"\"\n")
+		c, err := LoadAgent(path)
+		if err != nil || c.Project != "default" {
+			t.Fatalf("空 project 应回落 default，got %q err=%v", c.Project, err)
+		}
+	})
+
+	t.Run("空 env 回落 default", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: \"\"\n")
+		c, err := LoadAgent(path)
+		if err != nil || c.Env != "default" {
+			t.Fatalf("空 env 应回落 default，got %q err=%v", c.Env, err)
+		}
+	})
+
+	t.Run("非法 project 报中文错误", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: bad/name\n")
+		_, err := LoadAgent(path)
+		if err == nil || !strings.Contains(err.Error(), "project") ||
+			!strings.Contains(err.Error(), "非法字符") || !strings.Contains(err.Error(), "bad/name") {
+			t.Fatalf("非法 project 应报含 project/非法字符/值的错误，got %v", err)
+		}
+	})
+
+	t.Run("非法 env 报中文错误", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: bad/name\n")
+		_, err := LoadAgent(path)
+		if err == nil || !strings.Contains(err.Error(), "env") ||
+			!strings.Contains(err.Error(), "非法字符") || !strings.Contains(err.Error(), "bad/name") {
+			t.Fatalf("非法 env 应报含 env/非法字符/值的错误，got %v", err)
+		}
+	})
+
+	t.Run("长度边界", func(t *testing.T) {
+		// 64 字节是上限：project/env 都应通过。
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: " +
+			strings.Repeat("a", MaxAgentIDLen) + "\nenv: " + strings.Repeat("b", MaxAgentIDLen) + "\n")
+		if _, err := LoadAgent(path); err != nil {
+			t.Fatalf("%d 字节 project/env 应合法: %v", MaxAgentIDLen, err)
+		}
+		// 65 字节应分别报过长，且指明是哪个字段。
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: " +
+			strings.Repeat("a", MaxAgentIDLen+1) + "\n")
+		if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "project") ||
+			!strings.Contains(err.Error(), "过长") {
+			t.Fatalf("超长 project 应报含 project/过长 的错误，got %v", err)
+		}
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: " +
+			strings.Repeat("a", MaxAgentIDLen+1) + "\n")
+		if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "env") ||
+			!strings.Contains(err.Error(), "过长") {
+			t.Fatalf("超长 env 应报含 env/过长 的错误，got %v", err)
+		}
+	})
+
+	t.Run("LoadStandalone 同样校验", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+			want string
+		}{
+			{"非法 project", "agent_id: local\nreplay_pcap: a.pcap\nproject: bad/name\n", "project"},
+			{"非法 env", "agent_id: local\nreplay_pcap: a.pcap\nenv: bad/name\n", "env"},
+			{"超长 env", "agent_id: local\nreplay_pcap: a.pcap\nenv: " +
+				strings.Repeat("a", MaxAgentIDLen+1) + "\n", "env"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				write(tc.body)
+				_, err := LoadStandalone(path)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("LoadStandalone 应拒绝非法 %s，got %v", tc.want, err)
+				}
+			})
+		}
+		// 合法且缺省时同样回落 default/default。
+		write("agent_id: local\nreplay_pcap: a.pcap\n")
+		c, err := LoadStandalone(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Project != "default" || c.Env != "default" {
+			t.Fatalf("LoadStandalone 默认租户应为 default/default，got %q/%q", c.Project, c.Env)
+		}
+	})
+}
+
+// TestDeployAgentConfigsValid 守住部署样例：agents/*.yaml 都必须能通过
+// LoadAgent（KnownFields 下键名拼错会在此暴露），且租户字段落在 default/default。
+func TestDeployAgentConfigsValid(t *testing.T) {
+	paths, err := filepath.Glob("../../deploy/docker/config/agents/*.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Project != "default" || c.Env != "default" {
-		t.Fatalf("project/env 默认值应为 default/default，got %q/%q", c.Project, c.Env)
+	if len(paths) == 0 {
+		t.Skip("未找到部署 agent 样例")
 	}
-
-	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: demo\nenv: lab\n")
-	c, err = LoadAgent(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Project != "demo" || c.Env != "lab" {
-		t.Fatalf("project/env 未生效：%q/%q", c.Project, c.Env)
-	}
-
-	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: bad/name\n")
-	if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "project") {
-		t.Fatalf("非法 project 应报含 project 的中文错误，got %v", err)
-	}
-
-	write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: \"\"\n")
-	c, err = LoadAgent(path)
-	if err != nil || c.Env != "default" {
-		t.Fatalf("空 env 应回落 default，got %q err=%v", c.Env, err)
+	for _, p := range paths {
+		p := p
+		t.Run(filepath.Base(p), func(t *testing.T) {
+			cfg, err := LoadAgent(p)
+			if err != nil {
+				t.Fatalf("部署 agent 配置不合法: %v", err)
+			}
+			if cfg.Project != "default" || cfg.Env != "default" {
+				t.Fatalf("实验室 agent 租户应为 default/default，got %q/%q", cfg.Project, cfg.Env)
+			}
+		})
 	}
 }

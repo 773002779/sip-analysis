@@ -328,6 +328,8 @@ func defaultAgentConfig() config.AgentConfig {
 	host, _ := os.Hostname()
 	return config.AgentConfig{
 		AgentID:           "local",
+		Project:           "default",
+		Env:               "default",
 		Host:              host,
 		MetricsAddr:       ":9100",
 		BPF:               capture.BPFSIPRTP,
