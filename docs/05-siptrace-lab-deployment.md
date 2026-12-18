@@ -356,6 +356,45 @@ Debian 12 的 `libpcap.so.0.8` 依赖 `libdbus-1.so.3`，后者又依赖
 9. **B2BUA 同向启发式要求 host 改写**：若某 B2BUA 保留完全相同的 From/To
    host/port，只会按 Call-ID 各自成组；这是为避免把快速重试误并做的取舍。
 
+## 9.1 多项目/环境（M7.1）
+
+M7 起 agent 配置新增两个租户键，server 单实例按 `(project, env)` 隔离数据：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `project` | `default` | 项目（多租户一级键） |
+| `env` | `default` | 环境（二级键，**一套集群一个环境**） |
+
+- 字符集 `[A-Za-z0-9._-]`、非空、长度 ≤64；非法值在 agent 启动/上报时直接报错。
+- 升级顺序：**先升 agent，再升 server**。旧 agent 上报的批次没有租户字段，
+  server 按 `default/default` 落库；Call-ID 仍按 RFC 3261 全局唯一假设关联。
+- `agents`/`rtp_hop_streams` 主键已改为复合键 `(project, env, ...)`，不同环境
+  同名 `agent_id`（如都叫 `kamailio`）互不覆盖；迁移会自动重建旧库表并回填
+  `default/default`。
+- 组件清单按环境覆盖：`GET/PUT` 管理接口（M7.2 管理台）写入 `env_configs`，
+  server 端 `topology.InventoryProvider` 按 `(project, env)` 缓存；未配置的环境
+  回退到 `server.yaml` 的全局 `topology.components`。
+- 列表页顶部可选「项目/环境」下拉（全部 = 不过滤），选择记在浏览器
+  localStorage；`GET /api/calls?project=...&env=...` 同样可用于脚本筛选。
+- `GET /api/meta/projects` 返回各环境的 agent 在线数、24h 通话数与问题数，
+  供下拉与管理台展示；agent 首次上报时自动登记项目（无需预先建项目）。
+
+### 9.1.1 新增一个环境（集群）
+
+1. 在该集群每台 kamailio/FreeSWITCH/媒体机旁部署 agent，配置里写
+   `project: <项目>`、`env: <环境>`（`agent_id` 用组件名）；
+2. 启动后 agent 自动上报，server 端出现新的 `(project, env)`，`/api/meta/projects`
+   可见；
+3. 若该环境 IP 与全局组件清单不同，在管理台覆盖该环境的 `topology.components`
+   （M7.2 起），否则回退全局清单；
+4. 在列表页选择该环境即可只看本环境通话；不同环境的数据互不影响。
+
+实验室复验（双租户）步骤：另起一个 `project: test / env: stage` 的 agent
+（可用 `replay_pcap` 回放同一份 pcap），确认 `/api/meta/projects` 同时出现
+`default/lab` 与 `test/stage`、`GET /api/calls?project=test&env=stage` 只返回
+回放数据、两套环境的 hop 流计数互不覆盖。**2026-12-18 本机无法连通实验室
+VM（192.168.21.142 关机），该项待 VM 恢复后补跑。**
+
 ## 10. 复现与清理
 
 ```bash
@@ -367,6 +406,8 @@ docker compose -f /opt/siptrace/src/deploy/docker/docker-compose.lab.yml up -d -
 
 # 查看诊断
 curl -s 'http://127.0.0.1:8080/api/calls?limit=20'
+curl -s 'http://127.0.0.1:8080/api/meta/projects'
+curl -s 'http://127.0.0.1:8080/api/calls?project=default&env=lab&limit=20'
 curl -s 'http://127.0.0.1:8080/api/calls/<Call-ID>'
 
 # 清理 siptrace（不动 siplab）

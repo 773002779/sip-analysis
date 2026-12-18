@@ -34,6 +34,9 @@ RTP/RTCP 媒体统计 → 规则诊断 → Web 上屏。面向 kamailio / FreeSW
 
 - 每台 kamailio / FreeSWITCH 旁部署一个 agent，`agent_id` 即该采集点的 **hop 名**；
   同一 Call-ID 在不同机器出现 = 同一对话的不同 hop 观测。
+- **多集群**：agent 配置 `project/env` 标注所属项目与环境（一套集群一个环境，
+  默认 `default/default`），server 单实例接收，数据按 `(project, env)` 隔离；
+  列表页可按项目/环境筛选，组件清单也按环境覆盖（见 [docs/05](docs/05-siptrace-lab-deployment.md) §10）。
 - server 是唯一聚合点：`Call-ID + From/To` 关联对话，媒体腿模型描述
   “1 个对话组 + N 条腿”（B2BUA 场景 caller↔FS、FS↔callee 两条腿）。
 - 跨 hop 的“报文出现/缺失”模式用于段间定位：RTP 在 A 机观测到、B 机没观测到 →
@@ -100,6 +103,8 @@ server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `Final
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `agent_id` | 必填 | 采集点标识，即落库的 hop 名（standalone 缺省 `local`） |
+| `project` | `default` | 所属项目（多租户一级键）；字符集 `[A-Za-z0-9._-]`，长度 ≤64 |
+| `env` | `default` | 所属环境（多租户二级键，一套集群一个环境）；规则同上 |
 | `host` | 机器名 | 主机描述，随上报写入 `agents` 表 |
 | `server_addr` | agent 必填 | server gRPC 地址 `host:port`（standalone 不经过网络，可不填） |
 | `metrics_addr` | `:9100` | 独立 agent 的 Prometheus `/metrics` 监听地址（standalone 不额外监听） |
@@ -154,7 +159,10 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
   Y 相对时间）→ 诊断结论表（含组件段/问题/来源/根因）→ 媒体腿表 → RTP 流表
   （含起止时间）→ 原始信令。
 - API：
-  - `GET /api/calls?limit=50&problem=1`：通话列表（行含 `RootCause/AIStatus`）；
+  - `GET /api/meta/projects`：公开的 `[{project, env, agentsOnline, calls24h, problems24h}]`
+    项目→环境元数据（匿名可达，供列表页下拉；空库返回 `[]`）；
+  - `GET /api/calls?limit=50&problem=1&project=default&env=lab`：通话列表
+    （行含 `RootCause/AIStatus`；`project/env` 省略 = 不过滤，列表页按租户筛选）；
   - `GET /api/calls/{callID}`：`{call, msgs, legs, streams, findings, hops,
     diagSummary, group, analysis, topology, sequence, knowledge, ai, aiEnabled}`，
     `hops` 为信令/腿/流中出现过的 hop 去重升序数组，`topology/sequence` 是
