@@ -512,3 +512,48 @@ func TestAdminAccountsLifecycle(t *testing.T) {
 		t.Fatalf("删除不存在的账号应 404: %d", resp.StatusCode)
 	}
 }
+
+// TestAdminAuditProjectScope 项目管理员的审计查询被强制限定在自己项目：库里
+// 有其它项目的记录、且请求显式传 project=other，也看不到其它项目；超管可按项目过滤。
+func TestAdminAuditProjectScope(t *testing.T) {
+	srv, _, pw := adminServer(t)
+	super := loginAdmin(t, srv, "admin", pw)
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", super,
+		map[string]string{"oldPassword": pw, "newPassword": "super-pass-12"}, true); resp.StatusCode != 200 {
+		t.Fatalf("超管改密失败: %d", resp.StatusCode)
+	}
+	for _, p := range []string{"demo", "other"} { // 两个项目各留一条 admin.create 审计
+		if resp, out := doJSON(t, srv, "POST", "/api/admin/admins", super,
+			map[string]string{"username": "pm-" + p, "project": p, "password": "project-pass-1"}, true); resp.StatusCode != 200 {
+			t.Fatalf("创建 %s 管理员失败: %d %v", p, resp.StatusCode, out)
+		}
+	}
+	pmTok := loginAdmin(t, srv, "pm-demo", "project-pass-1")
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", pmTok,
+		map[string]string{"oldPassword": "project-pass-1", "newPassword": "project-pass-2"}, true); resp.StatusCode != 200 {
+		t.Fatalf("项目管理员改密失败: %d", resp.StatusCode)
+	}
+	resp, out := doJSON(t, srv, "GET", "/api/admin/audit?project=other", pmTok, nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("审计查询失败: %d %v", resp.StatusCode, out)
+	}
+	rows := out["audit"].([]any)
+	if len(rows) == 0 {
+		t.Fatal("项目管理员应至少看到本项目的审计记录")
+	}
+	for _, a := range rows {
+		if p := a.(map[string]any)["project"]; p != "demo" {
+			t.Fatalf("项目管理员只应看到本项目审计，发现 project=%v: %v", p, a)
+		}
+	}
+	resp, out = doJSON(t, srv, "GET", "/api/admin/audit?project=other", super, nil, false)
+	rows = out["audit"].([]any)
+	if resp.StatusCode != 200 || len(rows) == 0 {
+		t.Fatalf("超管按项目过滤应能看到 other 的审计: %d %v", resp.StatusCode, out)
+	}
+	for _, a := range rows {
+		if p := a.(map[string]any)["project"]; p != "other" {
+			t.Fatalf("超管按项目过滤后不应出现其它项目: %v", a)
+		}
+	}
+}
