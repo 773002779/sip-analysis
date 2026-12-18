@@ -37,7 +37,9 @@ const ai = reactive({
 async function load() {
   loading.value = true
   try {
-    calls.value = await listCalls({
+    // 后端列表空集统一返回 []，这里仍兜底一次，避免旧版本接口返回 null 时
+    // 模板取 length 报错。
+    const rows = await listCalls({
       project: project.value,
       env: env.value,
       problem: f.problem || '',
@@ -48,6 +50,7 @@ async function load() {
       until: f.until,
       limit: 200,
     })
+    calls.value = Array.isArray(rows) ? rows : []
     total.value = calls.value.length
   } finally {
     loading.value = false
@@ -93,6 +96,10 @@ onMounted(async () => {
   } catch {
     meta.value = []
   }
+  // localStorage 里的租户可能已下线/改名：回落到「全部」，避免下拉空白
+  // 且把不存在的租户发给后端。
+  if (project.value && !projects.value.includes(project.value)) project.value = ''
+  if (env.value && !envs.value.includes(env.value)) env.value = ''
   await load()
 })
 // 记住租户选择，刷新后仍停留在同一项目/环境。

@@ -771,21 +771,72 @@ func TestMetaProjects(t *testing.T) {
 	}
 }
 
-// TestMetaProjectsEmptyIsArray 空库（无已登记 agent）时应返回 []，而不是 null，
-// 与仓库其他列表 API 口径一致。
+// TestMetaProjectsEmptyIsArray 真正空库（无 agent/无通话）应返回 []，而不是
+// null，与列表类 API 空集口径一致。
 func TestMetaProjectsEmptyIsArray(t *testing.T) {
-	srv := httptest.NewServer(setup(t))
+	st, err := store.Open(filepath.Join(t.TempDir(), "empty.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	srv := httptest.NewServer(New(st))
 	defer srv.Close()
 	resp, err := http.Get(srv.URL + "/api/meta/projects")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if body := strings.TrimSpace(string(b)); body != "[]" {
 		t.Fatalf("空库响应体应为 []，实际为 %q", body)
+	}
+}
+
+// TestListCallsEmptyIsArray 租户筛选无命中时应返回 []，而不是 null：前端
+// 直接取 length/遍历，null 会抛 TypeError。
+func TestListCallsEmptyIsArray(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls?project=no-such&env=no-such")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := strings.TrimSpace(string(b)); body != "[]" {
+		t.Fatalf("无命中响应体应为 []，实际为 %q", body)
+	}
+}
+
+// TestListKBEmptyIsArray 空知识库应返回 []，而不是 null（管理页按数组渲染）。
+func TestListKBEmptyIsArray(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/kb?project=no-such")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := strings.TrimSpace(string(b)); body != "[]" {
+		t.Fatalf("空知识库响应体应为 []，实际为 %q", body)
 	}
 }

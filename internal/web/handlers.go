@@ -34,7 +34,7 @@ func handleMetaProjects(st *store.Store) http.HandlerFunc {
 			return
 		}
 		// 空库时 ListProjectEnvs 返回 nil，JSON 会编码成 null；统一成 []，
-		// 与仓库其他列表 API 口径一致，前端可直接按数组处理。
+		// 前端可直接按数组处理（列表类 API 空集一律返回 []）。
 		if rows == nil {
 			rows = []store.ProjectEnv{}
 		}
@@ -75,6 +75,11 @@ func handleListCalls(st *store.Store) http.HandlerFunc {
 			log.Printf("查询通话列表失败: %v", err)
 			http.Error(w, "查询通话列表失败", http.StatusInternalServerError)
 			return
+		}
+		// 无命中时 ListCalls 返回 nil（JSON null）；统一成 []，前端可直接
+		// 取 length/遍历，租户筛选空集是常规路径。
+		if calls == nil {
+			calls = []store.CallRow{}
 		}
 		writeJSON(w, calls)
 	}
@@ -434,6 +439,9 @@ func handleListKB(st *store.Store) http.HandlerFunc {
 			log.Printf("查询知识库失败: %v", err)
 			http.Error(w, "查询知识库失败", http.StatusInternalServerError)
 			return
+		}
+		if entries == nil {
+			entries = []store.KBEntry{}
 		}
 		writeJSON(w, entries)
 	}
