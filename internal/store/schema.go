@@ -83,9 +83,13 @@ CREATE INDEX IF NOT EXISTS idx_msgs_hop_ts ON signaling_msgs(hop, ts);
 CREATE INDEX IF NOT EXISTS idx_hop_streams_last ON rtp_hop_streams(last_ts);
 `
 
-// indexM3SQL 依赖 migrateM3 加出的 hop 列，必须在 ALTER 之后执行。
-// 部分唯一索引（WHERE hop IS NOT NULL）保证 M2 旧行（hop NULL）互不冲突，
-// 同时让 agent 重试/重发的完全相同报文被 INSERT OR IGNORE 静默去重。
+// indexM3SQL 是 M3 时代的旧去重索引（部分唯一索引：WHERE hop IS NOT NULL，
+// 保证 M2 旧行 hop NULL 互不冲突，同时让 agent 重试/重发的完全相同报文被
+// INSERT OR IGNORE 静默去重）。
+//
+// M7 起该索引不含租户列，会误伤「不同租户的相同报文」，Open 不再执行本 SQL；
+// 现行去重由 indexM7SQL 的 idx_msgs_dedup_m7 承担（migrateM7 负责删除旧索引）。
+// 常量保留给迁移测试构造 M3–M6 旧库形态。
 const indexM3SQL = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_msgs_dedup
     ON signaling_msgs(call_id, hop, ts, is_request, method, status, raw)
@@ -176,4 +180,41 @@ CREATE TABLE IF NOT EXISTS custom_rules (
     enabled    INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER
 );
+`
+
+// schemaM7SQL 是租户登记与按环境组件清单（幂等）。
+// projects 是多项目登记表；env_configs 按 (project, env) 存该环境的组件
+// 清单 JSON（管理台/拓扑按租户读取，与 agent 上报的租户对齐）。
+const schemaM7SQL = `
+CREATE TABLE IF NOT EXISTS projects (
+    name         TEXT PRIMARY KEY,
+    display_name TEXT,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER
+);
+CREATE TABLE IF NOT EXISTS env_configs (
+    project     TEXT NOT NULL,
+    env         TEXT NOT NULL,
+    components_json TEXT NOT NULL,
+    updated_at  INTEGER,
+    updated_by  TEXT,
+    PRIMARY KEY(project, env)
+);
+`
+
+// indexM7SQL 依赖 migrateM7 加出的租户列、重建后的复合主键，必须在
+// migrateM7 之后执行。
+//   - idx_hop_streams_last：重建 rtp_hop_streams 主键会连带删除旧索引，
+//     保留清理按 last_ts 裁剪依赖它，必须重建；
+//   - idx_msgs_dedup_m7：去重键加入 (project, env)，不同租户的相同报文
+//     各存一份、同租户完全重复仍被 INSERT OR IGNORE 吞掉。
+const indexM7SQL = `
+CREATE INDEX IF NOT EXISTS idx_calls_project_env ON calls(project, env, started_at);
+CREATE INDEX IF NOT EXISTS idx_msgs_project_env_call ON signaling_msgs(project, env, call_id, ts);
+CREATE INDEX IF NOT EXISTS idx_kb_project_fp ON kb_entries(project, fingerprint);
+CREATE INDEX IF NOT EXISTS idx_rules_project ON custom_rules(project);
+CREATE INDEX IF NOT EXISTS idx_hop_streams_last ON rtp_hop_streams(last_ts);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_msgs_dedup_m7
+    ON signaling_msgs(project, env, call_id, hop, ts, is_request, method, status, raw)
+    WHERE hop IS NOT NULL;
 `

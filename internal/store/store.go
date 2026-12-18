@@ -108,10 +108,8 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schemaM3SQL); err != nil {
 		return nil, fmt.Errorf("建表M3: %w", err)
 	}
-	// 去重索引引用 hop 列，必须在 migrateM3 之后建；旧 M2 行 hop 为 NULL，不参与索引。
-	if _, err := db.Exec(indexM3SQL); err != nil {
-		return nil, fmt.Errorf("建M3索引: %w", err)
-	}
+	// 去重索引不再按 M3 的 (call_id,hop,...) 建：M7 迁移会改成带租户键的
+	// idx_msgs_dedup_m7（见 migrateM7），旧索引留给迁移负责删除。
 	for _, m := range migrateM4 {
 		if _, err := db.Exec(m); err != nil {
 			// 幂等：列已存在时报 duplicate column，忽略后继续。
@@ -142,6 +140,11 @@ func Open(path string) (*Store, error) {
 	}
 	if _, err := db.Exec(schemaKBSQL); err != nil {
 		return nil, fmt.Errorf("建表KB: %w", err)
+	}
+	// M7 租户迁移必须在 schemaKBSQL 之后：kb_entries/custom_rules 已存在，
+	// 才能给它们加 project 列并建租户维度索引。
+	if err := migrateM7(db); err != nil {
+		return nil, fmt.Errorf("迁移M7: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -847,7 +850,8 @@ type AgentRow struct {
 	LastSeen      int64
 }
 
-// UpsertHopStreams 按 (hop,src_ip,src_port,dst_ip,dst_port,ssrc) 累加：
+// UpsertHopStreams 按 (hop,src_ip,src_port,dst_ip,dst_port,ssrc) 累加（暂以
+// default 租户写入，租户化签名由 Task 4 提供）：
 // 包/丢包/乱序相加，max_jitter 取最大，avg_jitter 按包数加权平均，
 // first_ts 取最早非零，last_ts 取最大。
 func (s *Store) UpsertHopStreams(hop string, rows []HopStreamRow) error {
@@ -859,9 +863,9 @@ func (s *Store) UpsertHopStreams(hop string, rows []HopStreamRow) error {
 		return err
 	}
 	defer tx.Rollback()
-	const q = `INSERT INTO rtp_hop_streams(hop,src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
+	const q = `INSERT INTO rtp_hop_streams(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts)
+VALUES('default','default',?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
  packets=packets+excluded.packets,
  lost=lost+excluded.lost,
  reordered=reordered+excluded.reordered,
@@ -905,16 +909,20 @@ func (s *Store) ListHopStreams(hop string) ([]HopStreamRow, error) {
 }
 
 // UpsertAgent 登记/更新 agent（host 与 last_seen 均覆盖）。
+// M7 迁移后主键是 (project, env, agent_id)；本函数暂以 default 租户写入，
+// 保持旧调用方语义（租户化签名由 Task 4 提供）。
 func (s *Store) UpsertAgent(agentID, host string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(agent_id,host,last_seen) VALUES(?,?,?)
-ON CONFLICT(agent_id) DO UPDATE SET host=excluded.host, last_seen=excluded.last_seen`, agentID, host, now)
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen)
+VALUES('default','default',?,?,?)
+ON CONFLICT(project,env,agent_id) DO UPDATE SET host=excluded.host, last_seen=excluded.last_seen`, agentID, host, now)
 	return err
 }
 
 // TouchAgent 只刷新 last_seen，不清空已登记的 host。
 func (s *Store) TouchAgent(agentID string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(agent_id,host,last_seen) VALUES(?,?,?)
-ON CONFLICT(agent_id) DO UPDATE SET last_seen=excluded.last_seen`, agentID, "", now)
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen)
+VALUES('default','default',?,'',?)
+ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen`, agentID, now)
 	return err
 }
 
