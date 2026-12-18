@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -70,6 +71,11 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 	}
 	if err := config.ValidateTenantName("env", env); err != nil {
 		return err
+	}
+	// agent 上报自动登记项目（幂等，管理台未预先建项也能出现在元数据里）；
+	// 失败只打日志不阻断上报——登记失败不影响本批数据落库。
+	if err := r.st.EnsureProject(project, now.UnixMilli()); err != nil {
+		log.Printf("登记项目 %s 失败: %v", project, err)
 	}
 	// 用新切片而非 sip[:0] 原地复用：避免改写调用方底层数组（后续任务/重试
 	// 可能复用同一批次切片），Hop/租户覆盖只发生在副本上。

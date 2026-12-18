@@ -31,6 +31,7 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		o = opts[0]
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/meta/projects", handleMetaProjects(st))
 	mux.HandleFunc("GET /api/calls", handleListCalls(st))
 	mux.HandleFunc("GET /api/calls/{callID}", handleCallDetail(st, o))
 	mux.HandleFunc("POST /api/calls/{callID}/analyze", handleAnalyze(st, o))

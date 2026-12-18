@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"siptrace/internal/config"
 	"siptrace/internal/store"
@@ -742,4 +743,29 @@ func containsStr(xs []string, v string) bool {
 		}
 	}
 	return false
+}
+
+// TestMetaProjects 验证公开元数据端点：以已登记 agent 为准列出项目→环境，
+// 附在线数（2 分钟阈值）与 24h 通话/问题计数。
+func TestMetaProjects(t *testing.T) {
+	now := time.Now().UnixMilli()
+	h := setupWith(t, func(st *store.Store) {
+		st.EnsureProject("demo", now)
+		st.UpsertAgent("demo", "lab", "kamailio", "h", now)
+		st.UpsertCall(store.CallRow{CallID: "d1", From: "1", To: "2", State: "ended",
+			StartedAt: now, Project: "demo", Env: "lab", HasProblem: true})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/meta/projects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got []store.ProjectEnv
+	json.NewDecoder(resp.Body).Decode(&got)
+	if len(got) != 1 || got[0].Project != "demo" || got[0].Env != "lab" ||
+		got[0].AgentsOnline != 1 || got[0].Calls24h != 1 || got[0].Problems24h != 1 {
+		t.Fatalf("项目元数据错误: %+v", got)
+	}
 }

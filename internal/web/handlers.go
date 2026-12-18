@@ -23,6 +23,20 @@ func writeJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// handleMetaProjects 返回公开的项目→环境元数据（匿名可达）：登录页/筛选
+// 下拉用它列出可选租户。以已登记 agent 为准聚合，查询失败才 500。
+func handleMetaProjects(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rows, err := st.ListProjectEnvs()
+		if err != nil {
+			log.Printf("查询项目元数据失败: %v", err)
+			http.Error(w, "查询项目元数据失败", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, rows)
+	}
+}
+
 func handleListCalls(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
