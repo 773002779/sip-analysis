@@ -49,6 +49,15 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("POST /api/admin/logout", adminAuth(o.Admin, handleAdminLogout(o.Admin)))
 		mux.HandleFunc("GET /api/admin/me", adminAuth(o.Admin, handleAdminMe(o.Admin)))
 		mux.HandleFunc("POST /api/admin/password", adminAuth(o.Admin, handleAdminPassword(o.Admin)))
+		// 账号管理 / 项目列表仅超级管理员（项目管理员 404）；审计项目管理员只能看自己项目。
+		mux.HandleFunc("GET /api/admin/admins", adminAuth(o.Admin, handleAdminListAdmins(o.Admin)))
+		mux.HandleFunc("POST /api/admin/admins", adminAuth(o.Admin, handleAdminCreateAdmin(o.Admin)))
+		mux.HandleFunc("POST /api/admin/admins/{id}/reset-password", adminAuth(o.Admin, handleAdminResetPassword(o.Admin)))
+		mux.HandleFunc("POST /api/admin/admins/{id}/disable", adminAuth(o.Admin, handleAdminSetDisabled(o.Admin, true)))
+		mux.HandleFunc("POST /api/admin/admins/{id}/enable", adminAuth(o.Admin, handleAdminSetDisabled(o.Admin, false)))
+		mux.HandleFunc("DELETE /api/admin/admins/{id}", adminAuth(o.Admin, handleAdminDeleteAdmin(o.Admin)))
+		mux.HandleFunc("GET /api/admin/projects", adminAuth(o.Admin, handleAdminProjects(st)))
+		mux.HandleFunc("GET /api/admin/audit", adminAuth(o.Admin, handleAdminAudit(st)))
 	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))

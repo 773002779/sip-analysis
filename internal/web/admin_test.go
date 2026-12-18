@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -313,5 +314,201 @@ func TestAdminLoginRateLimitedAndBadPassword(t *testing.T) {
 	if resp, out := doJSON(t, srv2, "POST", "/api/admin/password", tok,
 		map[string]string{"oldPassword": "not-the-password", "newPassword": "new-password-1"}, true); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("原密码错误应 400: %d %v", resp.StatusCode, out)
+	}
+}
+
+func TestAdminAccountsAPI(t *testing.T) {
+	srv, svc, pw := adminServer(t)
+	super := loginAdmin(t, srv, "admin", pw)
+	// 改密解除 must_change。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", super,
+		map[string]string{"oldPassword": pw, "newPassword": "super-pass-12"}, true); resp.StatusCode != 200 {
+		t.Fatalf("超管改密失败: %d", resp.StatusCode)
+	}
+	resp, out := doJSON(t, srv, "POST", "/api/admin/admins", super,
+		map[string]string{"username": "pm", "project": "demo", "password": "project-pass-1"}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("创建项目管理员失败: %d %v", resp.StatusCode, out)
+	}
+	pmTok := loginAdmin(t, srv, "pm", "project-pass-1")
+	// 新建账号 must_change=1：改密前中间件一律 403（见 TestAdminAuthGate），先改密再验权限。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", pmTok,
+		map[string]string{"oldPassword": "project-pass-1", "newPassword": "project-pass-21"}, true); resp.StatusCode != 200 {
+		t.Fatalf("项目管理员改密失败: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, srv, "GET", "/api/admin/admins", pmTok, nil, false)
+	if resp.StatusCode != 404 {
+		t.Fatalf("项目管理员不应访问账号列表: %d", resp.StatusCode)
+	}
+	resp, out = doJSON(t, srv, "GET", "/api/admin/projects", super, nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("项目列表失败: %d %v", resp.StatusCode, out)
+	}
+	id := int64(outAdmins(t, srv, super)[1]["id"].(float64))
+	resp, _ = doJSON(t, srv, "POST", "/api/admin/admins/"+itoa(id)+"/disable", super, nil, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("停用失败: %d", resp.StatusCode)
+	}
+	if _, ok, _ := svc.Session(pmTok, time.Now()); ok {
+		t.Fatal("停用后会话应失效")
+	}
+}
+
+func outAdmins(t *testing.T, srv *httptest.Server, token string) []map[string]any {
+	t.Helper()
+	resp, err := http.NewRequest("GET", srv.URL+"/api/admin/admins", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.AddCookie(&http.Cookie{Name: "siptrace_admin", Value: token})
+	r, err := http.DefaultClient.Do(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	var out struct {
+		Admins []map[string]any `json:"admins"`
+	}
+	json.NewDecoder(r.Body).Decode(&out)
+	return out.Admins
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// TestAdminAccountsPermissionMatrix 匿名 401；项目管理员访问超管接口 404；
+// 超管不能删除超管（400，带中文说明）；停用不存在的账号 404。
+func TestAdminAccountsPermissionMatrix(t *testing.T) {
+	srv, _, pw := adminServer(t)
+	if resp, _ := doJSON(t, srv, "GET", "/api/admin/projects", "", nil, false); resp.StatusCode != 401 {
+		t.Fatalf("未登录应 401: %d", resp.StatusCode)
+	}
+	super := loginAdmin(t, srv, "admin", pw)
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", super,
+		map[string]string{"oldPassword": pw, "newPassword": "super-pass-12"}, true); resp.StatusCode != 200 {
+		t.Fatalf("超管改密失败: %d", resp.StatusCode)
+	}
+	if resp, out := doJSON(t, srv, "POST", "/api/admin/admins", super,
+		map[string]string{"username": "pm", "project": "demo", "password": "project-pass-1"}, true); resp.StatusCode != 200 {
+		t.Fatalf("创建项目管理员失败: %d %v", resp.StatusCode, out)
+	}
+	pmTok := loginAdmin(t, srv, "pm", "project-pass-1")
+	// 新建账号 must_change=1：改密前中间件一律 403（见 TestAdminAuthGate），先改密再验权限。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", pmTok,
+		map[string]string{"oldPassword": "project-pass-1", "newPassword": "project-pass-21"}, true); resp.StatusCode != 200 {
+		t.Fatalf("项目管理员改密失败: %d", resp.StatusCode)
+	}
+	// 审计接口对项目管理员开放（仅限自己项目），在用例末尾单独验证，不在此 404 矩阵内。
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/admin/admins"},
+		{"GET", "/api/admin/projects"},
+		{"DELETE", "/api/admin/admins/1"},
+	} {
+		if resp, _ := doJSON(t, srv, tc.method, tc.path, pmTok, nil, true); resp.StatusCode != 404 {
+			t.Fatalf("项目管理员 %s %s 应 404: %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+	superID := int64(outAdmins(t, srv, super)[0]["id"].(float64))
+	resp, out := doJSON(t, srv, "DELETE", "/api/admin/admins/"+itoa(superID), super, nil, true)
+	if resp.StatusCode != 400 || !strings.Contains(out["error"].(string), "超级管理员") {
+		t.Fatalf("不能删除超级管理员: %d %v", resp.StatusCode, out)
+	}
+	resp, _ = doJSON(t, srv, "POST", "/api/admin/admins/9999/disable", super, nil, true)
+	if resp.StatusCode != 404 {
+		t.Fatalf("停用不存在的账号应 404: %d", resp.StatusCode)
+	}
+	// 审计：项目管理员只看到自己项目的记录。
+	if resp, out := doJSON(t, srv, "GET", "/api/admin/audit?project=other", pmTok, nil, false); resp.StatusCode != 200 {
+		t.Fatalf("审计查询失败: %d %v", resp.StatusCode, out)
+	} else {
+		for _, a := range out["audit"].([]any) {
+			if p := a.(map[string]any)["project"]; p != "" && p != "demo" {
+				t.Fatalf("项目管理员不应看到其它项目审计: %v", a)
+			}
+		}
+	}
+}
+
+// TestAdminAccountsLifecycle 覆盖上面两个用例未触达的分支：重置密码（返回新密码、旧会话失效、
+// 重新 must_change、目标不存在 404、路径 id 非法 404）、停用最后一个超级管理员 400、
+// 启停对会话与登录的影响、删除项目管理员。
+func TestAdminAccountsLifecycle(t *testing.T) {
+	srv, svc, pw := adminServer(t)
+	super := loginAdmin(t, srv, "admin", pw)
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/password", super,
+		map[string]string{"oldPassword": pw, "newPassword": "super-pass-12"}, true); resp.StatusCode != 200 {
+		t.Fatalf("超管改密失败: %d", resp.StatusCode)
+	}
+	if resp, out := doJSON(t, srv, "POST", "/api/admin/admins", super,
+		map[string]string{"username": "pm", "project": "demo", "password": "project-pass-1"}, true); resp.StatusCode != 200 {
+		t.Fatalf("创建项目管理员失败: %d %v", resp.StatusCode, out)
+	}
+	pmID := int64(outAdmins(t, srv, super)[1]["id"].(float64))
+	pmTok := loginAdmin(t, srv, "pm", "project-pass-1")
+
+	// 重置密码：返回新密码，旧会话失效，新密码可登录且重新要求改密。
+	resp, out := doJSON(t, srv, "POST", "/api/admin/admins/"+itoa(pmID)+"/reset-password", super, nil, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("重置密码失败: %d %v", resp.StatusCode, out)
+	}
+	newPw, _ := out["password"].(string)
+	if len(newPw) < 10 {
+		t.Fatalf("重置密码应返回新密码: %v", out)
+	}
+	if _, ok, _ := svc.Session(pmTok, time.Now()); ok {
+		t.Fatal("重置密码后旧会话应失效")
+	}
+	pmTok = loginAdmin(t, srv, "pm", newPw)
+	if resp, out := doJSON(t, srv, "GET", "/api/admin/me", pmTok, nil, false); resp.StatusCode != 200 || out["mustChange"] != true {
+		t.Fatalf("重置密码后应重新要求改密: %d %v", resp.StatusCode, out)
+	}
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/admins/9999/reset-password", super, nil, true); resp.StatusCode != 404 {
+		t.Fatalf("重置不存在的账号应 404: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/admins/abc/disable", super, nil, true); resp.StatusCode != 404 {
+		t.Fatalf("路径 id 非法应 404: %d", resp.StatusCode)
+	}
+
+	// 最后一个超级管理员不能停用：400 + 中文说明。
+	superID := int64(outAdmins(t, srv, super)[0]["id"].(float64))
+	if resp, out := doJSON(t, srv, "POST", "/api/admin/admins/"+itoa(superID)+"/disable", super, nil, true); resp.StatusCode != 400 ||
+		!strings.Contains(out["error"].(string), "最后一个超级管理员") {
+		t.Fatalf("不能停用最后一个超级管理员: %d %v", resp.StatusCode, out)
+	}
+
+	// 停用：会话失效、登录被拒；启用后恢复。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/admins/"+itoa(pmID)+"/disable", super, nil, true); resp.StatusCode != 200 {
+		t.Fatalf("停用失败: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "GET", "/api/admin/me", pmTok, nil, false); resp.StatusCode != 401 {
+		t.Fatalf("停用后会话应失效: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/login", "",
+		map[string]string{"username": "pm", "password": newPw}, false); resp.StatusCode != 401 {
+		t.Fatalf("停用账号不应登录: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/admins/"+itoa(pmID)+"/enable", super, nil, true); resp.StatusCode != 200 {
+		t.Fatalf("启用失败: %d", resp.StatusCode)
+	}
+	if outAdmins(t, srv, super)[1]["disabled"] != false {
+		t.Fatal("启用后 disabled 应为 false")
+	}
+	pmTok = loginAdmin(t, srv, "pm", newPw)
+
+	// 删除：会话失效、账号消失、不能再登录；重复删除 404。
+	if resp, _ := doJSON(t, srv, "DELETE", "/api/admin/admins/"+itoa(pmID), super, nil, true); resp.StatusCode != 200 {
+		t.Fatalf("删除失败: %d", resp.StatusCode)
+	}
+	if _, ok, _ := svc.Session(pmTok, time.Now()); ok {
+		t.Fatal("删除后会话应失效")
+	}
+	if n := len(outAdmins(t, srv, super)); n != 1 {
+		t.Fatalf("删除后应只剩 1 个账号，got %d", n)
+	}
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/login", "",
+		map[string]string{"username": "pm", "password": newPw}, false); resp.StatusCode != 401 {
+		t.Fatalf("已删除账号不应登录: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "DELETE", "/api/admin/admins/"+itoa(pmID), super, nil, true); resp.StatusCode != 404 {
+		t.Fatalf("删除不存在的账号应 404: %d", resp.StatusCode)
 	}
 }

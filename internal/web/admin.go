@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -154,5 +155,184 @@ func handleAdminPassword(svc *auth.Service) http.HandlerFunc {
 			return
 		}
 		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+// requireSuper 返回项目管理员不可见的 404（不泄露接口存在性）。
+func requireSuper(w http.ResponseWriter, r *http.Request) (store.AdminRow, bool) {
+	a, ok := adminFrom(r)
+	if !ok || a.Role != "super" {
+		adminErr(w, http.StatusNotFound, "not_found")
+		return store.AdminRow{}, false
+	}
+	return a, true
+}
+
+func handleAdminListAdmins(svc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := requireSuper(w, r); !ok {
+			return
+		}
+		rows, err := svc.ListAdmins()
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "查询账号失败")
+			return
+		}
+		out := make([]map[string]any, 0, len(rows))
+		for _, a := range rows {
+			out = append(out, map[string]any{"id": a.ID, "username": a.Username,
+				"role": a.Role, "project": a.Project, "disabled": a.Disabled,
+				"mustChange": a.MustChange, "lastLoginAt": a.LastLoginAt})
+		}
+		adminJSON(w, http.StatusOK, map[string]any{"admins": out})
+	}
+}
+
+func handleAdminCreateAdmin(svc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := requireSuper(w, r)
+		if !ok {
+			return
+		}
+		var body struct {
+			Username string `json:"username"`
+			Project  string `json:"project"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			adminErr(w, http.StatusBadRequest, "请求体非法")
+			return
+		}
+		a, err := svc.CreateAdmin(actor, strings.TrimSpace(body.Username),
+			strings.TrimSpace(body.Project), body.Password, clientIP(r), time.Now())
+		if err != nil {
+			adminErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		adminJSON(w, http.StatusOK, map[string]any{"id": a.ID, "username": a.Username,
+			"project": a.Project})
+	}
+}
+
+func adminIDFromPath(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
+// adminOpErr 是账号写操作（重置密码/启停/删除）的统一错误映射：目标不存在 → 404；
+// 业务拒绝（越权、不能删除超级管理员、最后一个超级管理员）→ 400 + 中文说明；其余 → 500。
+func adminOpErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, auth.ErrNotFound):
+		adminErr(w, http.StatusNotFound, "not_found")
+	case errors.Is(err, auth.ErrForbidden), errors.Is(err, auth.ErrLastSuper):
+		adminErr(w, http.StatusBadRequest, err.Error())
+	default:
+		adminErr(w, http.StatusInternalServerError, "操作失败")
+	}
+}
+
+func handleAdminResetPassword(svc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := requireSuper(w, r)
+		if !ok {
+			return
+		}
+		id, ok := adminIDFromPath(r)
+		if !ok {
+			adminErr(w, http.StatusNotFound, "not_found")
+			return
+		}
+		pw, err := svc.ResetPassword(actor, id, clientIP(r), time.Now())
+		if err != nil {
+			adminOpErr(w, err)
+			return
+		}
+		adminJSON(w, http.StatusOK, map[string]string{"password": pw})
+	}
+}
+
+func handleAdminSetDisabled(svc *auth.Service, disabled bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := requireSuper(w, r)
+		if !ok {
+			return
+		}
+		id, ok := adminIDFromPath(r)
+		if !ok {
+			adminErr(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if err := svc.SetDisabled(actor, id, disabled, clientIP(r), time.Now()); err != nil {
+			adminOpErr(w, err)
+			return
+		}
+		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+func handleAdminDeleteAdmin(svc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := requireSuper(w, r)
+		if !ok {
+			return
+		}
+		id, ok := adminIDFromPath(r)
+		if !ok {
+			adminErr(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if err := svc.DeleteAdmin(actor, id, clientIP(r), time.Now()); err != nil {
+			adminOpErr(w, err)
+			return
+		}
+		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+func handleAdminProjects(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := requireSuper(w, r); !ok {
+			return
+		}
+		rows, err := st.ListProjects()
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "查询项目失败")
+			return
+		}
+		out := make([]map[string]any, 0, len(rows))
+		for _, p := range rows {
+			out = append(out, map[string]any{"name": p.Name, "displayName": p.DisplayName,
+				"enabled": p.Enabled, "createdAt": p.CreatedAt})
+		}
+		adminJSON(w, http.StatusOK, map[string]any{"projects": out})
+	}
+}
+
+func handleAdminAudit(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, ok := adminFrom(r)
+		if !ok {
+			adminErr(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		project := strings.TrimSpace(r.URL.Query().Get("project"))
+		if a.Role != "super" {
+			project = a.Project
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		rows, err := st.ListAudit(project, limit)
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "查询审计失败")
+			return
+		}
+		// store.AuditRow 无 JSON tag；此处输出 camelCase 键，与其它管理接口一致（空列表为 []）。
+		out := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, map[string]any{"id": row.ID, "adminId": row.AdminID, "username": row.Username,
+				"project": row.Project, "action": row.Action, "target": row.Target, "detail": row.Detail,
+				"ip": row.IP, "createdAt": row.CreatedAt})
+		}
+		adminJSON(w, http.StatusOK, map[string]any{"audit": out})
 	}
 }
