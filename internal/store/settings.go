@@ -1,11 +1,14 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"errors"
+)
 
 func (s *Store) GetSetting(scope, key string) (string, bool, error) {
 	var v string
 	err := s.db.QueryRow("SELECT value FROM settings WHERE scope=? AND key=?", scope, key).Scan(&v)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	return v, err == nil, err
@@ -23,7 +26,7 @@ func (s *Store) DeleteSetting(scope, key string) error {
 	return err
 }
 
-// ProjectRow 是管理台的项目视图（含环境数）。
+// ProjectRow 是管理台的项目视图。
 type ProjectRow struct {
 	Name        string
 	DisplayName string

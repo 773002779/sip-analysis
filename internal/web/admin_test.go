@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,27 +11,12 @@ import (
 
 	"siptrace/internal/auth"
 	"siptrace/internal/config"
-	"siptrace/internal/store"
 )
 
+// adminServer 建默认配置（会话 12 小时、未配置主密钥）的管理台测试服务。
 func adminServer(t *testing.T) (*httptest.Server, *auth.Service, string) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "admin.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	svc, err := auth.NewService(st, config.AdminConfig{SessionHours: 12})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pw, _, err := svc.Bootstrap(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(New(st, Options{Admin: svc}))
-	t.Cleanup(srv.Close)
-	return srv, svc, pw
+	return adminServerWithConfig(t, config.ServerConfig{Admin: config.AdminConfig{SessionHours: 12}})
 }
 
 func doJSON(t *testing.T, srv *httptest.Server, method, path, token string, body any, csrf bool) (*http.Response, map[string]any) {
@@ -554,6 +538,24 @@ func TestAdminAuditProjectScope(t *testing.T) {
 	for _, a := range rows {
 		if p := a.(map[string]any)["project"]; p != "other" {
 			t.Fatalf("超管按项目过滤后不应出现其它项目: %v", a)
+		}
+	}
+}
+
+// TestAdminCreateAdminBodyLimit 创建账号的请求体上限 1MB：请求体本身合法、只是多了一个
+// 超长字段（没有上限时会 200），超限 400 且不建号。
+func TestAdminCreateAdminBodyLimit(t *testing.T) {
+	srv, _, pw := adminServer(t)
+	super := superLogin(t, srv, pw)
+	code, _ := doRaw(t, srv, "POST", "/api/admin/admins", super,
+		map[string]string{"username": "pm", "project": "demo", "password": "project-pass-1",
+			"pad": strings.Repeat("a", (1<<20)+16)}, true)
+	if code != 400 {
+		t.Fatalf("超过 1MB 的建号请求体应 400，got %d", code)
+	}
+	for _, a := range outAdmins(t, srv, super) {
+		if a["username"] == "pm" {
+			t.Fatal("超限请求不得建号")
 		}
 	}
 }

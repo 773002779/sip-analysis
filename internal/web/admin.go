@@ -194,6 +194,7 @@ func handleAdminCreateAdmin(svc *auth.Service) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var body struct {
 			Username string `json:"username"`
 			Project  string `json:"project"`

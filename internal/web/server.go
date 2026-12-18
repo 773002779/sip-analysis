@@ -24,6 +24,12 @@ type Options struct {
 	AIEnabled   bool
 	Analyze     func(callID, symptom string) error // nil = AI 未启用
 	Admin       *auth.Service                      // nil = 不注册管理认证路由
+	// ServerConfig 是运行时设置的 YAML 默认值（保留天数、AI 配置）。未传入时
+	// 管理接口读到的保留天数为 0、AI 为空配置，调用方应传入已加载的配置。
+	ServerConfig config.ServerConfig
+	// RetentionChanged 在管理台保存保留天数成功后调用，用于立即触发一次按项目
+	// 清理；nil = 不回调。
+	RetentionChanged func()
 }
 
 // New 构建 HTTP 服务（M2: 叠加 /metrics；M4: 详情拓扑/根因/AI）。
@@ -58,6 +64,13 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("DELETE /api/admin/admins/{id}", adminAuth(o.Admin, handleAdminDeleteAdmin(o.Admin)))
 		mux.HandleFunc("GET /api/admin/projects", adminAuth(o.Admin, handleAdminProjects(st)))
 		mux.HandleFunc("GET /api/admin/audit", adminAuth(o.Admin, handleAdminAudit(st)))
+		// 运行时设置：全局（project 为空）仅超级管理员；项目设置为超级管理员或
+		// 该项目管理员，越权 404。
+		mux.HandleFunc("GET /api/admin/settings", adminAuth(o.Admin, handleAdminGetSettings(st, o.Admin, o.ServerConfig)))
+		mux.HandleFunc("PUT /api/admin/settings/retention", adminAuth(o.Admin, handleAdminPutRetention(st, o.Admin, o.RetentionChanged)))
+		mux.HandleFunc("PUT /api/admin/settings/ai", adminAuth(o.Admin, handleAdminPutAI(st, o.Admin)))
+		mux.HandleFunc("PUT /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminPutAIKey(st, o.Admin)))
+		mux.HandleFunc("DELETE /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminDeleteAIKey(st, o.Admin)))
 	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
