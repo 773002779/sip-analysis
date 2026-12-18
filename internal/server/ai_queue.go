@@ -208,8 +208,8 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 
 // evalCustomRules 加载启用中的自定义规则（知识库反馈「写入规则」生成）
 // 并在收尾时评估：组件段由 analysis.SegmentOf 计算（规则包不依赖分析包），
-// 最终响应码取通话最后非 1xx 响应。
-func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding) []rules.Finding {
+// 最终响应码取通话最后非 1xx 响应。inv 是该通话租户的组件清单。
+func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding, inv *topology.Inventory) []rules.Finding {
 	rs, err := r.st.ActiveCustomRules()
 	if err != nil {
 		log.Printf("加载自定义规则失败: %v", err)
@@ -220,7 +220,7 @@ func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding) []r
 	}
 	segments := make([]string, len(findings))
 	for i, f := range findings {
-		segments[i] = analysis.SegmentOf(f, r.inv)
+		segments[i] = analysis.SegmentOf(f, inv)
 	}
 	extras := rules.EvaluateCustom(rs, findings, segments, rules.FinalSIPCode(inp.Msgs))
 	for _, f := range extras {

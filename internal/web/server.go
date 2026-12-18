@@ -8,16 +8,20 @@ import (
 
 	"siptrace/internal/config"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 	webassets "siptrace/web"
 )
 
 // Options 是 Web 层的可选能力：组件清单（拓扑）、AI 手动分析回调。
 // Analyze 接收 (callID, symptom)：symptom 是用户报告的故障现象（可为空），
 // 症状驱动再诊断时由列表/详情页传入。可变参数保证现有 New(st) 调用不变。
+// Inventories 是按 (project, env) 的组件清单提供者（server/standalone 与
+// Runtime 共用同一份）；为 nil 时详情拓扑/覆盖度回落 Components 全局清单。
 type Options struct {
-	Components []config.Component
-	AIEnabled  bool
-	Analyze    func(callID, symptom string) error // nil = AI 未启用
+	Components  []config.Component
+	Inventories *topology.InventoryProvider
+	AIEnabled   bool
+	Analyze     func(callID, symptom string) error // nil = AI 未启用
 }
 
 // New 构建 HTTP 服务（M2: 叠加 /metrics；M4: 详情拓扑/根因/AI）。

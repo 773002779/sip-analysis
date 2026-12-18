@@ -365,11 +365,12 @@ func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView)
 	if err != nil {
 		return err
 	}
+	inv := r.inv.For(project, env)
 	for _, a := range agents {
 		if a.AgentID == "" || have[a.AgentID] {
 			continue
 		}
-		role := r.inv.Role(a.AgentID)
+		role := inv.Role(a.AgentID)
 		if role != config.RoleMediaRelay && role != config.RoleNAT {
 			continue
 		}
@@ -412,6 +413,7 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		return err
 	}
 	project, env := tenantOf(msgs)
+	inv := r.inv.For(project, env)
 	var allRuleLegs []media.LegRow
 	var allStreams []rtp.StreamStats
 	merged := rebuildCall(msgs)
@@ -449,7 +451,7 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	findings := rules.Evaluate(inp)
 	// 自定义规则（知识库反馈「写入规则」生成）：条件命中则追加结论，
 	// 与内置规则同一套落库/根因链路。
-	findings = append(findings, r.evalCustomRules(inp, findings)...)
+	findings = append(findings, r.evalCustomRules(inp, findings, inv)...)
 	// server 侧没有本地采集管线，规则命中计数在这里补齐（与 pipeline 同口径：
 	// 每条 finding 一次，低基数 rule_id × severity）。重复收尾会重复计数，
 	// 与幂等落库不同——计数器语义是“评估次数”而非“去重后的结论数”。
@@ -484,10 +486,10 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 			Severity: f.Severity, Confidence: f.Confidence, Text: f.Text,
 			EvidenceJSON: string(ev), Source: "rule", Ts: ts,
 			Hop:          f.Hop,
-			SrcComponent: r.inv.NodeID(f.SrcIP),
-			DstComponent: r.inv.NodeID(f.DstIP),
-			Segment:      analysis.SegmentOf(f, r.inv),
-			Cause:        analysis.CauseFor(f, r.inv),
+			SrcComponent: inv.NodeID(f.SrcIP),
+			DstComponent: inv.NodeID(f.DstIP),
+			Segment:      analysis.SegmentOf(f, inv),
+			Cause:        analysis.CauseFor(f, inv),
 			Problem:      f.Problem,
 		})
 	}
@@ -496,11 +498,11 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		return err
 	}
 	// 根因分析：规则现象 → 组件段/因果链/下一步；随通话落库，列表可直接展示。
-	res := analysis.Analyze(merged, findings, r.inv)
+	res := analysis.Analyze(merged, findings, inv)
 	// 采集覆盖面：无问题结论且覆盖不全时，摘要改述为“已采集段正常；未采集段
 	// 不在判定范围”——无法采集全链路时不再给出含糊的“未发现故障”。
 	if res.Primary == nil && !merged.HasProblem {
-		if cov := r.coverageOf(groupViews); cov != nil {
+		if cov := r.coverageOf(project, env, groupViews); cov != nil {
 			if note := cov.UncoveredNote(); note != "" {
 				res.Summary = note
 			}
@@ -549,14 +551,16 @@ func (r *Runtime) autoEnqueueAI(callID string, hasProblem, covered bool, fp stri
 	r.aiq.AutoEnqueue(callID, hasProblem, covered)
 }
 
-// coverageOf 计算本次诊断的采集覆盖面（拓扑组件全集 × 已注册 agent × 组内
-// 实际观测 hop）。组件清单或 agent 注册表不可用时返回 nil（无覆盖信息时
-// 不附加说明，保持旧行为）。
-func (r *Runtime) coverageOf(groupViews []rules.HopView) *topology.Coverage {
-	if len(r.cfg.Topology.Components) == 0 {
+// coverageOf 计算本次诊断的采集覆盖面（该租户拓扑组件全集 × 本租户已注册
+// agent × 组内实际观测 hop）。按租户取组件清单与 agent 表：其它租户的
+// agent 不计入本通话覆盖度。组件清单或 agent 注册表不可用时返回 nil
+// （无覆盖信息时不附加说明，保持旧行为）。
+func (r *Runtime) coverageOf(project, env string, groupViews []rules.HopView) *topology.Coverage {
+	comps := r.inv.For(project, env).Components()
+	if len(comps) == 0 {
 		return nil
 	}
-	agents, err := r.st.ListAgents()
+	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil || len(agents) == 0 {
 		return nil
 	}
@@ -568,7 +572,7 @@ func (r *Runtime) coverageOf(groupViews []rules.HopView) *topology.Coverage {
 	for _, v := range groupViews {
 		hops = append(hops, v.Hop)
 	}
-	cov := topology.BuildCoverage(r.cfg.Topology.Components, ids, hops)
+	cov := topology.BuildCoverage(comps, ids, hops)
 	return &cov
 }
 
@@ -578,20 +582,19 @@ func (r *Runtime) mediaHops(project, env string) map[string]bool {
 	if err != nil || len(agents) == 0 {
 		return nil // 无拓扑信息：保持旧行为（所有 hop 都参与 R-HOP-02）
 	}
+	inv := r.inv.For(project, env)
 	m := make(map[string]bool, len(agents))
 	for _, a := range agents {
-		m[a.AgentID] = r.inv.MediaCapable(a.AgentID)
+		m[a.AgentID] = inv.MediaCapable(a.AgentID)
 	}
 	return m
 }
 
-// relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单）。
-// project/env 暂未参与过滤：当前组件清单仍来自全局配置，按租户的 env_configs
-// 读取留给 Task 5；保留参数让调用侧口径与 mediaHops 一致。
+// relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单），
+// 组件清单按 (project, env) 解析：环境覆盖后用该环境的组件地址。
 func (r *Runtime) relayIPs(project, env string) map[string]bool {
-	_, _ = project, env
 	m := map[string]bool{}
-	for _, c := range r.cfg.Topology.Components {
+	for _, c := range r.inv.For(project, env).Components() {
 		if c.Role != config.RoleMediaRelay && c.Role != config.RoleB2BUA {
 			continue
 		}

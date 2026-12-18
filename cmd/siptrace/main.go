@@ -258,9 +258,10 @@ func runServer(cfg config.ServerConfig) error {
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
 		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
-			Components: cfg.Topology.Components,
-			AIEnabled:  cfg.AIEnabled(),
-			Analyze:    aiq.Enqueue,
+			Components:  cfg.Topology.Components,
+			Inventories: rt.InventoryProvider(),
+			AIEnabled:   cfg.AIEnabled(),
+			Analyze:     aiq.Enqueue,
 		})}
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -388,7 +389,8 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 	defer st.Close()
 	rt := server.NewRuntime(st, scfg)
 	httpSrv := &http.Server{Handler: web.New(st, web.Options{
-		Components: scfg.Topology.Components,
+		Components:  scfg.Topology.Components,
+		Inventories: rt.InventoryProvider(),
 	})}
 	go func() {
 		if err := httpSrv.Serve(lis); err != nil && err != http.ErrServerClosed {

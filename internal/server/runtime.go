@@ -19,7 +19,7 @@ import (
 type Runtime struct {
 	st  *store.Store
 	cfg config.ServerConfig
-	inv *topology.Inventory
+	inv *topology.InventoryProvider
 	aiq *AIQueue // AI 异步队列（cmd 层装配后注入，可为 nil）
 
 	mu         sync.Mutex
@@ -27,19 +27,28 @@ type Runtime struct {
 	agents     map[string]time.Time
 }
 
-// NewRuntime 构造 Runtime；脏表与 agent 表为空。
+// NewRuntime 构造 Runtime；脏表与 agent 表为空。组件清单经
+// InventoryProvider 按 (project, env) 解析：env_configs 有覆盖用覆盖，
+// 否则回落 server.yaml 的全局清单；读库失败同样回落（IP 节点不阻断收尾）。
 func NewRuntime(st *store.Store, cfg config.ServerConfig) *Runtime {
+	inv := topology.NewInventoryProvider(func(project, env string) ([]config.Component, bool, error) {
+		ec, ok, err := st.GetEnvConfig(project, env)
+		return ec.Components, ok, err
+	}, cfg.Topology.Components)
 	return &Runtime{
 		st:         st,
 		cfg:        cfg,
-		inv:        topology.NewInventory(cfg.Topology.Components),
+		inv:        inv,
 		lastActive: map[string]time.Time{},
 		agents:     map[string]time.Time{},
 	}
 }
 
-// Inventory 返回组件清单（测试/诊断用）。
-func (r *Runtime) Inventory() *topology.Inventory { return r.inv }
+// Inventory 返回组件清单（测试/诊断用）：默认租户口径，兼容旧调用。
+func (r *Runtime) Inventory() *topology.Inventory { return r.inv.For("default", "default") }
+
+// InventoryProvider 暴露清单提供者给 cmd 层装配 Web，与 Runtime 共用同一份缓存。
+func (r *Runtime) InventoryProvider() *topology.InventoryProvider { return r.inv }
 
 // SetAIQueue 注入 AI 异步队列（NewRuntime 之后装配，收尾侧自动触发用）。
 func (r *Runtime) SetAIQueue(q *AIQueue) { r.aiq = q }

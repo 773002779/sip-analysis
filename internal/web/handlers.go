@@ -113,7 +113,6 @@ type groupData struct {
 // handleCallDetail 返回通话详情 JSON：
 // {call, msgs, legs, streams, findings, hops, diagSummary, group, analysis, topology, sequence, ai, aiEnabled}
 func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
-	inv := topology.NewInventory(o.Components)
 	return func(w http.ResponseWriter, r *http.Request) {
 		callID := r.PathValue("callID")
 		c, msgs, legs, streams, findings, err := st.CallFull(callID)
@@ -125,6 +124,19 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 			log.Printf("查询通话详情失败: %v", err)
 			http.Error(w, "查询通话详情失败", http.StatusInternalServerError)
 			return
+		}
+		// 组件清单按通话租户解析：Inventories 提供者存在时用 (project, env)
+		// 的环境覆盖（与 Runtime 收尾共用缓存），否则回落全局 Components。
+		project, env := c.Project, c.Env
+		if project == "" {
+			project = "default"
+		}
+		if env == "" {
+			env = "default"
+		}
+		inv := topology.NewInventory(o.Components)
+		if o.Inventories != nil {
+			inv = o.Inventories.For(project, env)
 		}
 		g, gmsgs, glegs, gstreams, err := st.LoadGroup(callID)
 		if err != nil {
@@ -157,20 +169,26 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 			"topology":    graph,
 			"sequence":    ladder,
 			"knowledge":   knowledge,
-			"coverage":    coverageView(st, o, hopsOfParts(msgs, legs, streams)),
+			"coverage":    coverageView(st, o, project, env, hopsOfParts(msgs, legs, streams)),
 			"aiEnabled":   o.AIEnabled && o.Analyze != nil,
 			"ai":          aiView(c),
 		})
 	}
 }
 
-// coverageView 计算详情页的采集覆盖面：拓扑组件全集 × 已注册 agent ×
-// 本通话实际观测 hop。组件清单或 agent 注册表不可用时返回零值（前端隐藏）。
-func coverageView(st *store.Store, o Options, hops []string) topology.Coverage {
-	if len(o.Components) == 0 {
+// coverageView 计算详情页的采集覆盖面：该租户拓扑组件全集 × 本租户已注册
+// agent × 本通话实际观测 hop。按通话租户取清单与 agent 表：其它租户的
+// agent 不计入本通话覆盖度。组件清单或 agent 注册表不可用时返回零值
+// （前端隐藏）。
+func coverageView(st *store.Store, o Options, project, env string, hops []string) topology.Coverage {
+	comps := o.Components
+	if o.Inventories != nil {
+		comps = o.Inventories.For(project, env).Components()
+	}
+	if len(comps) == 0 {
 		return topology.Coverage{}
 	}
-	agents, err := st.ListAgents()
+	agents, err := st.ListAgentsByTenant(project, env)
 	if err != nil || len(agents) == 0 {
 		return topology.Coverage{}
 	}
@@ -178,7 +196,7 @@ func coverageView(st *store.Store, o Options, hops []string) topology.Coverage {
 	for _, a := range agents {
 		ids = append(ids, a.AgentID)
 	}
-	return topology.BuildCoverage(o.Components, ids, hops)
+	return topology.BuildCoverage(comps, ids, hops)
 }
 
 // handleAnalyze 手动触发一次 AI 深度诊断（异步）。可选 body

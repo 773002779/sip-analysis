@@ -580,3 +580,109 @@ func TestAnalyzeWithSymptom(t *testing.T) {
 		t.Fatalf("超长现象应 400, 实际 %d", resp.StatusCode)
 	}
 }
+
+// TestCallDetailTenantInventory 详情页组件清单按通话租户解析：env_configs
+// 覆盖生效（拓扑节点用环境组件名）、覆盖度只统计本租户 agent 与环境组件，
+// 其它租户回落全局清单（全局组件不被环境覆盖混入）。
+func TestCallDetailTenantInventory(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// 全局清单（server.yaml 口径的回落值）：另一 IP 段，验证环境覆盖后不混用。
+	fallback := []config.Component{
+		{Name: "kamailio", Role: "sip-proxy", IPs: []string{"172.20.0.10"}},
+	}
+	// test/stage 环境覆盖：kamailio-stage + fs-stage（fs 无 agent，覆盖度应点名）。
+	if err := st.PutEnvConfig("test", "stage", []config.Component{
+		{Name: "kamailio-stage", Role: "sip-proxy", IPs: []string{"172.30.0.10"}},
+		{Name: "fs-stage", Role: "b2bua", IPs: []string{"172.30.0.20"}},
+	}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	// 两条通话：test/stage 走环境清单，demo/lab 回落全局清单。
+	if err := st.UpsertCall(store.CallRow{CallID: "s1", From: "100", To: "200", State: "ended", Project: "test", Env: "stage"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(store.CallRow{CallID: "d1", From: "100", To: "200", State: "ended", Project: "demo", Env: "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kamailio-stage", []store.MsgRow{{
+		CallID: "s1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "172.30.0.10", Ts: 100,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("fs-stage", []store.MsgRow{{
+		CallID: "s1", Status: "200 OK", Raw: "200 ...", SrcIP: "172.30.0.20", Ts: 110,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kamailio", []store.MsgRow{{
+		CallID: "d1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "172.20.0.10", Ts: 100,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgent("test", "stage", "kamailio-stage", "h", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgent("demo", "lab", "kamailio", "h", 1); err != nil {
+		t.Fatal(err)
+	}
+	// 与 Runtime 同口径构造 provider：env_configs 覆盖 + 全局回落。
+	provs := topology.NewInventoryProvider(func(project, env string) ([]config.Component, bool, error) {
+		ec, ok, err := st.GetEnvConfig(project, env)
+		return ec.Components, ok, err
+	}, fallback)
+	srv := httptest.NewServer(New(st, Options{Components: fallback, Inventories: provs}))
+	defer srv.Close()
+
+	fetch := func(callID string) (nodes []string, cov topology.Coverage) {
+		resp, err := http.Get(srv.URL + "/api/calls/" + callID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var d struct {
+			Topology struct {
+				Nodes []struct {
+					ID string `json:"id"`
+				} `json:"nodes"`
+			} `json:"topology"`
+			Coverage topology.Coverage `json:"coverage"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+			t.Fatalf("解码 %s 详情失败: %v", callID, err)
+		}
+		for _, n := range d.Topology.Nodes {
+			nodes = append(nodes, n.ID)
+		}
+		return nodes, d.Coverage
+	}
+
+	// test/stage：拓扑节点用环境组件名（IP 已映射），覆盖度点名无 agent 的 fs-stage。
+	nodes, cov := fetch("s1")
+	if !containsStr(nodes, "kamailio-stage") || !containsStr(nodes, "fs-stage") {
+		t.Fatalf("环境清单未生效，nodes=%v", nodes)
+	}
+	if len(cov.Missing) != 1 || cov.Missing[0] != "fs-stage" {
+		t.Fatalf("覆盖度未按环境清单点名未采集组件: %+v", cov)
+	}
+	// demo/lab：回落全局清单（kamailio 全覆盖）。
+	nodes, cov = fetch("d1")
+	if !containsStr(nodes, "kamailio") || containsStr(nodes, "kamailio-stage") {
+		t.Fatalf("未配置环境应回落全局清单，nodes=%v", nodes)
+	}
+	if len(cov.Missing) != 0 || len(cov.Expected) != 1 || cov.Expected[0] != "kamailio" {
+		t.Fatalf("覆盖度应按全局清单计算: %+v", cov)
+	}
+}
+
+func containsStr(xs []string, v string) bool {
+	for _, x := range xs {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
