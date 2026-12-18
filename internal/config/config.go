@@ -2,11 +2,14 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -113,6 +116,14 @@ type AIConfig struct {
 	Trigger     string  `yaml:"trigger"` // uncovered|manual|always
 }
 
+// AdminConfig 是管理员认证与密钥加密配置（M7.2）。
+type AdminConfig struct {
+	SessionHours int    `yaml:"session_hours"`
+	MasterKey    string `yaml:"master_key"`
+}
+
+const defaultSessionHours = 12
+
 // ServerConfig 是 server 角色配置。
 type ServerConfig struct {
 	ListenAddr     string         `yaml:"listen_addr"`
@@ -124,6 +135,7 @@ type ServerConfig struct {
 	B2BUAWindowMs  int64          `yaml:"b2bua_window_ms"`
 	Topology       TopologyConfig `yaml:"topology"`
 	AI             AIConfig       `yaml:"ai"`
+	Admin          AdminConfig    `yaml:"admin"`
 }
 
 // AIEnabled 返回 AI 根因分析是否启用：未配置时默认关闭。
@@ -201,6 +213,9 @@ func validateAgentValues(c AgentConfig) error {
 // LoadServer 加载并校验 server 配置。
 func LoadServer(path string) (ServerConfig, error) {
 	var c ServerConfig
+	// admin.session_hours 默认 12，但显式写 0 属于配置错误而非“未配置”：
+	// 先填入默认值再解码，YAML 中出现的 0 会覆盖它并被 validateAdmin 拒绝。
+	c.Admin.SessionHours = defaultSessionHours
 	if err := decode(path, &c); err != nil {
 		return c, err
 	}
@@ -217,14 +232,50 @@ func LoadServer(path string) (ServerConfig, error) {
 	if err := validateAI(c.AI); err != nil {
 		return c, err
 	}
+	if err := validateAdmin(c.Admin); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
-// validateTopology 校验组件清单：名字唯一、角色合法、IP 可解析。
-// 组件清单是可选的：未配置时拓扑图退回“观测 IP 自动成节点”。
-func validateTopology(t TopologyConfig) error {
+// validateAdmin 校验会话时长与主密钥格式。master_key 允许为空（未用 AI Key
+// 的部署不受影响），非空时必须是 64 位 hex 或 32 字节 base64——具体解码由
+// config.ParseMasterKey 完成，这里只做启动期快速失败。
+func validateAdmin(a AdminConfig) error {
+	if a.SessionHours <= 0 || a.SessionHours > 24*30 {
+		return fmt.Errorf("取值非法：admin.session_hours 必须在 1..720 之间")
+	}
+	if a.MasterKey == "" {
+		return nil
+	}
+	if _, err := ParseMasterKey(a.MasterKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ParseMasterKey 解析 AES-256 主密钥：64 位十六进制或 32 字节 base64。
+func ParseMasterKey(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, errors.New("admin.master_key 为空")
+	}
+	if len(s) == 64 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	return nil, errors.New("admin.master_key 非法：需为 64 位十六进制或 32 字节 base64（AES-256）")
+}
+
+// ValidateComponents 校验组件清单：名字唯一、角色合法、IP 可解析。
+// 管理 API（M7.2）保存环境组件时复用同一口径。
+func ValidateComponents(components []Component) error {
 	seen := map[string]bool{}
-	for _, cp := range t.Components {
+	for _, cp := range components {
 		if cp.Name == "" {
 			return errors.New("topology.components 存在空 name")
 		}
@@ -245,6 +296,10 @@ func validateTopology(t TopologyConfig) error {
 	}
 	return nil
 }
+
+// validateTopology 校验组件清单：名字唯一、角色合法、IP 可解析。
+// 组件清单是可选的：未配置时拓扑图退回“观测 IP 自动成节点”。
+func validateTopology(t TopologyConfig) error { return ValidateComponents(t.Components) }
 
 // validateAI 只在启用时校验必填项，避免未用 AI 的部署被默认值卡住。
 func validateAI(a AIConfig) error {

@@ -304,6 +304,53 @@ func TestAgentTenantDefaultsAndValidation(t *testing.T) {
 	})
 }
 
+func TestAdminConfigDefaultsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yaml")
+	base := "db: x.db\n"
+	if err := os.WriteFile(path, []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Admin.SessionHours != 12 {
+		t.Fatalf("默认 session_hours 应为 12，got %d", c.Admin.SessionHours)
+	}
+	if c.Admin.MasterKey != "" {
+		t.Fatalf("默认 master_key 应为空，got %q", c.Admin.MasterKey)
+	}
+
+	bad := "db: x.db\nadmin:\n  session_hours: 0\n"
+	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServer(path); err == nil {
+		t.Fatal("session_hours=0 应报错")
+	}
+
+	badKey := "db: x.db\nadmin:\n  master_key: \"not-a-key\"\n"
+	if err := os.WriteFile(path, []byte(badKey), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServer(path); err == nil {
+		t.Fatal("非法 master_key 应在启动时报错")
+	}
+}
+
+func TestValidateComponents(t *testing.T) {
+	if err := ValidateComponents([]Component{{Name: "a", Role: RoleEndpoint, IPs: []string{"10.0.0.1"}}}); err != nil {
+		t.Fatalf("合法组件被拒: %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "a"}, {Name: "a"}}); err == nil {
+		t.Fatal("重复组件名应报错")
+	}
+	if err := ValidateComponents([]Component{{Name: "a", IPs: []string{"bad-ip"}}}); err == nil {
+		t.Fatal("非法 IP 应报错")
+	}
+}
+
 // TestDeployAgentConfigsValid 守住部署样例：agents/*.yaml 都必须能通过
 // LoadAgent（KnownFields 下键名拼错会在此暴露），且租户字段落在 default/default。
 func TestDeployAgentConfigsValid(t *testing.T) {

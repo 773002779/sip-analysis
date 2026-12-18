@@ -349,6 +349,7 @@ func standaloneServerConfig(dbPath, webAddr string) config.ServerConfig {
 	return config.ServerConfig{
 		DBPath: dbPath, WebAddr: webAddr, Web: &on,
 		ListenAddr: ":0", IdleTimeoutSec: 60, RetentionDays: 7, B2BUAWindowMs: 2000,
+		Admin: config.AdminConfig{SessionHours: 12},
 	}
 }
 
