@@ -964,12 +964,15 @@ type rawDiagnosis struct {
 	NextSteps  []string `json:"next_steps"`
 }
 
-// stripFence 剥掉 LLM 常见的 ```json 围栏，取中间的 JSON。
+// fence 是 Markdown 代码围栏（三个反引号；用 Repeat 构造，避免源码里出现字面量）。
+var fence = strings.Repeat("`", 3)
+
+// stripFence 剥掉 LLM 常见的 json 代码围栏，取中间的 JSON。
 func stripFence(s string) string {
-	if i := strings.Index(s, "```"); i >= 0 {
-		rest := strings.TrimPrefix(s[i:], "```")
+	if i := strings.Index(s, fence); i >= 0 {
+		rest := strings.TrimPrefix(s[i:], fence)
 		rest = strings.TrimPrefix(rest, "json")
-		if j := strings.LastIndex(rest, "```"); j >= 0 {
+		if j := strings.LastIndex(rest, fence); j >= 0 {
 			rest = rest[:j]
 		}
 		s = strings.TrimSpace(rest)
@@ -1189,7 +1192,7 @@ const outputFormat = `# 输出格式
 		fmt.Fprintf(&sb, "# 诊断 Skill（scope=%s / v%d）\n%s\n\n", in.Skill.Scope, in.Skill.Version, c)
 	}
 	sb.WriteString(outputFormat)
-	system := sb.String()
+	system = sb.String() // system/user 是具名结果参数，用赋值
 ```
 
 ③ user prompt 里输出用户现象的两行替换为：
