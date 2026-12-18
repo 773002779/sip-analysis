@@ -27,6 +27,8 @@ type MsgRow struct {
 
 // CallRow 是通话聚合的入库行。
 type CallRow struct {
+	Project       string // 租户：项目；空值入库时回落 default
+	Env           string // 租户：环境；同上
 	CallID        string
 	From, To      string
 	State         string
@@ -51,6 +53,8 @@ type CallFilter struct {
 	To      string // 被叫地址模糊匹配
 	SinceMs int64  // 开始时间下界（unix 毫秒）
 	UntilMs int64  // 开始时间上界
+	Project string // 项目精确匹配（空=全部）
+	Env     string // 环境精确匹配（空=全部）
 }
 
 type Store struct{ db *sql.DB }
@@ -187,13 +191,7 @@ func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 	}
 	defer stmt.Close()
 	for _, r := range rows {
-		project, env := r.Project, r.Env
-		if project == "" {
-			project = "default"
-		}
-		if env == "" {
-			env = "default"
-		}
+		project, env := defaultTenant(r.Project), defaultTenant(r.Env)
 		ir := 0
 		if r.IsRequest {
 			ir = 1
@@ -252,18 +250,21 @@ func (s *Store) UpsertCall(c CallRow) error {
 	if c.HasProblem {
 		hp = 1
 	}
-	_, err := s.db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id)
-		VALUES(?,?,?,?,?,?,?,?)
+	_, err := s.db.Exec(`INSERT INTO calls(call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id,project,env)
+		VALUES(?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(call_id) DO UPDATE SET state=excluded.state,
 			from_uri=excluded.from_uri, to_uri=excluded.to_uri,
 			ended_at=excluded.ended_at, has_problem=excluded.has_problem,
-			group_id=COALESCE(NULLIF(excluded.group_id,''),group_id)`,
-		c.CallID, c.From, c.To, c.State, c.StartedAt, c.EndedAt, hp, c.GroupID)
+			group_id=COALESCE(NULLIF(excluded.group_id,''),group_id),
+			project=COALESCE(NULLIF(excluded.project,''),project),
+			env=COALESCE(NULLIF(excluded.env,''),env)`,
+		c.CallID, c.From, c.To, c.State, c.StartedAt, c.EndedAt, hp, c.GroupID,
+		defaultTenant(c.Project), defaultTenant(c.Env))
 	return err
 }
 
 func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
-	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id," +
+	q := "SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id,project,env," +
 		"COALESCE(diag_summary,''),COALESCE(root_cause,''),COALESCE(ai_status,'') FROM calls"
 	var conds []string
 	args := []any{}
@@ -291,6 +292,14 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 		conds = append(conds, "started_at <= ?")
 		args = append(args, f.UntilMs)
 	}
+	if f.Project != "" {
+		conds = append(conds, "project=?")
+		args = append(args, f.Project)
+	}
+	if f.Env != "" {
+		conds = append(conds, "env=?")
+		args = append(args, f.Env)
+	}
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -307,7 +316,7 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 		var hp int
 		var gid sql.NullString
 		if err := rows.Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid,
-			&c.DiagSummary, &c.RootCause, &c.AIStatus); err != nil {
+			&c.Project, &c.Env, &c.DiagSummary, &c.RootCause, &c.AIStatus); err != nil {
 			return nil, err
 		}
 		c.HasProblem = hp == 1
@@ -322,11 +331,11 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	var hp int
 	var gid, diag, root, ai, rootJSON, aiJSON sql.NullString
 	err := s.db.QueryRow(
-		"SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id,"+
+		"SELECT call_id,from_uri,to_uri,state,started_at,ended_at,has_problem,group_id,project,env,"+
 			"COALESCE(diag_summary,''),COALESCE(root_cause,''),COALESCE(root_cause_json,''),"+
 			"COALESCE(ai_status,''),COALESCE(ai_json,'') FROM calls WHERE call_id=?",
 		callID).Scan(&c.CallID, &c.From, &c.To, &c.State, &c.StartedAt, &c.EndedAt, &hp, &gid,
-		&diag, &root, &rootJSON, &ai, &aiJSON)
+		&c.Project, &c.Env, &diag, &root, &rootJSON, &ai, &aiJSON)
 	if err != nil {
 		return c, nil, err
 	}
@@ -337,8 +346,10 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	c.RootCauseJSON = rootJSON.String
 	c.AIStatus = ai.String
 	c.AIJSON = aiJSON.String
+	// 消息查询与 ListMsgsByCall 同口径带上 project,env：详情/CallFull 的
+	// 消息租户为空会让下游（如收尾重算）把整通话错误回落 default 租户。
 	rows, err := s.db.Query(
-		"SELECT hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
+		"SELECT project,env,hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
 		callID)
 	if err != nil {
 		return c, nil, err
@@ -350,7 +361,7 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 		var ir int
 		var hop, srcIP, dstIP sql.NullString
 		var dstPort sql.NullInt64
-		if err := rows.Scan(&hop, &srcIP, &dstIP, &dstPort,
+		if err := rows.Scan(&m.Project, &m.Env, &hop, &srcIP, &dstIP, &dstPort,
 			&m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
 			return c, nil, err
 		}
@@ -750,6 +761,14 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// defaultTenant 把空租户回落 default（旧数据/兼容调用），非空值原样返回。
+func defaultTenant(v string) string {
+	if v == "" {
+		return "default"
+	}
+	return v
 }
 
 // CallFull 返回通话五元组详情：calls 行 + 信令消息 + 媒体腿 + RTP 流 + 诊断结论。

@@ -510,7 +510,7 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	if b, err := json.Marshal(res); err == nil {
 		rootJSON = string(b)
 	}
-	cr := callRow(merged, gid, hasProblem)
+	cr := callRow(merged, gid, hasProblem, project, env)
 	if err := r.st.UpsertCall(cr); err != nil {
 		return err
 	}
@@ -724,8 +724,11 @@ func hopViewCallID(v rules.HopView) string {
 	return v.Call.CallID
 }
 
-func callRow(c *dialog.Call, gid string, hasProblem bool) store.CallRow {
-	row := store.CallRow{CallID: c.CallID, From: c.From, To: c.To, State: c.State.String(), HasProblem: hasProblem, GroupID: gid}
+// callRow 由重建后的对话生成 calls 入库行；project/env 是收尾时按消息租户
+// （tenantOf）解析出的通话归属租户。
+func callRow(c *dialog.Call, gid string, hasProblem bool, project, env string) store.CallRow {
+	row := store.CallRow{CallID: c.CallID, From: c.From, To: c.To, State: c.State.String(),
+		HasProblem: hasProblem, GroupID: gid, Project: project, Env: env}
 	if !c.StartedAt.IsZero() {
 		row.StartedAt = c.StartedAt.UnixMilli()
 	}

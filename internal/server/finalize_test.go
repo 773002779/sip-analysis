@@ -645,6 +645,73 @@ func TestFinalizeKeepsExistingGroupOutsideWindow(t *testing.T) {
 	}
 }
 
+// TestFinalizeTenantGroupIsolation 双租户端到端：两租户各自的 agent 同名
+// （都是 kamailio）、通话落在相同时间窗且 From/To 互换（同租户下必合组的
+// B2BUA 形态），收尾后不得跨租户合组（GroupOf 只含本租户成员），通话行
+// 的 project/env 也要落对租户。
+func TestFinalizeTenantGroupIsolation(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	a := []store.MsgRow{
+		{CallID: "a1", Ts: 100, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("a1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+		{CallID: "a1", Ts: 300, Method: "BYE", IsRequest: true,
+			Raw: byeFrom("a1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+	}
+	b := []store.MsgRow{
+		{CallID: "b1", Ts: 150, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
+		{CallID: "b1", Ts: 350, Method: "BYE", IsRequest: true,
+			Raw: byeFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
+	}
+	if err := rt.Ingest("kamailio", "demo", "lab", a, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Ingest("kamailio", "test", "stage", b, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("a1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("b1"); err != nil {
+		t.Fatal(err)
+	}
+	// 不跨租户合组：各自单例成组。
+	for _, id := range []string{"a1", "b1"} {
+		gid, members, err := st.GroupOf(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gid != id || !slices.Equal(members, []string{id}) {
+			t.Fatalf("通话 %s 跨租户合组: gid=%q members=%v", id, gid, members)
+		}
+	}
+	// 通话行租户正确落库；ListCalls 按租户过滤各自只返回一条。
+	ca, _, _, _, _, err := st.CallFull("a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _, _, _, _, err := st.CallFull("b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ca.Project != "demo" || ca.Env != "lab" {
+		t.Fatalf("a1 租户落库错误: %+v", ca)
+	}
+	if cb.Project != "test" || cb.Env != "stage" {
+		t.Fatalf("b1 租户落库错误: %+v", cb)
+	}
+	demo, err := st.ListCalls(store.CallFilter{Project: "demo", Env: "lab", Limit: 10})
+	if err != nil || len(demo) != 1 || demo[0].CallID != "a1" {
+		t.Fatalf("按租户 demo/lab 过滤失败: %+v err=%v", demo, err)
+	}
+	test, err := st.ListCalls(store.CallFilter{Project: "test", Env: "stage", Limit: 10})
+	if err != nil || len(test) != 1 || test[0].CallID != "b1" {
+		t.Fatalf("按租户 test/stage 过滤失败: %+v err=%v", test, err)
+	}
+}
+
 // TestFinalizeSkipsNonInviteDialog：REGISTER 等非 INVITE 开局的消息保留在
 // signaling_msgs（证据），但不得生成 calls 行/诊断，避免通话列表出现
 // From/To 为空、state=null 的伪通话。

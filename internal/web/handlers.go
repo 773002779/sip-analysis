@@ -44,11 +44,13 @@ func handleListCalls(st *store.Store) http.HandlerFunc {
 		}
 		calls, err := st.ListCalls(store.CallFilter{
 			Limit: limit, Problem: problem,
-			CallID: strings.TrimSpace(q.Get("call_id")),
-			From:   strings.TrimSpace(q.Get("from")),
-			To:     strings.TrimSpace(q.Get("to")),
+			CallID:  strings.TrimSpace(q.Get("call_id")),
+			From:    strings.TrimSpace(q.Get("from")),
+			To:      strings.TrimSpace(q.Get("to")),
 			SinceMs: parseTimeParam(q.Get("since")),
 			UntilMs: parseTimeParam(q.Get("until")),
+			Project: strings.TrimSpace(q.Get("project")),
+			Env:     strings.TrimSpace(q.Get("env")),
 		})
 		if err != nil {
 			log.Printf("查询通话列表失败: %v", err)

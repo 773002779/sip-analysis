@@ -356,6 +356,49 @@ func TestSaveGroupsUpdatesCallsGroupID(t *testing.T) {
 	}
 }
 
+// TestCallsFilterByTenant：通话行带租户落库，列表可按 project/env 精确过滤；
+// 不传租户返回全部。
+func TestCallsFilterByTenant(t *testing.T) {
+	st := openTestStore(t)
+	st.UpsertCall(CallRow{CallID: "c-demo", From: "100", To: "200", State: "ended", StartedAt: 100, Project: "demo", Env: "lab"})
+	st.UpsertCall(CallRow{CallID: "c-test", From: "100", To: "200", State: "ended", StartedAt: 200, Project: "test", Env: "stage"})
+	calls, err := st.ListCalls(CallFilter{Project: "demo", Env: "lab", Limit: 10})
+	if err != nil || len(calls) != 1 || calls[0].CallID != "c-demo" {
+		t.Fatalf("按租户过滤失败: %+v err=%v", calls, err)
+	}
+	if calls[0].Project != "demo" || calls[0].Env != "lab" {
+		t.Fatalf("返回行缺少租户: %+v", calls[0])
+	}
+	all, _ := st.ListCalls(CallFilter{Limit: 10})
+	if len(all) != 2 {
+		t.Fatalf("不传租户应返回全部，got %d", len(all))
+	}
+}
+
+// TestCallDetailTenant：CallDetail 的 calls 行与信令消息都必须带租户读回。
+// 消息查询若不 SELECT project,env（与 ListMsgsByCall 不一致），CallFull/
+// CallDetail 返回的消息租户为空，下游按租户兜底会全部回落 default。
+func TestCallDetailTenant(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "c1", From: "100", To: "200", State: "ended", Project: "demo", Env: "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", []MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true,
+		Raw: "INVITE sip:x SIP/2.0\r\n\r\n", Project: "demo", Env: "lab"}}); err != nil {
+		t.Fatal(err)
+	}
+	c, msgs, err := st.CallDetail("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Project != "demo" || c.Env != "lab" {
+		t.Fatalf("CallDetail 通话行租户为空: %+v", c)
+	}
+	if len(msgs) != 1 || msgs[0].Project != "demo" || msgs[0].Env != "lab" {
+		t.Fatalf("CallDetail 消息租户为空: %+v", msgs)
+	}
+}
+
 // TestReplaceClearsLegacyNullHop：hop="" 的替换须同时清掉迁移前 hop 为 NULL 的行，
 // 且重复调用保持幂等（不残留旧行、不增长）。
 func TestReplaceClearsLegacyNullHop(t *testing.T) {

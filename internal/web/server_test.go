@@ -467,6 +467,27 @@ func TestListCallsFilterParams(t *testing.T) {
 	}
 }
 
+// TestListCallsFilterByProjectEnv：列表 API 的 project/env 查询参数精确过滤，
+// 不传时返回全部租户的通话。
+func TestListCallsFilterByProjectEnv(t *testing.T) {
+	h := setupWith(t, func(st *store.Store) {
+		st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended", Project: "demo", Env: "lab"})
+		st.UpsertCall(store.CallRow{CallID: "w2", From: "100", To: "200", State: "ended", Project: "test", Env: "stage"})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	var got []store.CallRow
+	resp, err := http.Get(srv.URL + "/api/calls?project=demo&env=lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if len(got) != 1 || got[0].CallID != "w1" {
+		t.Fatalf("筛选结果错误: %+v", got)
+	}
+}
+
 // TestCallDetailCoverage 部分采集场景：拓扑 2 组件但只部署 1 个 agent，
 // 详情 API 的 coverage 字段要点名未采集组件，结论声明只覆盖已采集段。
 func TestCallDetailCoverage(t *testing.T) {
