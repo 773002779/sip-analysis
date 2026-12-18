@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -767,5 +768,24 @@ func TestMetaProjects(t *testing.T) {
 	if len(got) != 1 || got[0].Project != "demo" || got[0].Env != "lab" ||
 		got[0].AgentsOnline != 1 || got[0].Calls24h != 1 || got[0].Problems24h != 1 {
 		t.Fatalf("项目元数据错误: %+v", got)
+	}
+}
+
+// TestMetaProjectsEmptyIsArray 空库（无已登记 agent）时应返回 []，而不是 null，
+// 与仓库其他列表 API 口径一致。
+func TestMetaProjectsEmptyIsArray(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/meta/projects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := strings.TrimSpace(string(b)); body != "[]" {
+		t.Fatalf("空库响应体应为 []，实际为 %q", body)
 	}
 }

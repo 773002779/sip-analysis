@@ -14,10 +14,13 @@ async function post(url, body) {
   try { return JSON.parse(text) } catch { return {} }
 }
 
-// listCalls 支持列表筛选：{problem: '1'|'0'|'', callId, from, to, since, until, limit}。
+// listCalls 支持列表筛选：{project, env, problem: '1'|'0'|'', callId, from, to,
+// since, until, limit}。project/env 为空表示不限（全部项目/全部环境）。
 // since/until 为 Date 或 ISO 字符串，转 RFC3339 交给后端 parseTimeParam。
 export function listCalls(params = {}) {
   const q = new URLSearchParams()
+  if (params.project) q.set('project', params.project)
+  if (params.env) q.set('env', params.env)
   if (params.problem) q.set('problem', params.problem)
   if (params.callId) q.set('call_id', params.callId.trim())
   if (params.from) q.set('from', params.from.trim())
@@ -36,3 +39,5 @@ export const analyzeCall = (id, symptom = '') =>
   post(`/api/calls/${encodeURIComponent(id)}/analyze`, symptom ? { symptom } : {})
 export const feedbackCall = (id, payload) => post(`/api/calls/${encodeURIComponent(id)}/feedback`, payload)
 export const listKB = () => get('/api/kb')
+// metaProjects 返回公开的项目→环境元数据（登录页与筛选下拉用，匿名可达）。
+export const metaProjects = () => get('/api/meta/projects')

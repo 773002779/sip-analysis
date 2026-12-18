@@ -33,6 +33,11 @@ func handleMetaProjects(st *store.Store) http.HandlerFunc {
 			http.Error(w, "查询项目元数据失败", http.StatusInternalServerError)
 			return
 		}
+		// 空库时 ListProjectEnvs 返回 nil，JSON 会编码成 null；统一成 []，
+		// 与仓库其他列表 API 口径一致，前端可直接按数组处理。
+		if rows == nil {
+			rows = []store.ProjectEnv{}
+		}
 		writeJSON(w, rows)
 	}
 }
