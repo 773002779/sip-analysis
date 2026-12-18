@@ -260,3 +260,58 @@ func TestAdminAuthGate(t *testing.T) {
 		t.Fatalf("登出后应 401，got %d", code)
 	}
 }
+
+// TestAdminLoginCookieAttributes 登录下发的 cookie 必须带 HttpOnly / SameSite=Lax /
+// Path=/ 与会话时长的 Max-Age；明文 HTTP 不加 Secure，反代声明 https 时加。
+func TestAdminLoginCookieAttributes(t *testing.T) {
+	srv, _, pw := adminServer(t)
+	body := strings.NewReader(`{"username":"admin","password":"` + pw + `"}`)
+	resp, err := http.Post(srv.URL+"/api/admin/login", "application/json", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	cs := resp.Cookies()
+	if len(cs) != 1 || cs[0].Name != "siptrace_admin" || cs[0].Value == "" {
+		t.Fatalf("登录应下发 siptrace_admin cookie: %+v", cs)
+	}
+	ck := cs[0]
+	if !ck.HttpOnly || ck.SameSite != http.SameSiteLaxMode || ck.Path != "/" || ck.MaxAge != 12*3600 || ck.Secure {
+		t.Fatalf("cookie 属性错误: HttpOnly=%v SameSite=%v Path=%q MaxAge=%d Secure=%v",
+			ck.HttpOnly, ck.SameSite, ck.Path, ck.MaxAge, ck.Secure)
+	}
+	req, _ := http.NewRequest("POST", srv.URL+"/api/admin/login",
+		strings.NewReader(`{"username":"admin","password":"`+pw+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	r2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.Body.Close()
+	if cs := r2.Cookies(); len(cs) != 1 || !cs[0].Secure {
+		t.Fatalf("反代声明 https 时 cookie 应带 Secure: %+v", cs)
+	}
+}
+
+// TestAdminLoginRateLimitedAndBadPassword 5 次密码错误后第 6 次 429；改密时原密码错误 400。
+func TestAdminLoginRateLimitedAndBadPassword(t *testing.T) {
+	srv, _, _ := adminServer(t)
+	for i := 0; i < 6; i++ {
+		resp, out := doJSON(t, srv, "POST", "/api/admin/login", "",
+			map[string]string{"username": "admin", "password": "wrong-password"}, false)
+		want := http.StatusUnauthorized
+		if i == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("第 %d 次登录: %d want %d (%v)", i+1, resp.StatusCode, want, out)
+		}
+	}
+	srv2, _, pw := adminServer(t)
+	tok := loginAdmin(t, srv2, "admin", pw)
+	if resp, out := doJSON(t, srv2, "POST", "/api/admin/password", tok,
+		map[string]string{"oldPassword": "not-the-password", "newPassword": "new-password-1"}, true); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("原密码错误应 400: %d %v", resp.StatusCode, out)
+	}
+}
