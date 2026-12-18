@@ -313,3 +313,27 @@ func TestAPIKeySet(t *testing.T) {
 func boolPtr(b bool) *bool     { return &b }
 func strPtr(s string) *string  { return &s }
 func fpPtr(v float64) *float64 { return &v }
+
+// TestEffectiveAIYAMLDefaults YAML 未设置 enabled（nil）时 AI 视为关闭——
+// 这是「不显式启用就不调用模型」的安全默认值；没有任何覆盖时全部字段取
+// YAML 值、来源标为 yaml。
+func TestEffectiveAIYAMLDefaults(t *testing.T) {
+	st := openSettingsStore(t)
+	ai, err := EffectiveAI(st, "demo", config.AIConfig{BaseURL: "http://yaml/v1", Model: "m"}, noopDecrypt)
+	if err != nil || ai.Enabled || ai.BaseURL != "http://yaml/v1" || ai.Model != "m" || ai.APIKey != "" {
+		t.Fatalf("YAML 默认值错误: %+v err=%v", ai, err)
+	}
+	if len(ai.Source) != len(aiSourceKeys) {
+		t.Fatalf("来源键集合错误: %v", ai.Source)
+	}
+	for _, k := range aiSourceKeys {
+		if ai.Source[k] != SourceYAML {
+			t.Fatalf("无覆盖时字段 %s 的来源应为 yaml: %v", k, ai.Source)
+		}
+	}
+	// 显式 enabled=true 才启用。
+	on := true
+	if ai, err := EffectiveAI(st, "demo", config.AIConfig{Enabled: &on}, noopDecrypt); err != nil || !ai.Enabled {
+		t.Fatalf("YAML enabled=true 应启用: %+v err=%v", ai, err)
+	}
+}
