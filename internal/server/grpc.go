@@ -18,18 +18,24 @@ type grpcService struct {
 // 服务器以连接的 agent 身份为准，不信任载荷内的任何 hop。
 func NewGRPC(rt *Runtime) ingestpb.IngestServer { return &grpcService{rt: rt} }
 
-// Send 校验 agent_id、按需登记 agent 主机名，并把批次转换为 store 行后
-// 交给 Runtime.Ingest（同步写 SQLite；M3 规模下可接受）。
+// Send 校验 agent_id/project/env、按需登记 agent 主机名，并把批次转换为
+// store 行后交给 Runtime.Ingest（同步写 SQLite；M3 规模下可接受）。
 func (g *grpcService) Send(ctx context.Context, b *ingestpb.Batch) (*ingestpb.Ack, error) {
 	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
 		return nil, err
 	}
+	if err := config.ValidateTenantName("project", b.GetProject()); err != nil {
+		return nil, err
+	}
+	if err := config.ValidateTenantName("env", b.GetEnv()); err != nil {
+		return nil, err
+	}
 	if b.GetHost() != "" {
-		if err := g.rt.st.UpsertAgent(b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
+		if err := g.rt.st.UpsertAgent(b.GetProject(), b.GetEnv(), b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
 			return nil, err
 		}
 	}
-	if err := g.rt.Ingest(b.GetAgentId(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now()); err != nil {
+	if err := g.rt.Ingest(b.GetAgentId(), b.GetProject(), b.GetEnv(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now()); err != nil {
 		return nil, err
 	}
 	// 与 proto 注释一致：按收到的记录数计（去重/畸形行丢弃不影响计数）。

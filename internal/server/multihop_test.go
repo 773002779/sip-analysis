@@ -91,7 +91,7 @@ func ingestPCAP(t *testing.T, rt *Runtime, agent, path string, now time.Time) {
 			FirstTs: s.FirstTs, LastTs: s.LastTs,
 		})
 	}
-	if err := rt.Ingest(agent, msgs, deltas, now); err != nil {
+	if err := rt.Ingest(agent, "default", "default", msgs, deltas, now); err != nil {
 		t.Fatalf("ingest %s 失败: %v", agent, err)
 	}
 }

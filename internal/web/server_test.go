@@ -481,7 +481,7 @@ func TestCallDetailCoverage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertAgent("kamailio", "h", 1); err != nil {
+	if err := st.UpsertAgent("default", "default", "kamailio", "h", 1); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(New(st, Options{Components: []config.Component{

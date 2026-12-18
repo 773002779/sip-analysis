@@ -22,10 +22,10 @@ func TestFinalizeB2BUASameHop(t *testing.T) {
 		{CallID: "b1", Ts: 350, Method: "BYE", IsRequest: true, Raw: byeFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
 	}
 	// 两条腿都由同一台 FreeSWITCH agent（fs1）观测。
-	if err := rt.Ingest("fs1", a, nil, now); err != nil {
+	if err := rt.Ingest("fs1", "default", "default", a, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("fs1", b, nil, now); err != nil {
+	if err := rt.Ingest("fs1", "default", "default", b, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Sweep(now.Add(61 * time.Second)); err != nil {

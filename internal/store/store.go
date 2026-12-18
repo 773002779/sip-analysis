@@ -11,6 +11,8 @@ import (
 
 // MsgRow 是信令消息的入库行。
 type MsgRow struct {
+	Project   string // 租户：项目；旧数据/兼容调用为 default
+	Env       string // 租户：环境；同上
 	CallID    string
 	Hop       string // agent_id；M2 旧路径为空串
 	SrcIP     string
@@ -178,12 +180,20 @@ func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO signaling_msgs
-		(call_id,hop,ts,method,status,is_request,raw,src_ip,dst_ip,dst_port) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+		(project,env,call_id,hop,ts,method,status,is_request,raw,src_ip,dst_ip,dst_port)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range rows {
+		project, env := r.Project, r.Env
+		if project == "" {
+			project = "default"
+		}
+		if env == "" {
+			env = "default"
+		}
 		ir := 0
 		if r.IsRequest {
 			ir = 1
@@ -200,7 +210,7 @@ func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 		if r.DstPort > 0 {
 			dstPort = r.DstPort
 		}
-		if _, err := stmt.Exec(r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw,
+		if _, err := stmt.Exec(project, env, r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw,
 			srcIP, dstIP, dstPort); err != nil {
 			return err
 		}
@@ -211,7 +221,7 @@ func (s *Store) SaveMsgsHop(hop string, rows []MsgRow) error {
 // ListMsgsByCall 返回通话的全部信令（含 hop/src_ip/dst_ip），按时间与插入顺序排序。
 func (s *Store) ListMsgsByCall(callID string) ([]MsgRow, error) {
 	rows, err := s.db.Query(
-		"SELECT call_id,hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
+		"SELECT project,env,call_id,hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
 		callID)
 	if err != nil {
 		return nil, err
@@ -223,7 +233,7 @@ func (s *Store) ListMsgsByCall(callID string) ([]MsgRow, error) {
 		var ir int
 		var hop, srcIP, dstIP sql.NullString
 		var dstPort sql.NullInt64
-		if err := rows.Scan(&m.CallID, &hop, &srcIP, &dstIP, &dstPort,
+		if err := rows.Scan(&m.Project, &m.Env, &m.CallID, &hop, &srcIP, &dstIP, &dstPort,
 			&m.Ts, &m.Method, &m.Status, &ir, &m.Raw); err != nil {
 			return nil, err
 		}
@@ -844,17 +854,18 @@ type HopStreamRow struct {
 	FirstTs, LastTs  int64
 }
 
-// AgentRow 是已登记 agent 的元信息。
+// AgentRow 是已登记 agent 的元信息（含所属租户）。
 type AgentRow struct {
+	Project, Env  string
 	AgentID, Host string
 	LastSeen      int64
 }
 
-// UpsertHopStreams 按 (hop,src_ip,src_port,dst_ip,dst_port,ssrc) 累加（暂以
-// default 租户写入，租户化签名由 Task 4 提供）：
+// UpsertHopStreams 按 (project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc)
+// 累加：不同租户的同名 hop 各自聚合，互不覆盖。
 // 包/丢包/乱序相加，max_jitter 取最大，avg_jitter 按包数加权平均，
 // first_ts 取最早非零，last_ts 取最大。
-func (s *Store) UpsertHopStreams(hop string, rows []HopStreamRow) error {
+func (s *Store) UpsertHopStreams(project, env, hop string, rows []HopStreamRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -864,7 +875,7 @@ func (s *Store) UpsertHopStreams(hop string, rows []HopStreamRow) error {
 	}
 	defer tx.Rollback()
 	const q = `INSERT INTO rtp_hop_streams(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts)
-VALUES('default','default',?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
  packets=packets+excluded.packets,
  lost=lost+excluded.lost,
@@ -881,7 +892,7 @@ ON CONFLICT(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
 	}
 	defer stmt.Close()
 	for _, r := range rows {
-		if _, err := stmt.Exec(hop, r.SrcIP, r.SrcPort, r.DstIP, r.DstPort, r.SSRC,
+		if _, err := stmt.Exec(project, env, hop, r.SrcIP, r.SrcPort, r.DstIP, r.DstPort, r.SSRC,
 			r.Packets, r.Lost, r.Reordered, r.MaxJitter, r.AvgJitter, r.FirstTs, r.LastTs); err != nil {
 			return err
 		}
@@ -889,9 +900,9 @@ ON CONFLICT(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
 	return tx.Commit()
 }
 
-// ListHopStreams 返回某 hop 的全部跳级 RTP 聚合（确定性排序）。
-func (s *Store) ListHopStreams(hop string) ([]HopStreamRow, error) {
-	rows, err := s.db.Query("SELECT src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_hop_streams WHERE hop=? ORDER BY src_ip,src_port,dst_ip,dst_port,ssrc", hop)
+// ListHopStreams 返回某租户下某 hop 的全部跳级 RTP 聚合（确定性排序）。
+func (s *Store) ListHopStreams(project, env, hop string) ([]HopStreamRow, error) {
+	rows, err := s.db.Query("SELECT src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_hop_streams WHERE project=? AND env=? AND hop=? ORDER BY src_ip,src_port,dst_ip,dst_port,ssrc", project, env, hop)
 	if err != nil {
 		return nil, err
 	}
@@ -908,27 +919,25 @@ func (s *Store) ListHopStreams(hop string) ([]HopStreamRow, error) {
 	return out, rows.Err()
 }
 
-// UpsertAgent 登记/更新 agent（host 与 last_seen 均覆盖）。
-// M7 迁移后主键是 (project, env, agent_id)；本函数暂以 default 租户写入，
-// 保持旧调用方语义（租户化签名由 Task 4 提供）。
-func (s *Store) UpsertAgent(agentID, host string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen)
-VALUES('default','default',?,?,?)
-ON CONFLICT(project,env,agent_id) DO UPDATE SET host=excluded.host, last_seen=excluded.last_seen`, agentID, host, now)
+// UpsertAgent 在指定租户登记/更新 agent（host 与 last_seen 均覆盖）。
+// 主键是 (project, env, agent_id)：不同环境同名 agent 各自登记。
+func (s *Store) UpsertAgent(project, env, agentID, host string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen) VALUES(?,?,?,?,?)
+ON CONFLICT(project,env,agent_id) DO UPDATE SET host=excluded.host, last_seen=excluded.last_seen`,
+		project, env, agentID, host, now)
 	return err
 }
 
-// TouchAgent 只刷新 last_seen，不清空已登记的 host。
-func (s *Store) TouchAgent(agentID string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen)
-VALUES('default','default',?,'',?)
-ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen`, agentID, now)
+// TouchAgent 只刷新本租户该 agent 的 last_seen，不清空已登记的 host。
+func (s *Store) TouchAgent(project, env, agentID string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen) VALUES(?,?,?,'',?)
+ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen`, project, env, agentID, now)
 	return err
 }
 
-// ListAgents 返回全部 agent，按 agent_id 排序。
+// ListAgents 返回全部租户的全部 agent，按 (project, env, agent_id) 排序。
 func (s *Store) ListAgents() ([]AgentRow, error) {
-	rows, err := s.db.Query("SELECT agent_id,host,last_seen FROM agents ORDER BY agent_id")
+	rows, err := s.db.Query("SELECT project,env,agent_id,COALESCE(host,''),last_seen FROM agents ORDER BY project,env,agent_id")
 	if err != nil {
 		return nil, err
 	}
@@ -936,7 +945,25 @@ func (s *Store) ListAgents() ([]AgentRow, error) {
 	var out []AgentRow
 	for rows.Next() {
 		var a AgentRow
-		if err := rows.Scan(&a.AgentID, &a.Host, &a.LastSeen); err != nil {
+		if err := rows.Scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListAgentsByTenant 返回指定租户的 agent，按 agent_id 排序。
+func (s *Store) ListAgentsByTenant(project, env string) ([]AgentRow, error) {
+	rows, err := s.db.Query("SELECT project,env,agent_id,COALESCE(host,''),last_seen FROM agents WHERE project=? AND env=? ORDER BY agent_id", project, env)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentRow
+	for rows.Next() {
+		var a AgentRow
+		if err := rows.Scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -978,18 +1005,20 @@ func (s *Store) SaveGroups(pairs map[string]string) error {
 	return tx.Commit()
 }
 
-// ListCallIDsByHopsTime 返回在给定 hop 集合、时间窗内出现过信令的通话 ID（关联候选）。
-func (s *Store) ListCallIDsByHopsTime(hops []string, fromMs, toMs int64) ([]string, error) {
+// ListCallIDsByHopsTime 返回指定租户下，在给定 hop 集合、时间窗内出现过信令
+// 的通话 ID（关联候选）。
+func (s *Store) ListCallIDsByHopsTime(project, env string, hops []string, fromMs, toMs int64) ([]string, error) {
 	if len(hops) == 0 {
 		return nil, nil
 	}
 	ph := make([]string, len(hops))
-	args := make([]any, 0, len(hops)+2)
+	args := make([]any, 0, len(hops)+4)
+	args = append(args, project, env)
 	for i, h := range hops {
 		ph[i] = "?"
 		args = append(args, h)
 	}
-	q := "SELECT DISTINCT call_id FROM signaling_msgs WHERE hop IN (" + strings.Join(ph, ",") + ") AND ts BETWEEN ? AND ? ORDER BY call_id"
+	q := "SELECT DISTINCT call_id FROM signaling_msgs WHERE project=? AND env=? AND hop IN (" + strings.Join(ph, ",") + ") AND ts BETWEEN ? AND ? ORDER BY call_id"
 	args = append(args, fromMs, toMs)
 	rows, err := s.db.Query(q, args...)
 	if err != nil {

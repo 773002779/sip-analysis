@@ -120,12 +120,13 @@ func (r *Runtime) correlate(callID string) error {
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
+	project, env := tenantOf(msgs)
 	self := summaryOf(callID, msgs)
 	if self.From == "" || self.To == "" || len(self.Hops) == 0 {
 		return nil
 	}
 	hops := append([]string(nil), self.Hops...)
-	if ags, aerr := r.st.ListAgents(); aerr == nil {
+	if ags, aerr := r.st.ListAgentsByTenant(project, env); aerr == nil {
 		seen := map[string]bool{}
 		for _, h := range hops {
 			seen[h] = true
@@ -138,7 +139,7 @@ func (r *Runtime) correlate(callID string) error {
 		}
 	}
 	sort.Strings(hops)
-	ids, err := r.st.ListCallIDsByHopsTime(hops, self.StartedAt-r.cfg.B2BUAWindowMs, self.StartedAt+r.cfg.B2BUAWindowMs)
+	ids, err := r.st.ListCallIDsByHopsTime(project, env, hops, self.StartedAt-r.cfg.B2BUAWindowMs, self.StartedAt+r.cfg.B2BUAWindowMs)
 	if err != nil {
 		return err
 	}
@@ -283,6 +284,7 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	if err != nil || len(msgs) == 0 {
 		return nil, err
 	}
+	project, env := tenantOf(msgs)
 	var views []hopView
 	for _, hop := range hopsOf(msgs) {
 		hopMsgs := filterHop(msgs, hop) // ListMsgsByCall 已按 (ts,id) 升序
@@ -305,7 +307,7 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 		for i := range ruleLegs {
 			ruleLegs[i].Hop = hop
 		}
-		hopStats, err := hopStatsOf(r.st, hop)
+		hopStats, err := hopStatsOf(r.st, project, env, hop)
 		if err != nil {
 			// 读库失败不能降级成空流列表：否则 R-HOP-02/R-MEDIA-04 会基于
 			// 虚假的“无媒体”事实产出严重误报。返回错误让 Sweep 保留脏标记重试。
@@ -341,14 +343,15 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	// 媒体中继/NAT 节点通常没有 SIP（没有 Call-ID，进不了 hop 视图），但它们
 	// 的 RTP 是拓扑上的关键一段。把与该通话腿端点匹配的流按 hop 入库，只用于
 	// 拓扑/媒体边展示；不参与规则（避免同一路媒体被重复归因）。
-	if err := r.appendRelayViews(callID, views); err != nil {
+	if err := r.appendRelayViews(callID, project, env, views); err != nil {
 		return nil, err
 	}
 	return views, nil
 }
 
 // appendRelayViews 为 media-relay/nat 组件补 hop 视图：只填 dbStreams。
-func (r *Runtime) appendRelayViews(callID string, views []hopView) error {
+// 只在本通话所属租户内找中继 hop，避免其他环境的同名 agent 混入。
+func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView) error {
 	have := map[string]bool{}
 	var legs []media.LegRow
 	for _, v := range views {
@@ -358,7 +361,7 @@ func (r *Runtime) appendRelayViews(callID string, views []hopView) error {
 	if len(legs) == 0 {
 		return nil
 	}
-	agents, err := r.st.ListAgents()
+	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil {
 		return err
 	}
@@ -370,7 +373,7 @@ func (r *Runtime) appendRelayViews(callID string, views []hopView) error {
 		if role != config.RoleMediaRelay && role != config.RoleNAT {
 			continue
 		}
-		stats, err := hopStatsOf(r.st, a.AgentID)
+		stats, err := hopStatsOf(r.st, project, env, a.AgentID)
 		if err != nil {
 			return err
 		}
@@ -408,6 +411,7 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
+	project, env := tenantOf(msgs)
 	var allRuleLegs []media.LegRow
 	var allStreams []rtp.StreamStats
 	merged := rebuildCall(msgs)
@@ -439,8 +443,8 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		SDPOfferAddr: offerAddr,
 		StreamIPs:    rules.StreamIPs(allStreams),
 		Hops:         groupViews,
-		MediaHops:    r.mediaHops(),
-		RelayIPs:     r.relayIPs(),
+		MediaHops:    r.mediaHops(project, env),
+		RelayIPs:     r.relayIPs(project, env),
 	}
 	findings := rules.Evaluate(inp)
 	// 自定义规则（知识库反馈「写入规则」生成）：条件命中则追加结论，
@@ -568,9 +572,9 @@ func (r *Runtime) coverageOf(groupViews []rules.HopView) *topology.Coverage {
 	return &cov
 }
 
-// mediaHops 标记每个已登记 agent 是否应看到媒体（信令代理为 false）。
-func (r *Runtime) mediaHops() map[string]bool {
-	agents, err := r.st.ListAgents()
+// mediaHops 标记本租户每个已登记 agent 是否应看到媒体（信令代理为 false）。
+func (r *Runtime) mediaHops(project, env string) map[string]bool {
+	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil || len(agents) == 0 {
 		return nil // 无拓扑信息：保持旧行为（所有 hop 都参与 R-HOP-02）
 	}
@@ -582,7 +586,10 @@ func (r *Runtime) mediaHops() map[string]bool {
 }
 
 // relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单）。
-func (r *Runtime) relayIPs() map[string]bool {
+// project/env 暂未参与过滤：当前组件清单仍来自全局配置，按租户的 env_configs
+// 读取留给 Task 5；保留参数让调用侧口径与 mediaHops 一致。
+func (r *Runtime) relayIPs(project, env string) map[string]bool {
+	_, _ = project, env
 	m := map[string]bool{}
 	for _, c := range r.cfg.Topology.Components {
 		if c.Role != config.RoleMediaRelay && c.Role != config.RoleB2BUA {
@@ -647,6 +654,24 @@ func filterHop(msgs []store.MsgRow, hop string) []store.MsgRow {
 	return out
 }
 
+// tenantOf 取通话的租户：同一 Call-ID 的消息应同租户，取首条非空值；
+// 旧数据/异常情况回落到 default/default。
+func tenantOf(msgs []store.MsgRow) (project, env string) {
+	for _, m := range msgs {
+		if m.Project != "" || m.Env != "" {
+			project, env = m.Project, m.Env
+			if project == "" {
+				project = "default"
+			}
+			if env == "" {
+				env = "default"
+			}
+			return project, env
+		}
+	}
+	return "default", "default"
+}
+
 func summaryOf(callID string, msgs []store.MsgRow) correlate.Summary {
 	c := rebuildCall(msgs)
 	var started int64
@@ -657,10 +682,10 @@ func summaryOf(callID string, msgs []store.MsgRow) correlate.Summary {
 		StartedAt: started, Hops: hopsOf(msgs)}
 }
 
-// hopStatsOf 读取某 hop 的跳级流统计。读失败必须返回错误向上传播：
+// hopStatsOf 读取某租户某 hop 的跳级流统计。读失败必须返回错误向上传播：
 // 把失败吞成空列表会让规则误判“无媒体”，产出假的 R-HOP-02/R-MEDIA-04。
-func hopStatsOf(st *store.Store, hop string) ([]rtp.StreamStats, error) {
-	rows, err := st.ListHopStreams(hop)
+func hopStatsOf(st *store.Store, project, env, hop string) ([]rtp.StreamStats, error) {
+	rows, err := st.ListHopStreams(project, env, hop)
 	if err != nil {
 		return nil, fmt.Errorf("读取 hop %s 流统计: %w", hop, err)
 	}

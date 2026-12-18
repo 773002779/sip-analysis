@@ -4,7 +4,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -49,20 +48,29 @@ func (r *Runtime) SetAIQueue(q *AIQueue) { r.aiq = q }
 // 并刷新通话活动时间（收尾调度依据）。now 用服务器接收时间（NTP 前提下的兜底锚定）。
 //
 // hop 一律取服务器认定的 agentID：调用方载荷里的 Hop 不可信，会被覆盖。
+// project/env 是批次的租户，同样以服务器收到的值为准写回每行信令；空值不
+// 在此兜底（配置层才兜底），server 端直接拒绝，避免写入无人认领的租户。
 // 无 Call-ID 的畸形信令整行丢弃——不落库、不进脏表，也不影响同批其他行。
 // 空 Call-ID 行被丢弃后仍需为 agent 刷新 last_seen（纯跳流批次同理）。
-func (r *Runtime) Ingest(agentID string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
-	if agentID == "" {
-		return errors.New("agent_id 为空")
+func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
+	if err := config.ValidateAgentID(agentID); err != nil {
+		return err
+	}
+	if err := config.ValidateTenantName("project", project); err != nil {
+		return err
+	}
+	if err := config.ValidateTenantName("env", env); err != nil {
+		return err
 	}
 	// 用新切片而非 sip[:0] 原地复用：避免改写调用方底层数组（后续任务/重试
-	// 可能复用同一批次切片），Hop 覆盖只发生在副本上。
+	// 可能复用同一批次切片），Hop/租户覆盖只发生在副本上。
 	clean := make([]store.MsgRow, 0, len(sip))
 	for _, m := range sip {
 		if m.CallID == "" {
 			continue // 无 Call-ID 的畸形消息：丢弃（不入脏表、不落库）
 		}
 		m.Hop = agentID
+		m.Project, m.Env = project, env
 		clean = append(clean, m)
 	}
 	if len(clean) > 0 {
@@ -71,12 +79,12 @@ func (r *Runtime) Ingest(agentID string, sip []store.MsgRow, deltas []store.HopS
 		}
 	}
 	if len(deltas) > 0 {
-		if err := r.st.UpsertHopStreams(agentID, deltas); err != nil {
+		if err := r.st.UpsertHopStreams(project, env, agentID, deltas); err != nil {
 			return err
 		}
 	}
 	// agent 上报即视为存活：即便本批没有可落库的信令（纯跳流/全被丢弃）也刷新。
-	if err := r.st.TouchAgent(agentID, now.UnixMilli()); err != nil {
+	if err := r.st.TouchAgent(project, env, agentID, now.UnixMilli()); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -117,16 +125,22 @@ type LocalSink struct {
 func NewLocalSink(rt *Runtime) *LocalSink { return &LocalSink{rt: rt} }
 
 // Ingest 把一个批次直接交给本进程 Runtime：先按需登记 agent，再做幂等落库。
-// agent_id 与 gRPC Send 走同一套校验（config.ValidateAgentID），非法值直接拒绝，
-// 避免无人认领或畸形 hop 落库。
+// agent_id/project/env 与 gRPC Send 走同一套校验，非法值直接拒绝，
+// 避免无人认领或畸形 hop/租户落库。
 func (l *LocalSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
 	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
 		return err
 	}
+	if err := config.ValidateTenantName("project", b.GetProject()); err != nil {
+		return err
+	}
+	if err := config.ValidateTenantName("env", b.GetEnv()); err != nil {
+		return err
+	}
 	if b.GetHost() != "" {
-		if err := l.rt.st.UpsertAgent(b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
+		if err := l.rt.st.UpsertAgent(b.GetProject(), b.GetEnv(), b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
 			return err
 		}
 	}
-	return l.rt.Ingest(b.GetAgentId(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
+	return l.rt.Ingest(b.GetAgentId(), b.GetProject(), b.GetEnv(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
 }
