@@ -76,6 +76,18 @@ test('deriveTopo：同组件对的双向信令合并为一条', () => {
   assert.deepEqual([...pair.methods].sort(), ['100', '200', 'ACK', 'BYE', 'INVITE'])
   assert.equal(pair.problem, false)
   assert.equal(d.signaling.find((s) => s.from === 'freeswitch' && s.to === 'kamailio').problem, true)
+
+  // 同一对里只要有一个方向异常，合并后即异常（与两条边的先后顺序无关）。
+  const t = labTopo()
+  t.signaling = [
+    { from: 'ua-a', to: 'kamailio', count: 3, methods: ['INVITE'], problem: false },
+    { from: 'kamailio', to: 'ua-a', count: 3, methods: ['408'], problem: true },
+    { from: 'freeswitch', to: 'natsim', count: 2, methods: ['INVITE'], problem: true },
+    { from: 'natsim', to: 'freeswitch', count: 2, methods: ['200'], problem: false },
+  ]
+  const merged = deriveTopo(t, []).signaling
+  assert.equal(merged.length, 2)
+  for (const s of merged) assert.equal(s.problem, true, `${s.from}→${s.to}`)
 })
 
 test('deriveTopo：媒体线按端点对去重并取包数最多者，异常方向标红', () => {
@@ -170,9 +182,17 @@ test('容器过窄时保底间距，画布加宽可拖拽', () => {
   assert.equal(wide.nodes[1].x - wide.nodes[0].x, 200, '间距封顶 200')
 })
 
-test('节点数达到 7 时收窄节点框', () => {
-  assert.equal(layoutTopo(deriveTopo(labTopo(), []), 'media', 1080).nodes[0].symbolSize[0], 124)
-  assert.equal(layoutTopo(deriveTopo(wideTopo(), []), 'media', 1080).nodes[0].symbolSize[0], 104)
+test('节点数达到 7 时收窄节点框，6 个及以下不收窄', () => {
+  const nodeWidthOf = (n) => {
+    const t = wideTopo()
+    t.order = t.order.slice(0, n)
+    t.nodes = t.nodes.slice(0, n)
+    return layoutTopo(deriveTopo(t, []), 'media', 1080).nodes[0].symbolSize[0]
+  }
+  assert.equal(nodeWidthOf(5), 124)
+  assert.equal(nodeWidthOf(6), 124)
+  assert.equal(nodeWidthOf(7), 104)
+  assert.equal(nodeWidthOf(8), 104)
 })
 
 test('未知模式抛错；空数据得到空图', () => {
