@@ -1,6 +1,9 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"errors"
+)
 
 // AdminRow 是管理员账号（密码只存 PBKDF2 哈希）。
 type AdminRow struct {
@@ -64,7 +67,7 @@ func (s *Store) CreateAdmin(a AdminRow) (int64, error) {
 
 func (s *Store) AdminByUsername(username string) (AdminRow, bool, error) {
 	a, err := scanAdmin(s.db.QueryRow("SELECT "+adminCols+" FROM admins WHERE username=?", username))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return AdminRow{}, false, nil
 	}
 	return a, err == nil, err
@@ -72,7 +75,7 @@ func (s *Store) AdminByUsername(username string) (AdminRow, bool, error) {
 
 func (s *Store) AdminByID(id int64) (AdminRow, bool, error) {
 	a, err := scanAdmin(s.db.QueryRow("SELECT "+adminCols+" FROM admins WHERE id=?", id))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return AdminRow{}, false, nil
 	}
 	return a, err == nil, err
@@ -131,7 +134,7 @@ func (s *Store) SessionByHash(hash string) (SessionRow, AdminRow, bool, error) {
 	err := s.db.QueryRow(`SELECT token_hash,admin_id,created_at,expires_at,ip,user_agent
 		FROM admin_sessions WHERE token_hash=?`, hash).
 		Scan(&r.TokenHash, &r.AdminID, &r.CreatedAt, &r.ExpiresAt, &r.IP, &r.UserAgent)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return SessionRow{}, AdminRow{}, false, nil
 	}
 	if err != nil {

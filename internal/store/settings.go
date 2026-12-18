@@ -32,7 +32,7 @@ type ProjectRow struct {
 }
 
 func (s *Store) ListProjects() ([]ProjectRow, error) {
-	rows, err := s.db.Query(`SELECT p.name,COALESCE(NULLIF(p.display_name,''),p.name),p.enabled,p.created_at
+	rows, err := s.db.Query(`SELECT p.name,COALESCE(NULLIF(p.display_name,''),p.name),p.enabled,COALESCE(p.created_at,0)
 		FROM projects p ORDER BY p.name`)
 	if err != nil {
 		return nil, err
