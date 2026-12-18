@@ -126,6 +126,8 @@ func rebuildAgentsM7(tx *sql.Tx) error {
 	if sameCols(pk, []string{"project", "env", "agent_id"}) {
 		return nil
 	}
+	// 列白名单：CREATE TABLE 与 INSERT SELECT 的列必须成对出现；
+	// agents 将来新增列时必须同步加到这两处，否则重建会静默丢列。
 	steps := []string{
 		`CREATE TABLE agents_m7(
 			project TEXT NOT NULL DEFAULT 'default',
@@ -158,6 +160,8 @@ func rebuildHopStreamsM7(tx *sql.Tx) error {
 	if sameCols(pk, want) {
 		return nil
 	}
+	// 列白名单：CREATE TABLE 与 INSERT SELECT 的列必须成对出现；
+	// rtp_hop_streams 将来新增列时必须同步加到这两处，否则重建会静默丢列。
 	steps := []string{
 		`CREATE TABLE rtp_hop_streams_m7(
 			project TEXT NOT NULL DEFAULT 'default',
