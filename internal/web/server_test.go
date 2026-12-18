@@ -669,16 +669,19 @@ func TestCallDetailTenantInventory(t *testing.T) {
 	}
 	if err := st.SaveMsgsHop("kamailio-stage", []store.MsgRow{{
 		CallID: "s1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "172.30.0.10", Ts: 100,
+		Project: "test", Env: "stage",
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SaveMsgsHop("fs-stage", []store.MsgRow{{
 		CallID: "s1", Status: "200 OK", Raw: "200 ...", SrcIP: "172.30.0.20", Ts: 110,
+		Project: "test", Env: "stage",
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SaveMsgsHop("kamailio", []store.MsgRow{{
 		CallID: "d1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "172.20.0.10", Ts: 100,
+		Project: "demo", Env: "lab",
 	}}); err != nil {
 		t.Fatal(err)
 	}

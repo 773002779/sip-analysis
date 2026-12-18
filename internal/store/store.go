@@ -346,11 +346,13 @@ func (s *Store) CallDetail(callID string) (CallRow, []MsgRow, error) {
 	c.RootCauseJSON = rootJSON.String
 	c.AIStatus = ai.String
 	c.AIJSON = aiJSON.String
-	// 消息查询与 ListMsgsByCall 同口径带上 project,env：详情/CallFull 的
-	// 消息租户为空会让下游（如收尾重算）把整通话错误回落 default 租户。
+	// 消息按通话归属租户过滤（规格 §4.4「不跨租户合并」）：同一 Call-ID 若在
+	// 多个租户出现（违约回放/配置错误），详情只展示 calls 行归属租户的消息，
+	// 避免 hop 链与诊断证据混入其它环境。
 	rows, err := s.db.Query(
-		"SELECT project,env,hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs WHERE call_id=? ORDER BY ts,id",
-		callID)
+		"SELECT project,env,hop,src_ip,dst_ip,dst_port,ts,method,status,is_request,raw FROM signaling_msgs "+
+			"WHERE call_id=? AND project=? AND env=? ORDER BY ts,id",
+		callID, c.Project, c.Env)
 	if err != nil {
 		return c, nil, err
 	}
@@ -730,11 +732,17 @@ func (s *Store) GroupHasProblem(groupID string) (bool, error) {
 // 入队，由调用方先查 AIJobStatus。symptom 是用户报告的故障现象（可为空），
 // 参与内容哈希——同一通话补充/更换现象会重新入队再诊断。
 func (s *Store) UpsertAIJob(callID, hash, symptom string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,hash,status,attempts,error,symptom,created_at,updated_at)
-		VALUES(?,?, 'queued',0,'',?,?,?)
-		ON CONFLICT(call_id) DO UPDATE SET hash=excluded.hash,status='queued',
+	// project/env 从 calls 行带入（任务只对已收尾通话入队），供按项目清理/
+	// 统计使用；通话不存在时回落 default/default，避免 NULL。
+	_, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,project,env,hash,status,attempts,error,symptom,created_at,updated_at)
+		VALUES(?,
+			COALESCE((SELECT project FROM calls WHERE call_id=?),'default'),
+			COALESCE((SELECT env FROM calls WHERE call_id=?),'default'),
+			?, 'queued',0,'',?,?,?)
+		ON CONFLICT(call_id) DO UPDATE SET project=excluded.project,env=excluded.env,
+		hash=excluded.hash,status='queued',
 		attempts=0,error='',symptom=excluded.symptom,updated_at=excluded.updated_at`,
-		callID, hash, symptom, now, now)
+		callID, callID, callID, hash, symptom, now, now)
 	return err
 }
 

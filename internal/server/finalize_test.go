@@ -712,6 +712,58 @@ func TestFinalizeTenantGroupIsolation(t *testing.T) {
 	}
 }
 
+// TestFinalizeCrossTenantCallIDMajority：同一 Call-ID 跨租户出现（违约回放/
+// 配置错误）时，收尾按多数归属且不跨租户合并：calls 行、hop 链、诊断只取
+// 多数租户的消息；少数租户的消息仍保留在库中供排查，但不出现在详情里。
+func TestFinalizeCrossTenantCallIDMajority(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	demo := []store.MsgRow{
+		{CallID: "x1", Ts: 100, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("x1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+		{CallID: "x1", Ts: 300, Method: "BYE", IsRequest: true,
+			Raw: byeFrom("x1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+	}
+	stage := []store.MsgRow{
+		{CallID: "x1", Ts: 110, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("x1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+	}
+	if err := rt.Ingest("kam-a", "demo", "lab", demo, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Ingest("kam-b", "test", "stage", stage, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("x1"); err != nil {
+		t.Fatal(err)
+	}
+	c, msgs, legs, _, _, err := st.CallFull("x1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Project != "demo" || c.Env != "lab" {
+		t.Fatalf("应归属多数租户 demo/lab: %+v", c)
+	}
+	for _, m := range msgs {
+		if m.Project != "demo" || m.Env != "lab" || m.Hop != "kam-a" {
+			t.Fatalf("详情混入少数租户消息: %+v", m)
+		}
+	}
+	for _, l := range legs {
+		if l.Hop != "kam-a" {
+			t.Fatalf("详情混入少数租户媒体腿: %+v", l)
+		}
+	}
+	// 少数租户不再单独出现同名通话（Call-ID 全局主键），但消息仍保留。
+	if got, err := st.ListCalls(store.CallFilter{Project: "test", Env: "stage", Limit: 10}); err != nil || len(got) != 0 {
+		t.Fatalf("少数租户不应有独立通话行: %+v err=%v", got, err)
+	}
+	if raw, err := st.ListMsgsByCall("x1"); err != nil || len(raw) != 3 {
+		t.Fatalf("原始消息应保留全部 3 条: %d err=%v", len(raw), err)
+	}
+}
+
 // TestFinalizeSkipsNonInviteDialog：REGISTER 等非 INVITE 开局的消息保留在
 // signaling_msgs（证据），但不得生成 calls 行/诊断，避免通话列表出现
 // From/To 为空、state=null 的伪通话。

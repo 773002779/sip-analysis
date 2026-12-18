@@ -120,7 +120,8 @@ func (r *Runtime) correlate(callID string) error {
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
-	project, env := tenantOf(msgs)
+	project, env := tenantOf(callID, msgs)
+	msgs = filterTenant(msgs, project, env)
 	self := summaryOf(callID, msgs)
 	if self.From == "" || self.To == "" || len(self.Hops) == 0 {
 		return nil
@@ -158,7 +159,7 @@ func (r *Runtime) correlate(callID string) error {
 			return nil
 		}
 		present[id] = true
-		sums = append(sums, summaryOf(id, cms))
+		sums = append(sums, summaryOf(id, filterTenant(cms, project, env)))
 		return nil
 	}
 	for _, id := range ids {
@@ -284,7 +285,8 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	if err != nil || len(msgs) == 0 {
 		return nil, err
 	}
-	project, env := tenantOf(msgs)
+	project, env := tenantOf(callID, msgs)
+	msgs = filterTenant(msgs, project, env)
 	var views []hopView
 	for _, hop := range hopsOf(msgs) {
 		hopMsgs := filterHop(msgs, hop) // ListMsgsByCall 已按 (ts,id) 升序
@@ -412,7 +414,8 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
-	project, env := tenantOf(msgs)
+	project, env := tenantOf(callID, msgs)
+	msgs = filterTenant(msgs, project, env)
 	inv := r.inv.For(project, env)
 	var allRuleLegs []media.LegRow
 	var allStreams []rtp.StreamStats
@@ -658,22 +661,50 @@ func filterHop(msgs []store.MsgRow, hop string) []store.MsgRow {
 	return out
 }
 
-// tenantOf 取通话的租户：同一 Call-ID 的消息应同租户，取首条非空值；
-// 旧数据/异常情况回落到 default/default。
-func tenantOf(msgs []store.MsgRow) (project, env string) {
+// tenantOf 取通话的租户归属。规格 §4.4 沿用 RFC 3261「Call-ID 全局唯一」的
+// 假设：正常情况同一 Call-ID 的消息只属于一个租户。若消息跨租户出现（同一
+// pcap 被回放到两个环境、或 agent 配置错误），按多数归属并告警，绝不跨租户
+// 合并；平票时取字典序最小的租户，保证重算结果稳定。
+func tenantOf(callID string, msgs []store.MsgRow) (project, env string) {
+	type key struct{ project, env string }
+	counts := map[key]int{}
 	for _, m := range msgs {
-		if m.Project != "" || m.Env != "" {
-			project, env = m.Project, m.Env
-			if project == "" {
-				project = "default"
-			}
-			if env == "" {
-				env = "default"
-			}
-			return project, env
+		k := key{defaultIfEmpty(m.Project), defaultIfEmpty(m.Env)}
+		counts[k]++
+	}
+	project, env = "default", "default"
+	best := 0
+	for k, n := range counts {
+		if n > best || (n == best && (k.project < project ||
+			(k.project == project && k.env < env))) {
+			project, env, best = k.project, k.env, n
 		}
 	}
-	return "default", "default"
+	if len(counts) > 1 {
+		log.Printf("Call-ID %s 的消息跨租户出现（%d 个租户），按多数归属 %s/%s；"+
+			"Call-ID 应全局唯一（RFC 3261），请检查 agent project/env 配置",
+			callID, len(counts), project, env)
+	}
+	return project, env
+}
+
+// filterTenant 只保留指定租户的消息：收尾/合组/详情都按通话归属租户计算，
+// 避免跨租户合并出错误的 hop 链与诊断结论。
+func filterTenant(msgs []store.MsgRow, project, env string) []store.MsgRow {
+	out := make([]store.MsgRow, 0, len(msgs))
+	for _, m := range msgs {
+		if defaultIfEmpty(m.Project) == project && defaultIfEmpty(m.Env) == env {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func defaultIfEmpty(v string) string {
+	if v == "" {
+		return "default"
+	}
+	return v
 }
 
 func summaryOf(callID string, msgs []store.MsgRow) correlate.Summary {

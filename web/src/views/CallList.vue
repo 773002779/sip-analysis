@@ -90,16 +90,22 @@ function fmtTime(ms) {
 }
 // 先取项目/环境元数据，再加载列表，避免挂载时查两次。
 onMounted(async () => {
+  let metaOK = false
   try {
     const m = await metaProjects()
     meta.value = Array.isArray(m) ? m : []
+    metaOK = Array.isArray(m)
   } catch {
     meta.value = []
   }
-  // localStorage 里的租户可能已下线/改名：回落到「全部」，避免下拉空白
-  // 且把不存在的租户发给后端。
-  if (project.value && !projects.value.includes(project.value)) project.value = ''
-  if (env.value && !envs.value.includes(env.value)) env.value = ''
+  // 仅在元数据可用时校验：请求失败时保留 localStorage 里记住的租户，
+  // 避免一次网络抖动把用户的选择清掉。
+  if (metaOK) {
+    // localStorage 里的租户可能已下线/改名：回落到「全部」，避免下拉空白
+    // 且把不存在的租户发给后端。
+    if (project.value && !projects.value.includes(project.value)) project.value = ''
+    if (env.value && !envs.value.includes(env.value)) env.value = ''
+  }
   await load()
 })
 // 记住租户选择，刷新后仍停留在同一项目/环境。

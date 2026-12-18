@@ -496,7 +496,8 @@ ai:                # 仍作为全局默认值（可被 settings 覆盖）
 ### 13.2 实验室验收
 
 1. 用现有 6 个 sidecar（`project=default env=default`）跑基线通话，确认旧行为不变（拓扑/规则/AI/知识库）。
-2. 增加第二套 agent（`project=test env=stage`，回放同一 pcap）：
+2. 增加第二套 agent（`project=test env=stage`，回放**不同**的 pcap，避免 Call-ID
+   与第一租户重复；Call-ID 按 §4.4 假设全局唯一，重复回放同一 pcap 属于违约用法，只会触发多数归属告警）：
    - 列表按项目/环境筛选，两个租户的通话互不混淆；
    - 同名 agent（kamailio）在两个租户下都显示在线，指标/跳流不串；
    - 第二套环境配置不同的组件 IP，拓扑/规则归属正确。

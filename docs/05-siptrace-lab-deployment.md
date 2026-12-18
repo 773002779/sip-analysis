@@ -365,12 +365,18 @@ M7 起 agent 配置新增两个租户键，server 单实例按 `(project, env)` 
 | `project` | `default` | 项目（多租户一级键） |
 | `env` | `default` | 环境（二级键，**一套集群一个环境**） |
 
-- 字符集 `[A-Za-z0-9._-]`、非空、长度 ≤64；非法值在 agent 启动/上报时直接报错。
-- 升级顺序：**先升 agent，再升 server**。旧 agent 上报的批次没有租户字段，
-  server 按 `default/default` 落库；Call-ID 仍按 RFC 3261 全局唯一假设关联。
+- 字符集 `[A-Za-z0-9._-]`、非空、长度 ≤64；非法值在 agent 启动时直接报错；
+  上报批次里 `project/env` 为空/非法时 server **整批拒绝**（不落半批数据）。
+- 升级顺序：**必须先升 agent，再升 server**。M7 之前的 agent 不带租户字段，
+  新 server 会拒绝其批次；滚动升级时请先全量替换采集侧。
 - `agents`/`rtp_hop_streams` 主键已改为复合键 `(project, env, ...)`，不同环境
   同名 `agent_id`（如都叫 `kamailio`）互不覆盖；迁移会自动重建旧库表并回填
   `default/default`。
+- **Call-ID 仍是全局主键**（RFC 3261 假设 Call-ID 全局唯一）。若同一 Call-ID
+  的消息跨租户出现（例如把同一份 pcap 原样回放到两个环境、或 agent 的
+  `project/env` 配错），收尾按**多数归属**决定通话租户并打印告警日志，详情/
+  合组/诊断只使用该租户的消息，不跨租户合并；少数租户的消息仍保留在
+  `signaling_msgs` 供排查。
 - 组件清单按环境覆盖：`GET/PUT` 管理接口（M7.2 管理台）写入 `env_configs`，
   server 端 `topology.InventoryProvider` 按 `(project, env)` 缓存；未配置的环境
   回退到 `server.yaml` 的全局 `topology.components`。
@@ -389,11 +395,12 @@ M7 起 agent 配置新增两个租户键，server 单实例按 `(project, env)` 
    （M7.2 起），否则回退全局清单；
 4. 在列表页选择该环境即可只看本环境通话；不同环境的数据互不影响。
 
-实验室复验（双租户）步骤：另起一个 `project: test / env: stage` 的 agent
-（可用 `replay_pcap` 回放同一份 pcap），确认 `/api/meta/projects` 同时出现
-`default/lab` 与 `test/stage`、`GET /api/calls?project=test&env=stage` 只返回
-回放数据、两套环境的 hop 流计数互不覆盖。**2026-12-18 本机无法连通实验室
-VM（192.168.21.142 关机），该项待 VM 恢复后补跑。**
+实验室复验（双租户）步骤：另起一个 `project: test / env: stage` 的 agent，
+**回放与现有环境不同的 pcap**（如现有环境用 `basic_call.pcap`、新环境用
+`hop_a.pcap`，避免 Call-ID 与已有环境重复），确认 `/api/meta/projects` 同时
+出现 `default/default` 与 `test/stage`、`GET /api/calls?project=test&env=stage`
+只返回回放数据、两套环境的 hop 流计数互不覆盖。**2026-12-18 本机无法连通
+实验室 VM（192.168.21.142 关机），该项待 VM 恢复后补跑。**
 
 ## 10. 复现与清理
 

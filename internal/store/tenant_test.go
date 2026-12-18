@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestAgentAndHopStreamsTenantIsolation：同名 agent/hop 在不同 (project, env)
 // 下各自登记与聚合，互不覆盖；TouchAgent 只刷新本租户的 last_seen。
@@ -94,5 +97,99 @@ func TestCallIDsByHopsTimeTenant(t *testing.T) {
 	}
 	if got, _ := st.ListCallIDsByHopsTime("test", "stage", []string{"kam1"}, 0, 2000); len(got) != 1 || got[0] != "b1" {
 		t.Fatalf("另一租户候选错误: %v", got)
+	}
+}
+
+// TestCallDetailFiltersTenant：同一 Call-ID 在多个租户出现（违约回放/配置
+// 错误）时，详情只返回 calls 行归属租户的消息，不跨租户合并。
+func TestCallDetailFiltersTenant(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "c1", From: "100", To: "200",
+		Project: "demo", Env: "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []MsgRow{
+		{CallID: "c1", Hop: "kam-a", Ts: 1, Method: "INVITE", IsRequest: true, Raw: "r1",
+			Project: "demo", Env: "lab"},
+		{CallID: "c1", Hop: "kam-b", Ts: 2, Method: "INVITE", IsRequest: true, Raw: "r2",
+			Project: "test", Env: "stage"},
+	}
+	if err := st.SaveMsgsHop("kam-a", rows); err != nil {
+		t.Fatal(err)
+	}
+	_, msgs, err := st.CallDetail("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].Project != "demo" || msgs[0].Env != "lab" {
+		t.Fatalf("详情应只含 demo/lab 消息: %+v", msgs)
+	}
+}
+
+// TestListProjectEnvsTenantAggregation：项目→环境聚合按租户分别统计，同名
+// agent 不互相覆盖，24h 通话/问题计数互不串。
+func TestListProjectEnvsTenantAggregation(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now().UnixMilli()
+	for _, tn := range [][2]string{{"demo", "lab"}, {"test", "stage"}} {
+		if err := st.UpsertAgent(tn[0], tn[1], "kamailio", "h", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.UpsertCall(CallRow{CallID: "c1", Project: "demo", Env: "lab",
+		StartedAt: now, HasProblem: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(CallRow{CallID: "c2", Project: "test", Env: "stage",
+		StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListProjectEnvs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("应有 2 个租户，got %+v", rows)
+	}
+	got := map[string]ProjectEnv{}
+	for _, r := range rows {
+		got[r.Project+"/"+r.Env] = r
+	}
+	if d := got["demo/lab"]; d.AgentsOnline != 1 || d.Calls24h != 1 || d.Problems24h != 1 {
+		t.Fatalf("demo/lab 聚合错误: %+v", d)
+	}
+	if s := got["test/stage"]; s.AgentsOnline != 1 || s.Calls24h != 1 || s.Problems24h != 0 {
+		t.Fatalf("test/stage 聚合错误: %+v", s)
+	}
+}
+
+// TestUpsertAIJobTenant：AI 任务从 calls 行带入租户，供按项目清理；通话不存在
+// 时回落 default/default 而不是 NULL。
+func TestUpsertAIJobTenant(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "c1", Project: "demo", Env: "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAIJob("c1", "h1", "", 100); err != nil {
+		t.Fatal(err)
+	}
+	var project, env string
+	if err := st.db.QueryRow("SELECT project,env FROM ai_jobs WHERE call_id='c1'").
+		Scan(&project, &env); err != nil {
+		t.Fatal(err)
+	}
+	if project != "demo" || env != "lab" {
+		t.Fatalf("ai_jobs 租户错误: %s/%s", project, env)
+	}
+	// 通话不存在：回落 default/default。
+	if err := st.UpsertAIJob("no-such", "h2", "", 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow("SELECT project,env FROM ai_jobs WHERE call_id='no-such'").
+		Scan(&project, &env); err != nil {
+		t.Fatal(err)
+	}
+	if project != "default" || env != "default" {
+		t.Fatalf("未知通话应回落 default/default: %s/%s", project, env)
 	}
 }

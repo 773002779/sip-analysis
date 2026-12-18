@@ -36,7 +36,7 @@ RTP/RTCP 媒体统计 → 规则诊断 → Web 上屏。面向 kamailio / FreeSW
   同一 Call-ID 在不同机器出现 = 同一对话的不同 hop 观测。
 - **多集群**：agent 配置 `project/env` 标注所属项目与环境（一套集群一个环境，
   默认 `default/default`），server 单实例接收，数据按 `(project, env)` 隔离；
-  列表页可按项目/环境筛选，组件清单也按环境覆盖（见 [docs/05](docs/05-siptrace-lab-deployment.md) §10）。
+  列表页可按项目/环境筛选，组件清单也按环境覆盖（见 [docs/05](docs/05-siptrace-lab-deployment.md) §9.1）。
 - server 是唯一聚合点：`Call-ID + From/To` 关联对话，媒体腿模型描述
   “1 个对话组 + N 条腿”（B2BUA 场景 caller↔FS、FS↔callee 两条腿）。
 - 跨 hop 的“报文出现/缺失”模式用于段间定位：RTP 在 A 机观测到、B 机没观测到 →
