@@ -6,6 +6,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"siptrace/internal/auth"
 	"siptrace/internal/config"
 	"siptrace/internal/store"
 	"siptrace/internal/topology"
@@ -22,6 +23,7 @@ type Options struct {
 	Inventories *topology.InventoryProvider
 	AIEnabled   bool
 	Analyze     func(callID, symptom string) error // nil = AI 未启用
+	Admin       *auth.Service                      // nil = 不注册管理认证路由
 }
 
 // New 构建 HTTP 服务（M2: 叠加 /metrics；M4: 详情拓扑/根因/AI）。
@@ -42,6 +44,12 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		w.Write([]byte(`{"ok":true}`))
 	})
 	mux.Handle("GET /metrics", promhttp.Handler())
+	if o.Admin != nil {
+		mux.HandleFunc("POST /api/admin/login", handleAdminLogin(o.Admin))
+		mux.HandleFunc("POST /api/admin/logout", adminAuth(o.Admin, handleAdminLogout(o.Admin)))
+		mux.HandleFunc("GET /api/admin/me", adminAuth(o.Admin, handleAdminMe(o.Admin)))
+		mux.HandleFunc("POST /api/admin/password", adminAuth(o.Admin, handleAdminPassword(o.Admin)))
+	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
 	return mux
