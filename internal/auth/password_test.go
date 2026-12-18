@@ -82,6 +82,7 @@ func TestVerifyPasswordRejectsMalformed(t *testing.T) {
 	for _, bad := range []string{
 		"", "md5$1$a$b", "pbkdf2-sha256$x$a$b", "pbkdf2-sha256$1$!!$!!",
 		"pbkdf2-sha256$1$", tampered,
+		"pbkdf2-sha256$5000001$" + parts[2] + "$" + parts[3],
 	} {
 		if VerifyPassword(bad, "correct horse battery") {
 			t.Fatalf("非法/被篡改哈希不应通过: %q", bad)

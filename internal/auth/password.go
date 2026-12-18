@@ -20,6 +20,7 @@ const (
 	minPassword  = 10
 	// passwordAlphabet 去掉 0/O/1/l/I 等易混字符。
 	passwordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+	maxPBKDF2Iter    = 5000000 // 库中迭代数的上限：防止被改成极大值后每次校验长时间占 CPU（约为现行值的 24 倍余量）
 )
 
 // HashPassword 生成 pbkdf2-sha256$210000$<salt-b64>$<hash-b64>。
@@ -44,7 +45,7 @@ func VerifyPassword(encoded, pw string) bool {
 		return false
 	}
 	iter, err := strconv.Atoi(parts[1])
-	if err != nil || iter <= 0 {
+	if err != nil || iter <= 0 || iter > maxPBKDF2Iter {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[2])

@@ -1,6 +1,9 @@
 package auth
 
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -68,5 +71,29 @@ func TestSecretRejectsTamperAndBadMaster(t *testing.T) {
 	}
 	if MaskSecret("abcd") != "****" || MaskSecret("abcde") != "****bcde" {
 		t.Fatalf("掩码规则错误: %q %q", MaskSecret("abcd"), MaskSecret("abcde"))
+	}
+}
+
+// TestSecretBindsContext 用固定 nonce、按约定附加数据手工加密出的「黄金密文」
+// 钉住落库格式：加解密任一侧漏传附加数据 siptrace-ai-key-v1 都无法还原。
+func TestSecretBindsContext(t *testing.T) {
+	master := make([]byte, 32)
+	for i := range master {
+		master[i] = byte(i)
+	}
+	block, err := aes.NewCipher(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := bytes.Repeat([]byte{7}, gcm.NonceSize())
+	sealed := gcm.Seal(nil, nonce, []byte("sk-golden"), []byte("siptrace-ai-key-v1"))
+	enc := "enc:v1:" + base64.StdEncoding.EncodeToString(append(nonce, sealed...))
+	got, err := DecryptSecret(master, enc)
+	if err != nil || got != "sk-golden" {
+		t.Fatalf("按约定格式加密的密文应能解出: %q err=%v", got, err)
 	}
 }
