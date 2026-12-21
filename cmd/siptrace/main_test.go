@@ -175,6 +175,29 @@ func TestRunMaintenancePurgesOnNotify(t *testing.T) {
 	waitFor("agentonly 跳流清理", hopGone)
 	waitFor("过期会话清理", sessionGone)
 
+	// YAML retention_days 非法（0）时维护协程必须回落 30 天，而不是把 0 当
+	// 「立刻过期」清光。gamma 只有一条 10 天前的跳流（在长命协程启动清理完成
+	// 之后再插入，避免被 7 天默认的启动 purge 竞争删除）：回落 30 天 → 保留；
+	// 若守卫被删（days=0 → cutoff=now）→ 被删，测试失败。
+	scfgBad := config.ServerConfig{RetentionDays: 0}
+	if err := st.UpsertAgent("gamma", "lab", "kam2", "h2", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertHopStreams("gamma", "lab", "kam2", []store.HopStreamRow{
+		{SrcIP: "10.1.0.1", DstIP: "10.1.0.2", SrcPort: 1, DstPort: 2, SSRC: 2, Packets: 1,
+			LastTs: time.Now().Add(-10 * 24 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 探针用独立的短命维护协程：ctx 先取消——启动清理在进入 select 循环前
+	// 执行，跑完 purge 后立即退出，不与上面的长命协程抢锁。
+	gctx, gcancel := context.WithCancel(context.Background())
+	gcancel()
+	runMaintenance(gctx, server.NewRuntime(st, scfgBad), st, scfgBad, make(chan struct{}, 1))
+	if rows, _ := st.ListHopStreams("gamma", "lab", "kam2"); len(rows) != 1 {
+		t.Fatalf("YAML retention_days=0 非法应回落 30 天保留 gamma 跳流: %+v", rows)
+	}
+
 	// beta 启动时按 90 天保留不应被删。
 	if calls, _ := st.ListCalls(store.CallFilter{Limit: 10, Project: "beta"}); len(calls) != 1 {
 		t.Fatalf("通知前 beta 通话应仍存在（90 天保留），got %+v", calls)
