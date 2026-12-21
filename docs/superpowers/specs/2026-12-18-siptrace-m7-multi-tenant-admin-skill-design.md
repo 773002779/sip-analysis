@@ -450,6 +450,8 @@ skill_versions (
 | PUT | `/api/admin/skill` | 按作用域 |
 | GET | `/api/admin/skill/versions?scope=` | 按作用域 |
 | POST | `/api/admin/skill/versions/{version}/restore` | 按作用域 |
+| PUT | `/api/admin/skill/enabled` | 按作用域 |
+| POST | `/api/admin/skill/builtin` | 按作用域 |
 | GET | `/api/admin/audit?project=&limit=` | 项目隔离 |
 
 - 统一错误格式：`{"error":"..."}`；401 未登录、403 需改密/无权限、404 越权/不存在、409 冲突、429 限流。

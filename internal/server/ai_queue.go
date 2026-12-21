@@ -87,6 +87,12 @@ func (q *AIQueue) clientFor(project string) (*ai.Client, error) {
 	return ai.NewClientWithKey(cfg, key), nil
 }
 
+// EnabledFor 返回项目当前是否启用 AI（详情页开关与手动触发共用）。
+func (q *AIQueue) EnabledFor(project string) bool {
+	_, err := q.clientFor(defaultIfEmpty(project))
+	return err == nil
+}
+
 // inventoryOf 返回该租户的组件清单（无按租户提供者时用全局清单）。
 func (q *AIQueue) inventoryOf(project, env string) *topology.Inventory {
 	if q.opt.Inventory != nil {

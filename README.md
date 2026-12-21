@@ -149,6 +149,19 @@ P0 校验：agent 侧 `batch_ms/queue_size/stream_interval_sec/ring_bytes` 必�
 server 侧 `idle_timeout_sec/retention_days/b2bua_window_ms` 必须为正；`topology`
 组件名唯一/IP 合法/role 枚举；`ai.enabled` 时 base_url/model/trigger 必填。
 
+### AI 诊断 Skill 与按项目开关
+
+AI 深度诊断的提示词由「诊断 Skill」驱动：全局默认手册（global）+ 项目覆盖
+（project），支持版本历史、回滚、恢复内置默认与恢复继承，管理台「诊断 Skill」
+标签页维护。内置手册要点：只诊断通话、七步流程、常见模式库、置信度校准、
+输出要求与反例。服务端护栏：严格 JSON 解析拒绝未知字段、组件/组件段对账
+（对照按租户组件清单，清单外组件清空）、失败置 `error` 不落结论、结果带
+`skill_scope/skill_version/model` 元数据。
+
+AI 配置支持按项目覆盖并热生效（管理台项目设置保存后下一个任务即用新值）；
+项目关闭 AI 时手动诊断接口返回 409。公开诊断接口 `POST /api/calls/{callID}/analyze`
+按 IP 限流：每分钟 10 次、每小时 60 次。
+
 ## Web UI 与 API
 
 Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
@@ -173,6 +186,14 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
   - `GET /api/kb`：知识库案例列表；
   - `GET /api/health`：`{"ok":true}`；
   - `GET /metrics`：Prometheus 文本输出。
+- 管理 API（需登录会话）：
+  - `GET /api/admin/skill?scope=global|project:<p>`：作用域的 Skill 管理视图
+    （`record` 自己的记录、`effective` 实际生效内容、`source` 来源 project/global/none）；
+  - `GET /api/admin/skill/versions?scope=`：版本历史（倒序，不含内容）；
+  - `PUT /api/admin/skill`：保存内容为新版本并启用（`{scope, content, note}`，内容 ≤64KB）；
+  - `POST /api/admin/skill/versions/{version}/restore`：回滚（以旧内容生成新版本）；
+  - `PUT /api/admin/skill/enabled`：启停（项目作用域停用 = 恢复继承全局）；
+  - `POST /api/admin/skill/builtin`：恢复内置默认（生成新版本）。
 
 ## `/metrics` 指标
 

@@ -36,6 +36,7 @@ import (
 	"siptrace/internal/pipeline"
 	"siptrace/internal/server"
 	"siptrace/internal/settings"
+	"siptrace/internal/skill"
 	"siptrace/internal/store"
 	"siptrace/internal/web"
 )
@@ -278,9 +279,17 @@ func runServer(cfg config.ServerConfig) error {
 		}
 	}()
 
+	// 诊断 Skill：首次启动写入内置默认手册（global v1），失败仅记日志不中断启动。
+	skills := skill.NewService(st)
+	if err := skills.Bootstrap(time.Now().UnixMilli(), "system"); err != nil {
+		log.Printf("初始化诊断 Skill 失败: %v", err)
+	}
 	// AI 异步队列：收尾侧覆盖度评估自动入队 + 详情页手动触发；
 	// 未启用（ai.enabled=false）时 Run/Enqueue 均为空操作。
-	aiq := server.NewAIQueue(st, cfg)
+	aiq := server.NewAIQueue(st, cfg, server.AIOptions{
+		DecryptKey: adminSvc.DecryptKey,        // 库中加密的模型 Key
+		Inventory:  rt.InventoryProvider().For, // 按租户的组件清单（对账 AI 结论用）
+	})
 	rt.SetAIQueue(aiq)
 	go aiq.Run(ctx)
 
@@ -290,12 +299,15 @@ func runServer(cfg config.ServerConfig) error {
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
 		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
-			Components:   cfg.Topology.Components,
-			Inventories:  rt.InventoryProvider(),
-			Admin:        adminSvc,
-			AIEnabled:    cfg.AIEnabled(),
-			Analyze:      aiq.Enqueue,
-			ServerConfig: cfg,
+			Components:     cfg.Topology.Components,
+			Inventories:    rt.InventoryProvider(),
+			Admin:          adminSvc,
+			AIEnabled:      cfg.AIEnabled(),
+			AIEnabledFor:   aiq.EnabledFor,
+			Skills:         skills,
+			Analyze:        aiq.Enqueue,
+			AnalyzeLimiter: web.NewAnalyzeLimiter(),
+			ServerConfig:   cfg,
 			RetentionChanged: func() {
 				select {
 				case retentionNotify <- struct{}{}:

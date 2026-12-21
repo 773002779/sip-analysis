@@ -415,3 +415,24 @@ func TestQueuePerTenantInventory(t *testing.T) {
 		t.Fatalf("default 租户（无 sbc）应清空清单外组件: %q %v", c2.AIStatus, got2["component"])
 	}
 }
+
+func TestAIQueueEnabledFor(t *testing.T) {
+	st := openTestStore(t)
+	q := NewAIQueue(st, aiTestConfig("uncovered", "http://127.0.0.1:1/v1"))
+	if !q.EnabledFor("") {
+		t.Fatal("默认项目（全局启用）应返回 true")
+	}
+	if !q.EnabledFor("demo") {
+		t.Fatal("未覆盖的项目应继承全局启用，返回 true")
+	}
+	off := false
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("demo"), settings.AIOverride{Enabled: &off}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	if q.EnabledFor("demo") {
+		t.Fatal("项目 AI 配置 enabled=false 时 EnabledFor 应返回 false")
+	}
+	if !q.EnabledFor("") {
+		t.Fatal("项目关闭不影响默认项目，默认项目仍应为 true")
+	}
+}
