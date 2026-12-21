@@ -268,3 +268,26 @@ CREATE TABLE IF NOT EXISTS settings (
 const indexM72SQL = `
 CREATE INDEX IF NOT EXISTS idx_admins_project ON admins(project);
 `
+
+// M7.3：诊断 Skill——skills 是各作用域的当前记录（global | project:<name>），
+// skill_versions 保存每次编辑的版本（内容不可变，回滚也生成新版本）。
+const schemaM73SQL = `
+CREATE TABLE IF NOT EXISTS skills (
+    scope           TEXT PRIMARY KEY,          -- global | project:<name>
+    name            TEXT NOT NULL,             -- global 或项目名
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    current_version INTEGER NOT NULL,
+    updated_at      INTEGER,
+    updated_by      TEXT
+);
+CREATE TABLE IF NOT EXISTS skill_versions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope       TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    content     TEXT NOT NULL,
+    note        TEXT,
+    created_by  TEXT,
+    created_at  INTEGER,
+    UNIQUE(scope, version)
+);
+`

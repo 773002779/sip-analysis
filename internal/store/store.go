@@ -159,6 +159,9 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(indexM72SQL); err != nil {
 		return nil, fmt.Errorf("索引M7.2: %w", err)
 	}
+	if err := migrateM73(db); err != nil {
+		return nil, fmt.Errorf("建表M7.3: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
