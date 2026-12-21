@@ -2,15 +2,20 @@
 // AdminRoot：管理台外壳。挂载时探测会话（me()）：
 //   未登录 → Login；must_change_password → ChangePassword；正常 → 标签页容器。
 // setAuthHandlers 注册全局 401/需改密回调：任何管理请求失效时统一切回对应页面。
-// TAB_COMPONENTS 目前只有 skill 占位——各标签页组件随 Task 6–8 陆续挂入。
+// TAB_COMPONENTS 随 Task 7/8 继续补齐；skill 在 Task 9 前用占位文案。
 import { onMounted, ref, shallowRef } from 'vue'
 import { ApiError, adminApi, setAuthHandlers } from '../../adminApi'
 import { canSeeTab, tabsFor } from '../../adminModel'
 import TopBar from '../../components/admin/TopBar.vue'
 import ChangePassword from './ChangePassword.vue'
 import Login from './Login.vue'
+import OverviewTab from './OverviewTab.vue'
+import SettingsTab from './SettingsTab.vue'
 
-const TAB_COMPONENTS = {}
+const TAB_COMPONENTS = {
+  overview: OverviewTab,
+  settings: SettingsTab,
+}
 
 const state = ref('loading') // loading | login | change | ok
 const me = ref(null)
