@@ -3,12 +3,20 @@
 // 保留天数、AI 摘要含来源徽章、密钥状态）。超管可新增项目与编辑项目（显示名/启停）。
 import { computed, onMounted, ref } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
-import { fmtTime, sourceLabel } from '../../adminModel'
+import { fmtTime } from '../../adminModel'
 
 const props = defineProps({
   me: { type: Object, required: true },
 })
 const emit = defineEmits(['refresh-me'])
+
+// aiSourceText 把概览 AI 摘要里 model 字段的来源转成徽章文案。
+function aiSourceText(source) {
+  const s = source?.model || 'yaml'
+  if (s === 'project') return '项目覆盖'
+  if (s === 'global') return '全局覆盖'
+  return 'YAML 默认'
+}
 
 const data = ref(null)          // overview 响应
 const loading = ref(false)
@@ -165,7 +173,7 @@ onMounted(load)
             AI 摘要：
             <span class="pill" :class="p.ai?.enabled ? 'pill-ok' : 'pill-problem'">{{ p.ai?.enabled ? '已启用' : '停用' }}</span>
             <span class="mono">{{ p.ai?.model || '—' }}</span>
-            <span class="pill pill-info">{{ sourceLabel(p.ai?.source, 'model', 'project') }}</span>
+            <span class="pill pill-info">{{ aiSourceText(p.ai?.source) }}</span>
           </div>
           <div>密钥状态：<span class="pill" :class="p.apiKeySet ? 'pill-ok' : 'pill-problem'">{{ p.apiKeySet ? '已配置' : '未配置' }}</span></div>
           <div class="meta">创建时间：{{ fmtTime(p.createdAt) }}</div>

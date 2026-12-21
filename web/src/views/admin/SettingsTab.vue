@@ -5,7 +5,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import {
-  MAX_RETENTION_DAYS, TRIGGER_OPTIONS, aiOverridePayload, settingsToForm, sourceLabel,
+  AI_FIELDS, MAX_RETENTION_DAYS, TRIGGER_OPTIONS, aiOverridePayload, settingsToForm, sourceLabel,
   validateSettingsForm,
 } from '../../adminModel'
 
@@ -72,11 +72,15 @@ async function load() {
   }
 }
 
-function markSource(scopeKind) {
-  // 保存成功后本地把改动字段的来源切到当前 scope，立即反馈，不必重拉。
-  for (const k of Object.keys(aiSource.value)) {
-    aiSource.value = { ...aiSource.value, [k]: scopeKind === 'project' ? 'project' : 'global' }
+function markSource(payload, scopeKind) {
+  // 保存成功后本地只把本次提交的字段来源切到当前 scope（立即反馈，不必重拉）。
+  const apiToKey = Object.fromEntries(AI_FIELDS.map((f) => [f.api, f.key]))
+  const next = { ...aiSource.value }
+  for (const api of Object.keys(payload)) {
+    const k = apiToKey[api]
+    if (k) next[k] = scopeKind === 'project' ? 'project' : 'global'
   }
+  aiSource.value = next
 }
 
 async function save() {
@@ -91,7 +95,7 @@ async function save() {
     if (!isGlobal.value) {
       await adminApi.putRetention(project.value, Number(form.value.retentionDays))
     }
-    markSource(isGlobal.value ? 'global' : 'project')
+    markSource(payload, isGlobal.value ? 'global' : 'project')
     saveOk.value = isGlobal.value ? '全局默认已保存' : '参数已保存并生效'
     if (!isGlobal.value) await load()
   } catch (e) {

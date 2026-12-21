@@ -1,5 +1,5 @@
 <script setup>
-// AuditTab：审计日志（最近 200 条）。项目管理员恒为本项目；超管可切全部/单项目。
+// AuditTab：审计日志（最近 200 条）。项目管理员恒为本项目；超管可切全部/任一项目。
 import { onMounted, ref } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import { fmtTime } from '../../adminModel'
@@ -12,6 +12,18 @@ const rows = ref([])
 const loading = ref(false)
 const error = ref('')
 const project = ref(props.me.role === 'super' ? '' : (props.me.project || ''))
+const projectOptions = ref([])
+
+async function loadProjects() {
+  if (props.me.role !== 'super') return
+  try {
+    const out = await adminApi.projects()
+    projectOptions.value = Array.isArray(out.projects) ? out.projects : []
+  } catch {
+    // 项目列表失败不阻塞审计查询；下拉退化为「全部项目」。
+    projectOptions.value = []
+  }
+}
 
 async function load() {
   loading.value = true
@@ -26,7 +38,10 @@ async function load() {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await loadProjects()
+  await load()
+})
 </script>
 
 <template>
@@ -37,7 +52,7 @@ onMounted(load)
         <label>项目</label>
         <select v-model="project" style="min-width:160px" @change="load">
           <option value="">全部项目</option>
-          <option :value="me.project">{{ me.project }}</option>
+          <option v-for="p in projectOptions" :key="p.name" :value="p.name">{{ p.displayName || p.name }}（{{ p.name }}）</option>
         </select>
       </div>
       <div v-else class="field">

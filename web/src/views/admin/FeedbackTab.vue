@@ -21,6 +21,7 @@ const f = reactive({ q: '', env: '', since: '', until: '' })
 
 // 展开的反馈表单：callId → 表单状态
 const openCall = ref('')
+const result = ref('')
 const form = reactive({ rootCause: '', component: '', notes: '', writeRule: false })
 const fbBusy = ref(false)
 const fbMsg = ref('')
@@ -53,6 +54,7 @@ async function load() {
 
 function reset() {
   Object.assign(f, { q: '', env: '', since: '', until: '' })
+  result.value = ''
   load()
 }
 
@@ -65,6 +67,7 @@ function toggleRow(callId) {
   Object.assign(form, { rootCause: '', component: '', notes: '', writeRule: false })
   fbMsg.value = ''
   fbErr.value = ''
+  result.value = ''
 }
 
 async function submitFeedback(callId) {
@@ -79,7 +82,8 @@ async function submitFeedback(callId) {
     const out = await adminApi.feedback(callId, feedbackPayload(form))
     const parts = [`知识库案例 #${out.kbId}`]
     if (out.ruleId) parts.push(`自定义规则 ${out.ruleId}`)
-    fbMsg.value = `已提交：${parts.join('，')}`
+    // 成功提示放在表格上方的横幅里：行折叠后用户仍能看到结果。
+    result.value = `通话 ${callId} 反馈已提交：${parts.join('，')}`
     openCall.value = ''
     await load()
   } catch (e) {
@@ -120,6 +124,7 @@ onMounted(load)
       </div>
     </div>
     <p v-if="error" class="note">{{ error }}</p>
+    <p v-else-if="result" class="banner">{{ result }}</p>
 
     <table class="tb" v-if="calls.length">
       <thead>
