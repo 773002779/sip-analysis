@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"siptrace/internal/config"
 	"siptrace/internal/store"
@@ -117,7 +118,7 @@ func TestBuildPromptMetadataOnly(t *testing.T) {
 		Call: store.CallRow{CallID: "c1", From: "a@x", To: "b@y", State: "已结束", HasProblem: true},
 		Msgs: []store.MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true, SrcIP: "10.0.0.1", Hop: "kamailio"},
 			{CallID: "c1", Ts: 200, Status: "200 OK", SrcIP: "10.0.0.2", Hop: "freeswitch", Raw: "RAW-LEAK"}},
-		Streams: []store.StreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", Packets: 100, Lost: 5, MaxJitterMs: 3.2}},
+		Streams:  []store.StreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", Packets: 100, Lost: 5, MaxJitterMs: 3.2}},
 		Findings: []store.FindingRow{{RuleID: "R-MEDIA-03", Severity: "严重", Text: "媒体单向", Problem: true, Segment: "a→b"}},
 	}
 	_, user := BuildPrompt(in)
@@ -135,7 +136,7 @@ func TestBuildPromptMetadataOnly(t *testing.T) {
 // 且与观测数据并列；无现象时不输出该段落。
 func TestBuildPromptSymptom(t *testing.T) {
 	in := PromptInput{
-		Call: store.CallRow{CallID: "c1", From: "a@x", To: "b@y", State: "已结束"},
+		Call:    store.CallRow{CallID: "c1", From: "a@x", To: "b@y", State: "已结束"},
 		Symptom: "用户投诉：通话前 30 秒有声，之后对方声音消失",
 	}
 	_, user := BuildPrompt(in)
@@ -145,5 +146,80 @@ func TestBuildPromptSymptom(t *testing.T) {
 	}
 	if user2 := func() string { _, u := BuildPrompt(PromptInput{Call: in.Call}); return u }(); strings.Contains(user2, "故障现象") {
 		t.Fatal("无现象时不应输出现象段落")
+	}
+}
+
+func TestParseStrictRejects(t *testing.T) {
+	cases := map[string]string{
+		"缺 problem":     `{"root_cause":"x","confidence":0.5}`,
+		"confidence 越界": `{"root_cause":"x","confidence":1.01,"problem":true}`,
+		"未知字段":          `{"root_cause":"x","confidence":0.5,"problem":true,"extra":1}`,
+		"模型伪造元数据":       `{"root_cause":"x","confidence":0.5,"problem":true,"skill_version":9}`,
+		"数组含空元素":        `{"root_cause":"x","confidence":0.5,"problem":true,"chain":["a"," "]}`,
+		"JSON 后多余文字":    `{"root_cause":"x","confidence":0.5,"problem":true} 以上是结论`,
+		"不是对象":          `["x"]`,
+	}
+	for name, in := range cases {
+		if _, err := Parse(in); err == nil {
+			t.Fatalf("%s 应被拒绝", name)
+		}
+	}
+	// 空数组合法（无故障/无关请求的拒答输出）。
+	if d, err := Parse(`{"root_cause":"x","confidence":0,"problem":false,"chain":[],"evidence":[],"next_steps":[]}`); err != nil || d.Problem {
+		t.Fatalf("空数组应合法: %+v err=%v", d, err)
+	}
+}
+
+func TestValidateAgainstInventory(t *testing.T) {
+	known := func(name string) bool { return name == "natsim" || name == "ua-b" }
+	d, w := Validate(Diagnosis{Component: "natsim", Segment: "natsim→ua-b"}, known)
+	if d.Component != "natsim" || d.Segment != "natsim→ua-b" || len(w) != 0 {
+		t.Fatalf("清单内的组件与组件段应保留: %+v %v", d, w)
+	}
+	d, w = Validate(Diagnosis{Component: "fs-9", Segment: "fs-9→ua-b"}, known)
+	if d.Component != "" || d.Segment != "" || len(w) != 2 {
+		t.Fatalf("清单外的组件、含未知段的组件段应清空并告警: %+v %v", d, w)
+	}
+	d, w = Validate(Diagnosis{Component: "whatever", Segment: "x→y"}, nil)
+	if d.Component != "whatever" || d.Segment != "x→y" || len(w) != 0 {
+		t.Fatalf("无清单（nil）时不对账: %+v %v", d, w)
+	}
+}
+
+func TestSanitizeSymptom(t *testing.T) {
+	if got := SanitizeSymptom("  听不到声音\x00\b <script>\n "); got != "听不到声音 <script>" {
+		t.Fatalf("应去控制字符与首尾空白: %q", got)
+	}
+	// 清洗不截断：长度上限由接口层校验并拒绝（沿用现有 400 行为）。
+	if n := utf8.RuneCountInString(SanitizeSymptom(strings.Repeat("症", MaxSymptomRunes+5))); n != MaxSymptomRunes+5 {
+		t.Fatalf("清洗不应截断，got %d", n)
+	}
+}
+
+func TestNewClientWithKeyOverridesEnv(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+	on := true
+	cfg := config.AIConfig{Enabled: &on, BaseURL: srv.URL + "/v1", Model: "m",
+		APIKeyEnv: "SIPTRACE_TEST_KEY_M73", TimeoutMs: 3000}
+	t.Setenv("SIPTRACE_TEST_KEY_M73", "env-key")
+	if _, err := NewClientWithKey(cfg, "db-key").Complete(context.Background(), "s", "u"); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "Bearer db-key" {
+		t.Fatalf("显式密钥优先，got %q", gotAuth)
+	}
+	if _, err := NewClientWithKey(cfg, "").Complete(context.Background(), "s", "u"); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "Bearer env-key" {
+		t.Fatalf("无显式密钥时回落环境变量，got %q", gotAuth)
+	}
+	if NewClientWithKey(cfg, "").Model() != "m" {
+		t.Fatal("Model() 应返回配置的模型名")
 	}
 }

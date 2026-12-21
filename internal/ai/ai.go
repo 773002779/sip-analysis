@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,11 +28,16 @@ type Client struct {
 	http *http.Client
 }
 
-// NewClient 构造客户端；密钥只在此处从环境变量读取一次。
+// NewClient 构造客户端；密钥从 cfg.APIKeyEnv 指向的环境变量读取（兼容旧部署）。
 func NewClient(cfg config.AIConfig) *Client {
-	key := ""
-	if env := cfg.APIKeyEnv; env != "" {
-		key = os.Getenv(env)
+	return NewClientWithKey(cfg, "")
+}
+
+// NewClientWithKey 用显式密钥构造客户端（运行时配置解密出的 Key）；
+// key 为空时回落到 cfg.APIKeyEnv 环境变量。
+func NewClientWithKey(cfg config.AIConfig, key string) *Client {
+	if key == "" && cfg.APIKeyEnv != "" {
+		key = os.Getenv(cfg.APIKeyEnv)
 	}
 	return &Client{
 		cfg:  cfg,
@@ -40,18 +46,21 @@ func NewClient(cfg config.AIConfig) *Client {
 	}
 }
 
+// Model 返回配置的模型名（写结果元数据用）。
+func (c *Client) Model() string { return c.cfg.Model }
+
 // chatMessage / chatRequest / chatResponse 是协议的最小子集。
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
 type chatRequest struct {
-	Model         string        `json:"model"`
-	Messages      []chatMessage `json:"messages"`
-	Temperature   float64       `json:"temperature"`
-	MaxTokens     int           `json:"max_tokens"`
-	RespFormat    *respFormat   `json:"response_format,omitempty"`
-	Stream        bool          `json:"stream"`
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	Temperature float64       `json:"temperature"`
+	MaxTokens   int           `json:"max_tokens"`
+	RespFormat  *respFormat   `json:"response_format,omitempty"`
+	Stream      bool          `json:"stream"`
 }
 type respFormat struct {
 	Type string `json:"type"`
@@ -148,31 +157,82 @@ type Diagnosis struct {
 	Chain      []string `json:"chain,omitempty"`
 	Evidence   []string `json:"evidence,omitempty"`
 	NextSteps  []string `json:"next_steps,omitempty"`
+
+	// 以下三个字段由服务端写入（不来自模型）：所用 Skill 与模型，供追溯。
+	SkillScope   string `json:"skill_scope,omitempty"`
+	SkillVersion int    `json:"skill_version,omitempty"`
+	Model        string `json:"model,omitempty"`
 }
 
-// Parse 严格解析模型输出：剥掉可能的 ```json 围栏后必须为 JSON 对象，
-// root_cause 非空、confidence 在 0..1。
-func Parse(content string) (Diagnosis, error) {
-	s := strings.TrimSpace(content)
-	if i := strings.Index(s, "```"); i >= 0 { // LLM 常见围栏：剥掉取中间 JSON
-		rest := strings.TrimPrefix(s[i:], "```")
+// ErrDisabled 表示有效 AI 配置未启用（Web 层把手动触发映射为 409）。
+var ErrDisabled = errors.New("该项目的 AI 诊断未启用")
+
+// rawDiagnosis 是模型输出的严格形状：confidence/problem 必须出现；
+// schema 之外的字段（含 skill_scope/skill_version/model）由 DisallowUnknownFields 拒绝。
+type rawDiagnosis struct {
+	RootCause  string   `json:"root_cause"`
+	Segment    string   `json:"segment"`
+	Component  string   `json:"component"`
+	Confidence *float64 `json:"confidence"`
+	Problem    *bool    `json:"problem"`
+	Chain      []string `json:"chain"`
+	Evidence   []string `json:"evidence"`
+	NextSteps  []string `json:"next_steps"`
+}
+
+// fence 是 Markdown 代码围栏（三个反引号；用 Repeat 构造，避免源码里出现字面量）。
+var fence = strings.Repeat("`", 3)
+
+// stripFence 剥掉 LLM 常见的 json 代码围栏，取中间的 JSON。
+func stripFence(s string) string {
+	if i := strings.Index(s, fence); i >= 0 {
+		rest := strings.TrimPrefix(s[i:], fence)
 		rest = strings.TrimPrefix(rest, "json")
-		if j := strings.LastIndex(rest, "```"); j >= 0 {
+		if j := strings.LastIndex(rest, fence); j >= 0 {
 			rest = rest[:j]
 		}
 		s = strings.TrimSpace(rest)
 	}
-	var d Diagnosis
-	if err := json.Unmarshal([]byte(s), &d); err != nil {
+	return s
+}
+
+// Parse 严格解析模型输出：剥掉围栏后必须恰好是一个 JSON 对象，不允许
+// schema 之外的字段；root_cause 非空、confidence 必须出现且在 0..1、
+// problem 必须出现且为布尔；数组字段若出现则不能含空白元素。
+func Parse(content string) (Diagnosis, error) {
+	dec := json.NewDecoder(strings.NewReader(stripFence(strings.TrimSpace(content))))
+	dec.DisallowUnknownFields()
+	var raw rawDiagnosis
+	if err := dec.Decode(&raw); err != nil {
 		return Diagnosis{}, fmt.Errorf("AI 输出不是合法 JSON: %w", err)
 	}
-	if strings.TrimSpace(d.RootCause) == "" {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Diagnosis{}, fmt.Errorf("AI 输出在 JSON 对象之后还有多余内容")
+	}
+	if strings.TrimSpace(raw.RootCause) == "" {
 		return Diagnosis{}, fmt.Errorf("AI 输出缺少 root_cause")
 	}
-	if d.Confidence < 0 || d.Confidence > 1 {
-		return Diagnosis{}, fmt.Errorf("AI 输出 confidence 越界: %v", d.Confidence)
+	if raw.Confidence == nil {
+		return Diagnosis{}, fmt.Errorf("AI 输出缺少 confidence")
 	}
-	return d, nil
+	if *raw.Confidence < 0 || *raw.Confidence > 1 {
+		return Diagnosis{}, fmt.Errorf("AI 输出 confidence 越界: %v", *raw.Confidence)
+	}
+	if raw.Problem == nil {
+		return Diagnosis{}, fmt.Errorf("AI 输出缺少 problem")
+	}
+	for name, arr := range map[string][]string{"chain": raw.Chain, "evidence": raw.Evidence, "next_steps": raw.NextSteps} {
+		for _, e := range arr {
+			if strings.TrimSpace(e) == "" {
+				return Diagnosis{}, fmt.Errorf("AI 输出 %s 含空元素", name)
+			}
+		}
+	}
+	return Diagnosis{
+		RootCause: strings.TrimSpace(raw.RootCause), Segment: strings.TrimSpace(raw.Segment),
+		Component: strings.TrimSpace(raw.Component), Confidence: *raw.Confidence, Problem: *raw.Problem,
+		Chain: raw.Chain, Evidence: raw.Evidence, NextSteps: raw.NextSteps,
+	}, nil
 }
 
 // PromptInput 是构建 prompt 所需的全部观测（来自同一 B2BUA 组的合并）。
