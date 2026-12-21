@@ -337,3 +337,42 @@ func TestEffectiveAIYAMLDefaults(t *testing.T) {
 		t.Fatalf("YAML enabled=true 应启用: %+v err=%v", ai, err)
 	}
 }
+
+// TestAIClientConfigAndValidate 覆盖 ClientConfig（转 config.AIConfig + 明文 Key）
+// 与 Validate（启用时的最低可用性校验），以及解密失败视为未配置的回落。
+func TestAIClientConfigAndValidate(t *testing.T) {
+	st := openSettingsStore(t)
+	on := true
+	def := config.AIConfig{Enabled: &on, BaseURL: "http://yaml/v1", Model: "yaml-model",
+		TimeoutMs: 5000, MaxTokens: 100, Temperature: 0, Trigger: "uncovered"}
+	a, err := EffectiveAI(st, "demo", def, func(string) (string, error) { return "", errors.New("no key") })
+	if err != nil || a.BaseURL != "http://yaml/v1" {
+		t.Fatalf("应回落 YAML 默认: %+v err=%v", a, err)
+	}
+	cfg, key := a.ClientConfig()
+	if cfg.BaseURL != "http://yaml/v1" || cfg.Model != "yaml-model" || key != "" || cfg.Enabled == nil || !*cfg.Enabled {
+		t.Fatalf("ClientConfig 错误: %+v key=%q", cfg, key)
+	}
+	// 解密失败：密钥视为未配置，不影响其它字段。
+	enc := "enc:broken"
+	st.PutSetting(ScopeGlobal(), "ai_key", enc, "admin", 1)
+	a, err = EffectiveAI(st, "demo", def, func(s string) (string, error) { return "", errors.New("bad master key") })
+	if err != nil || a.APIKey != "" {
+		t.Fatalf("解密失败应视为未配置: %+v err=%v", a, err)
+	}
+	// 有效配置校验。
+	if err := a.Validate(); err != nil {
+		t.Fatalf("合法配置应通过: %v", err)
+	}
+	bad := AI{Enabled: true, BaseURL: "", Model: "m", TimeoutMs: 1000}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("启用时缺 base_url 应报错")
+	}
+	bad = AI{Enabled: true, BaseURL: "http://x/v1", Model: "m", TimeoutMs: 0}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("启用时缺 timeout_ms 应报错")
+	}
+	if err := (AI{Enabled: false}).Validate(); err != nil {
+		t.Fatalf("未启用时不应校验: %v", err)
+	}
+}

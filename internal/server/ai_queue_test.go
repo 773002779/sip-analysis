@@ -2,13 +2,20 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
+	"siptrace/internal/ai"
 	"siptrace/internal/config"
+	"siptrace/internal/settings"
+	"siptrace/internal/skill"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
 
 // aiTestConfig 返回启用 AI 的 server 配置（trigger 可覆盖）。
@@ -60,7 +67,7 @@ func TestAutoEnqueueManualAndAlways(t *testing.T) {
 		covered bool
 		want    string
 	}{
-		{"manual", false, ""},   // manual：自动触发一律关闭
+		{"manual", false, ""},      // manual：自动触发一律关闭
 		{"always", true, "queued"}, // always：规则已定位也送 AI（结论并列展示）
 	} {
 		st := openTestStore(t)
@@ -202,5 +209,209 @@ func TestQueueProcessErrorMarksError(t *testing.T) {
 	}
 	if _, status, _ := st.AIJobStatus("c1"); status != "queued" {
 		t.Fatalf("失败任务应允许重跑: %q", status)
+	}
+}
+
+// aiCapture 是带记录的假 OpenAI 端点：记下每次请求的 system/user、模型名、
+// temperature 与 Authorization，固定返回 content。
+type aiCapture struct {
+	srv    *httptest.Server
+	mu     sync.Mutex
+	system []string
+	user   []string
+	models []string
+	temps  []float64
+	auth   []string
+}
+
+func newCaptureAI(t *testing.T, content string) *aiCapture {
+	t.Helper()
+	c := &aiCapture{}
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model       string  `json:"model"`
+			Temperature float64 `json:"temperature"`
+			Messages    []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		c.mu.Lock()
+		c.models = append(c.models, req.Model)
+		c.temps = append(c.temps, req.Temperature)
+		c.auth = append(c.auth, r.Header.Get("Authorization"))
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				c.system = append(c.system, m.Content)
+			} else {
+				c.user = append(c.user, m.Content)
+			}
+		}
+		c.mu.Unlock()
+		w.Write([]byte(`{"choices":[{"message":{"content":` + jsonQuote(content) + `}}]}`))
+	}))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+func TestQueuePromptCarriesSkillAndMetadata(t *testing.T) {
+	st := openTestStore(t)
+	svc := skill.NewService(st)
+	svc.Bootstrap(1, "system")
+	svc.Save("project:demo", "项目专用手册", "", "admin", 2)
+	cap := newCaptureAI(t, validAIDiagnosis)
+	q := NewAIQueue(st, aiTestConfig("uncovered", cap.srv.URL+"/v1"))
+
+	st.UpsertCall(store.CallRow{CallID: "c1", Project: "demo", Env: "stage", HasProblem: true})
+	q.process(context.Background(), "c1", "")
+	if len(cap.system) != 1 || !strings.Contains(cap.system[0], "# 诊断 Skill（scope=project:demo / v1）") ||
+		!strings.Contains(cap.system[0], "项目专用手册") {
+		t.Fatalf("prompt 应带项目 Skill: %d 段", len(cap.system))
+	}
+	c, _, _ := st.CallDetail("c1")
+	var got map[string]any
+	if err := json.Unmarshal([]byte(c.AIJSON), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["skill_scope"] != "project:demo" || got["skill_version"] != float64(1) || got["model"] != "mock" {
+		t.Fatalf("结果应带服务端写入的元数据: %v", got)
+	}
+
+	// 全局作用域的通话用全局 Skill（项目版本号独立计数）。
+	st.UpsertCall(store.CallRow{CallID: "c2", HasProblem: true})
+	q.process(context.Background(), "c2", "")
+	if len(cap.system) != 2 || !strings.Contains(cap.system[1], "# 诊断 Skill（scope=global / v1）") {
+		t.Fatalf("未覆盖项目应用全局 Skill: %d 段", len(cap.system))
+	}
+}
+
+func TestQueueUsesProjectAIConfig(t *testing.T) {
+	st := openTestStore(t)
+	capA := newCaptureAI(t, validAIDiagnosis)
+	capB := newCaptureAI(t, validAIDiagnosis)
+	q := NewAIQueue(st, aiTestConfig("uncovered", capA.srv.URL+"/v1"), AIOptions{
+		DecryptKey: func(enc string) (string, error) {
+			if enc == "enc:demo-key" {
+				return "plain-demo-key", nil
+			}
+			return "", errors.New("无法解密")
+		},
+	})
+	put := func(scope string, ov settings.AIOverride) {
+		if err := settings.SaveAIOverride(st, scope, ov, "admin", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	urlB, modelB, temp := capB.srv.URL+"/v1", "model-b", 0.2
+	put(settings.ScopeGlobal(), settings.AIOverride{BaseURL: &urlB, Model: &modelB})
+	put(settings.ScopeProject("demo"), settings.AIOverride{Temperature: &temp})
+	if err := st.PutSetting(settings.ScopeProject("demo"), "ai_key", "enc:demo-key", "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	st.UpsertCall(store.CallRow{CallID: "c1", Project: "demo", HasProblem: true})
+	q.process(context.Background(), "c1", "")
+	// 项目 demo：继承全局 base_url/model，叠加项目 temperature 与解密出的 Key。
+	if len(capB.system) != 1 || len(capA.system) != 0 || capB.models[0] != "model-b" ||
+		capB.temps[0] != 0.2 || capB.auth[0] != "Bearer plain-demo-key" {
+		t.Fatalf("项目配置未生效: B=%v/%v/%v A=%d", capB.models, capB.temps, capB.auth, len(capA.system))
+	}
+	// default 项目：只继承全局 base_url/model（两通都打到 B），无 Key。
+	st.UpsertCall(store.CallRow{CallID: "c2", HasProblem: true})
+	q.process(context.Background(), "c2", "")
+	if len(capB.system) != 2 || capB.auth[1] != "" {
+		t.Fatalf("全局配置应生效且无 Key: n=%d auth=%v", len(capB.system), capB.auth)
+	}
+}
+
+func TestQueueProjectDisabledAndTrigger(t *testing.T) {
+	st := openTestStore(t)
+	q := NewAIQueue(st, aiTestConfig("always", "http://127.0.0.1:1/v1"))
+	off, manual := false, "manual"
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("demo"), settings.AIOverride{Enabled: &off}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("p2"), settings.AIOverride{Trigger: &manual}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	st.UpsertCall(store.CallRow{CallID: "c1", Project: "demo", HasProblem: true})
+	st.UpsertCall(store.CallRow{CallID: "c2", Project: "p2", HasProblem: true})
+
+	if err := q.Enqueue("c1", ""); !errors.Is(err, ai.ErrDisabled) {
+		t.Fatalf("项目关闭 AI 时手动触发应返回 ai.ErrDisabled，got %v", err)
+	}
+	q.AutoEnqueue("c1", "demo", true, true)
+	if _, status, _ := st.AIJobStatus("c1"); status != "" {
+		t.Fatalf("项目关闭 AI 不应自动入队: %q", status)
+	}
+	q.AutoEnqueue("c2", "p2", true, false) // 全局 always，但项目 manual
+	if _, status, _ := st.AIJobStatus("c2"); status != "" {
+		t.Fatalf("项目 trigger=manual 不应自动入队: %q", status)
+	}
+}
+
+func TestQueueGuardrailAndInvalidOutput(t *testing.T) {
+	st := openTestStore(t)
+	cap := newCaptureAI(t, `{"root_cause":"x","component":"ghost","segment":"ghost→ua-b","confidence":0.6,"problem":true}`)
+	cfg := aiTestConfig("uncovered", cap.srv.URL+"/v1")
+	cfg.Topology.Components = []config.Component{{Name: "ua-b", Role: "endpoint", IPs: []string{"10.0.0.9"}}}
+	q := NewAIQueue(st, cfg)
+	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
+	q.process(context.Background(), "c1", "")
+	c, _, _ := st.CallDetail("c1")
+	var got map[string]any
+	json.Unmarshal([]byte(c.AIJSON), &got)
+	// ai.Diagnosis 的 component/segment 带 omitempty：清空后 JSON 键缺失。
+	if c.AIStatus != "done" || got["component"] != nil || got["segment"] != nil {
+		t.Fatalf("清单外的组件/组件段应被清空: status=%q %v", c.AIStatus, got)
+	}
+
+	// 非法输出（confidence 越界）：任务置 error，不落任何结论。
+	bad := newCaptureAI(t, `{"root_cause":"x","confidence":5,"problem":true}`)
+	st.UpsertCall(store.CallRow{CallID: "c2", HasProblem: true})
+	q2 := NewAIQueue(st, aiTestConfig("uncovered", bad.srv.URL+"/v1"))
+	if err := q2.Enqueue("c2", ""); err != nil { // 先入队才有任务行，error 状态才有落点
+		t.Fatal(err)
+	}
+	q2.process(context.Background(), "c2", "")
+	if _, status, _ := st.AIJobStatus("c2"); status != "error" {
+		t.Fatalf("非法输出应置 error: %q", status)
+	}
+	if _, _, _, _, findings, _ := st.CallFull("c2"); len(findings) != 0 {
+		t.Fatalf("非法输出不应落结论: %+v", findings)
+	}
+}
+
+// TestQueuePerTenantInventory 有 AIOptions.Inventory 提供者时，组件对账按通话
+// 所属租户的清单执行：demo 租户清单含 sbc（结论保留），default 租户清单只有
+// fw（sbc 不在清单内，被清空）。
+func TestQueuePerTenantInventory(t *testing.T) {
+	st := openTestStore(t)
+	cap := newCaptureAI(t, `{"root_cause":"x","component":"sbc","confidence":0.6,"problem":true}`)
+	cfg := aiTestConfig("uncovered", cap.srv.URL+"/v1")
+	q := NewAIQueue(st, cfg, AIOptions{
+		Inventory: func(project, env string) *topology.Inventory {
+			if project == "demo" {
+				return topology.NewInventory([]config.Component{{Name: "sbc", Role: "endpoint"}})
+			}
+			return topology.NewInventory([]config.Component{{Name: "fw", Role: "endpoint"}})
+		},
+	})
+	st.UpsertCall(store.CallRow{CallID: "c1", Project: "demo", HasProblem: true})
+	st.UpsertCall(store.CallRow{CallID: "c2", HasProblem: true})
+	q.process(context.Background(), "c1", "")
+	q.process(context.Background(), "c2", "")
+	c1, _, _ := st.CallDetail("c1")
+	var got1 map[string]any
+	json.Unmarshal([]byte(c1.AIJSON), &got1)
+	if c1.AIStatus != "done" || got1["component"] != "sbc" {
+		t.Fatalf("demo 租户清单应保留 sbc: %q %v", c1.AIStatus, got1["component"])
+	}
+	c2, _, _ := st.CallDetail("c2")
+	var got2 map[string]any
+	json.Unmarshal([]byte(c2.AIJSON), &got2)
+	if c2.AIStatus != "done" || got2["component"] != nil {
+		t.Fatalf("default 租户（无 sbc）应清空清单外组件: %q %v", c2.AIStatus, got2["component"])
 	}
 }

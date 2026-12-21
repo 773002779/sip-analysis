@@ -552,7 +552,7 @@ func (r *Runtime) autoEnqueueAI(callID, project string, hasProblem, covered bool
 			}
 		}
 	}
-	r.aiq.AutoEnqueue(callID, hasProblem, covered)
+	r.aiq.AutoEnqueue(callID, project, hasProblem, covered)
 }
 
 // coverageOf 计算本次诊断的采集覆盖面（该租户拓扑组件全集 × 本租户已注册

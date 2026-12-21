@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log"
 	"strconv"
 	"time"
@@ -13,6 +13,8 @@ import (
 	"siptrace/internal/config"
 	"siptrace/internal/metrics"
 	"siptrace/internal/rules"
+	"siptrace/internal/settings"
+	"siptrace/internal/skill"
 	"siptrace/internal/store"
 	"siptrace/internal/topology"
 )
@@ -26,31 +28,85 @@ import (
 //   - uncovered：规则未精准定位（无高置信 Problem 结论、知识库也未命中）
 //     的问题通话自动入队；
 //   - always：问题通话一律入队（规则结论与 AI 结论并列展示）。
+//
+// AIOptions 是队列的可选依赖：DecryptKey 解密库里存的模型 Key（nil = 无法解密，
+// 只能靠环境变量密钥）；Inventory 按租户取组件清单（nil = 用 server.yaml 的全局清单）。
+type AIOptions struct {
+	DecryptKey func(string) (string, error)
+	Inventory  func(project, env string) *topology.Inventory
+}
+
 type AIQueue struct {
 	st  *store.Store
 	cfg config.ServerConfig
-	cl  *ai.Client
+	opt AIOptions
 }
 
-// NewAIQueue 构造队列；未启用 AI 时 client 为 nil，全部方法为空操作。
-func NewAIQueue(st *store.Store, cfg config.ServerConfig) *AIQueue {
+// NewAIQueue 构造队列。是否启用、用哪个端点不再看构造时的静态配置：
+// 每个任务开始时按通话所属项目读取有效配置（见 clientFor）。
+func NewAIQueue(st *store.Store, cfg config.ServerConfig, opts ...AIOptions) *AIQueue {
 	q := &AIQueue{st: st, cfg: cfg}
-	if cfg.AIEnabled() {
-		q.cl = ai.NewClient(cfg.AI)
+	if len(opts) > 0 {
+		q.opt = opts[0]
 	}
 	return q
 }
 
-// Enabled 返回 AI 链路是否启用。
-func (q *AIQueue) Enabled() bool { return q.cl != nil }
+// tenantOf 返回通话所属的 (project, env)，空值按 default 处理。
+func (q *AIQueue) tenantOf(callID string) (string, string, error) {
+	c, _, err := q.st.CallDetail(callID)
+	if err != nil {
+		return "", "", err
+	}
+	return defaultIfEmpty(c.Project), defaultIfEmpty(c.Env), nil
+}
+
+// effectiveAI 返回项目的有效 AI 配置：项目覆盖 → 全局覆盖 → server.yaml。
+func (q *AIQueue) effectiveAI(project string) (settings.AI, error) {
+	decrypt := q.opt.DecryptKey
+	if decrypt == nil {
+		decrypt = func(string) (string, error) { return "", errors.New("未配置 admin.master_key") }
+	}
+	return settings.EffectiveAI(q.st, project, q.cfg.AI, decrypt)
+}
+
+// clientFor 按项目读取有效配置并构造客户端：管理页保存后下一个任务即生效。
+// 项目关闭 AI 返回 ai.ErrDisabled（手动触发映射为 409）。
+func (q *AIQueue) clientFor(project string) (*ai.Client, error) {
+	a, err := q.effectiveAI(project)
+	if err != nil {
+		return nil, err
+	}
+	if !a.Enabled {
+		return nil, ai.ErrDisabled
+	}
+	if err := a.Validate(); err != nil {
+		return nil, err
+	}
+	cfg, key := a.ClientConfig()
+	return ai.NewClientWithKey(cfg, key), nil
+}
+
+// inventoryOf 返回该租户的组件清单（无按租户提供者时用全局清单）。
+func (q *AIQueue) inventoryOf(project, env string) *topology.Inventory {
+	if q.opt.Inventory != nil {
+		return q.opt.Inventory(project, env)
+	}
+	return topology.NewInventory(q.cfg.Topology.Components)
+}
 
 // Enqueue 入队一次分析（手动触发入口）。symptom 是用户报告的故障现象
 // （可为空，参与内容哈希）：结合历史观测与现象再诊断。相同内容哈希已完成
 // 的任务幂等跳过；出错的任务重新入队重跑。
 func (q *AIQueue) Enqueue(callID, symptom string) error {
-	if !q.Enabled() {
-		return fmt.Errorf("AI 未启用")
+	project, _, err := q.tenantOf(callID)
+	if err != nil {
+		return err
 	}
+	if _, err := q.clientFor(project); err != nil {
+		return err // 含 ai.ErrDisabled：Web 层映射 409
+	}
+	symptom = ai.SanitizeSymptom(symptom)
 	h, err := q.callHash(callID, symptom)
 	if err != nil {
 		return err
@@ -63,12 +119,21 @@ func (q *AIQueue) Enqueue(callID, symptom string) error {
 	return q.st.UpsertAIJob(callID, h, symptom, time.Now().UnixMilli())
 }
 
-// AutoEnqueue 是收尾侧自动触发入口：未启用/无问题/策略不满足时空操作。
-func (q *AIQueue) AutoEnqueue(callID string, hasProblem, covered bool) {
-	if !q.Enabled() || !hasProblem {
+// AutoEnqueue 是收尾侧自动触发入口：项目关闭 AI、无问题或项目的触发策略
+// 不满足时空操作。trigger 取该项目有效配置（项目覆盖 → 全局 → server.yaml）。
+func (q *AIQueue) AutoEnqueue(callID, project string, hasProblem, covered bool) {
+	if !hasProblem {
 		return
 	}
-	switch q.cfg.AI.Trigger {
+	a, err := q.effectiveAI(project)
+	if err != nil {
+		log.Printf("读取 AI 有效配置失败（Call-ID=%s）：%v", callID, err)
+		return
+	}
+	if !a.Enabled {
+		return
+	}
+	switch a.Trigger {
 	case "manual":
 		return
 	case "uncovered":
@@ -77,7 +142,7 @@ func (q *AIQueue) AutoEnqueue(callID string, hasProblem, covered bool) {
 		}
 	case "always":
 	default:
-		return // 未知 trigger 值：保守起见不自动触发（校验层已拦非法值）
+		return // 未知 trigger 值：保守起见不自动触发（保存时已拦非法值）
 	}
 	if err := q.Enqueue(callID, ""); err != nil {
 		log.Printf("AI 任务自动入队失败（Call-ID=%s）：%v", callID, err)
@@ -97,9 +162,6 @@ func (q *AIQueue) callHash(callID, symptom string) (string, error) {
 
 // Run 是单 worker 消费循环：每 2s 取一个 queued 任务处理，ctx 取消即退出。
 func (q *AIQueue) Run(ctx context.Context) {
-	if !q.Enabled() {
-		return
-	}
 	tk := time.NewTicker(2 * time.Second)
 	defer tk.Stop()
 	for {
@@ -148,12 +210,28 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 			break
 		}
 	}
+	project, env := defaultIfEmpty(c.Project), defaultIfEmpty(c.Env)
+	cl, err := q.clientFor(project)
+	if err != nil {
+		return err
+	}
+	// 有效 Skill：项目启用版本 → 全局启用版本 → 无（只用基座规则 + 输出格式）。
+	sk, _, err := skill.Effective(q.st, project)
+	if err != nil {
+		return err
+	}
+	inv := q.inventoryOf(project, env)
+	comps := q.cfg.Topology.Components
+	if inv != nil {
+		comps = inv.Components()
+	}
 	system, user := ai.BuildPrompt(ai.PromptInput{
 		Call: c, Msgs: msgs, Legs: legs, Streams: streams,
-		Findings: g.Findings, Components: q.cfg.Topology.Components,
-		Symptom: symptom,
+		Findings: g.Findings, Components: comps,
+		Skill:   ai.SkillDoc{Scope: sk.Scope, Version: sk.Version, Content: sk.Content},
+		Symptom: ai.SanitizeSymptom(symptom),
 	})
-	content, err := q.cl.Complete(ctx, system, user)
+	content, err := cl.Complete(ctx, system, user)
 	if err != nil {
 		return err
 	}
@@ -162,6 +240,14 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 	if err != nil {
 		return err
 	}
+	if len(comps) > 0 { // 有组件清单才对账：清单外的组件/组件段清空并告警
+		var warns []string
+		d, warns = ai.Validate(d, func(name string) bool { _, ok := inv.ComponentByName(name); return ok })
+		for _, w := range warns {
+			log.Printf("AI 结论对账（Call-ID=%s）：%s", callID, w)
+		}
+	}
+	d.SkillScope, d.SkillVersion, d.Model = sk.Scope, sk.Version, cl.Model()
 
 	// AI 结论落库：diagnoses(source=ai)。替换式写入保证重跑幂等。
 	ev, _ := json.Marshal(map[string]any{

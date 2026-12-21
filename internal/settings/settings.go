@@ -172,6 +172,28 @@ func EffectiveAI(st *store.Store, project string, def config.AIConfig, decrypt f
 	return out, nil
 }
 
+// ClientConfig 把有效 AI 配置转成 AI 客户端所需的 config.AIConfig 与明文密钥。
+func (a AI) ClientConfig() (config.AIConfig, string) {
+	on := a.Enabled
+	return config.AIConfig{Enabled: &on, BaseURL: a.BaseURL, Model: a.Model,
+		TimeoutMs: a.TimeoutMs, MaxTokens: a.MaxTokens, Temperature: a.Temperature,
+		Trigger: a.Trigger}, a.APIKey
+}
+
+// Validate 检查启用状态下的有效配置是否足够调用模型。
+func (a AI) Validate() error {
+	if !a.Enabled {
+		return nil
+	}
+	if a.BaseURL == "" || a.Model == "" {
+		return errors.New("AI 配置缺少 base_url 或 model")
+	}
+	if a.TimeoutMs <= 0 {
+		return errors.New("AI 配置缺少 timeout_ms")
+	}
+	return nil
+}
+
 // apply 把已设置（非 nil）的覆盖字段写到有效配置上，并记录来源。
 func apply(out *AI, ov AIOverride, src string) {
 	if ov.Enabled != nil {
