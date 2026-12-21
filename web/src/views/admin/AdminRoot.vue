@@ -2,7 +2,6 @@
 // AdminRoot：管理台外壳。挂载时探测会话（me()）：
 //   未登录 → Login；must_change_password → ChangePassword；正常 → 标签页容器。
 // setAuthHandlers 注册全局 401/需改密回调：任何管理请求失效时统一切回对应页面。
-// TAB_COMPONENTS 随 Task 7/8 继续补齐；skill 在 Task 9 前用占位文案。
 import { onMounted, ref, shallowRef } from 'vue'
 import { ApiError, adminApi, setAuthHandlers } from '../../adminApi'
 import { canSeeTab, tabsFor } from '../../adminModel'
@@ -17,6 +16,7 @@ import Login from './Login.vue'
 import OverviewTab from './OverviewTab.vue'
 import RulesTab from './RulesTab.vue'
 import SettingsTab from './SettingsTab.vue'
+import SkillTab from './SkillTab.vue'
 
 const TAB_COMPONENTS = {
   overview: OverviewTab,
@@ -26,6 +26,7 @@ const TAB_COMPONENTS = {
   feedback: FeedbackTab,
   kb: KBTab,
   rules: RulesTab,
+  skill: SkillTab,
   audit: AuditTab,
 }
 
@@ -108,10 +109,7 @@ onMounted(() => {
           >{{ t.label }}</button>
         </nav>
       </div>
-      <div v-if="tab === 'skill'" class="card">
-        <p class="empty">Skill 管理将在 M7.3 完成后开放。</p>
-      </div>
-      <component :is="currentTab" v-else-if="currentTab" :me="me" @refresh-me="probe" />
+      <component :is="currentTab" v-if="currentTab" :me="me" @refresh-me="probe" />
       <div v-else class="card">
         <p class="empty">该标签页即将开放。</p>
       </div>

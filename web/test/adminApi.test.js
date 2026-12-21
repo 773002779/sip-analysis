@@ -31,3 +31,52 @@ test('ApiError 携带状态码与服务端说明', () => {
   assert.equal(e.message, '项目已存在')
   assert.ok(e instanceof Error)
 })
+
+test('skill 方法：URL 与请求体口径（mock fetch 断言）', async () => {
+  // adminApi.js 用全局 fetch；Node 测试里临时替换以捕获请求参数。
+  const calls = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init, body: init?.body ? JSON.parse(init.body) : undefined })
+    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  try {
+    const { adminApi } = await import('../src/adminApi.js')
+
+    await adminApi.skill('project:demo')
+    assert.equal(calls.at(-1).url, '/api/admin/skill?scope=project%3Ademo')
+    assert.equal(calls.at(-1).init.method, 'GET')
+
+    await adminApi.skill('global')
+    assert.equal(calls.at(-1).url, '/api/admin/skill?scope=global')
+
+    await adminApi.skillVersions('project:demo')
+    assert.equal(calls.at(-1).url, '/api/admin/skill/versions?scope=project%3Ademo')
+    assert.equal(calls.at(-1).init.method, 'GET')
+
+    await adminApi.saveSkill('global', '手册内容', '备注')
+    assert.equal(calls.at(-1).url, '/api/admin/skill')
+    assert.equal(calls.at(-1).init.method, 'PUT')
+    assert.deepEqual(calls.at(-1).body, { scope: 'global', content: '手册内容', note: '备注' })
+
+    await adminApi.restoreSkill('project:demo', 3)
+    assert.equal(calls.at(-1).url, '/api/admin/skill/versions/3/restore')
+    assert.equal(calls.at(-1).init.method, 'POST')
+    assert.deepEqual(calls.at(-1).body, { scope: 'project:demo' })
+
+    await adminApi.setSkillEnabled('project:demo', false)
+    assert.equal(calls.at(-1).url, '/api/admin/skill/enabled')
+    assert.equal(calls.at(-1).init.method, 'PUT')
+    assert.deepEqual(calls.at(-1).body, { scope: 'project:demo', enabled: false })
+
+    await adminApi.skillBuiltin('global')
+    assert.equal(calls.at(-1).url, '/api/admin/skill/builtin')
+    assert.equal(calls.at(-1).init.method, 'POST')
+    assert.deepEqual(calls.at(-1).body, { scope: 'global' })
+
+    // 非 GET 请求带 CSRF 头。
+    assert.equal(calls.at(-1).init.headers['X-Requested-With'], 'siptrace-admin')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

@@ -115,5 +115,14 @@ export const adminApi = {
     request('POST', `/api/admin/rules/${enc(id)}/${enabled ? 'enable' : 'disable'}` + qs({ project }), {}),
   deleteRule: (project, id) => request('DELETE', `/api/admin/rules/${enc(id)}` + qs({ project })),
 
+  // 诊断 Skill：scope 为 'global' 或 'project:<项目名>'。
+  skill: (scope) => request('GET', '/api/admin/skill' + qs({ scope })),
+  skillVersions: (scope) => request('GET', '/api/admin/skill/versions' + qs({ scope })),
+  saveSkill: (scope, content, note) => request('PUT', '/api/admin/skill', { scope, content, note }),
+  restoreSkill: (scope, version) =>
+    request('POST', `/api/admin/skill/versions/${version}/restore`, { scope }),
+  setSkillEnabled: (scope, enabled) => request('PUT', '/api/admin/skill/enabled', { scope, enabled }),
+  skillBuiltin: (scope) => request('POST', '/api/admin/skill/builtin', { scope }),
+
   audit: (project, limit = 200) => request('GET', '/api/admin/audit' + qs({ project, limit })),
 }
