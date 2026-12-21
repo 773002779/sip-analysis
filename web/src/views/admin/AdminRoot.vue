@@ -7,7 +7,10 @@ import { onMounted, ref, shallowRef } from 'vue'
 import { ApiError, adminApi, setAuthHandlers } from '../../adminApi'
 import { canSeeTab, tabsFor } from '../../adminModel'
 import TopBar from '../../components/admin/TopBar.vue'
+import AdminsTab from './AdminsTab.vue'
+import AuditTab from './AuditTab.vue'
 import ChangePassword from './ChangePassword.vue'
+import EnvTab from './EnvTab.vue'
 import Login from './Login.vue'
 import OverviewTab from './OverviewTab.vue'
 import SettingsTab from './SettingsTab.vue'
@@ -15,6 +18,9 @@ import SettingsTab from './SettingsTab.vue'
 const TAB_COMPONENTS = {
   overview: OverviewTab,
   settings: SettingsTab,
+  env: EnvTab,
+  admins: AdminsTab,
+  audit: AuditTab,
 }
 
 const state = ref('loading') // loading | login | change | ok
