@@ -39,6 +39,11 @@ body {
 .topbar .container { display: flex; align-items: baseline; gap: 12px; padding-top: 14px; padding-bottom: 14px; }
 .topbar h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: 0.5px; }
 .topbar .sub { color: rgba(255, 255, 255, 0.75); font-size: 12.5px; }
+.topbar .admin-link {
+  margin-left: auto; color: rgba(255, 255, 255, 0.85);
+  font-size: 13px; text-decoration: none; white-space: nowrap;
+}
+.topbar .admin-link:hover { color: #fff; text-decoration: underline; }
 
 /* 卡片 */
 .card {
