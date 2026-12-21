@@ -11,10 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"siptrace/internal/ai"
 	"siptrace/internal/analysis"
 	"siptrace/internal/rules"
 	"siptrace/internal/store"
 	"siptrace/internal/topology"
+	"unicode/utf8"
 )
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -194,7 +196,7 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 			"sequence":    ladder,
 			"knowledge":   knowledge,
 			"coverage":    coverageView(st, o, project, env, hopsOfParts(msgs, legs, streams)),
-			"aiEnabled":   o.AIEnabled && o.Analyze != nil,
+			"aiEnabled":   o.Analyze != nil && aiEnabledFor(o, project),
 			"ai":          aiView(c),
 		})
 	}
@@ -226,19 +228,29 @@ func coverageView(st *store.Store, o Options, project, env string, hops []string
 // handleAnalyze 手动触发一次 AI 深度诊断（异步）。可选 body
 // {"symptom": "用户描述的故障现象"}：症状驱动再诊断——结合该通话的
 // 历史观测（信令/媒体/规则结论）与现象重新推理，正常/异常通话都可触发。
+// AI 是否启用按通话所属项目的有效配置判断（关闭 → 409）；每 IP 限流。
 func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		callID := r.PathValue("callID")
-		if !o.AIEnabled || o.Analyze == nil {
-			http.Error(w, "AI 未配置（server.yaml 的 ai.enabled=false）", http.StatusConflict)
+		if o.Analyze == nil {
+			http.Error(w, "AI 未配置（server.yaml 的 ai.enabled）", http.StatusConflict)
 			return
 		}
-		if _, _, err := st.CallDetail(callID); err != nil {
+		c, _, err := st.CallDetail(callID)
+		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				http.Error(w, "通话不存在", http.StatusNotFound)
 				return
 			}
 			http.Error(w, "查询通话失败", http.StatusInternalServerError)
+			return
+		}
+		if !aiEnabledFor(o, c.Project) {
+			http.Error(w, "该项目的 AI 诊断未启用", http.StatusConflict)
+			return
+		}
+		if o.AnalyzeLimiter != nil && !o.AnalyzeLimiter.Allow(clientIP(r), time.Now()) {
+			http.Error(w, "触发过于频繁，请稍后再试", http.StatusTooManyRequests)
 			return
 		}
 		symptom := ""
@@ -247,20 +259,33 @@ func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
 				Symptom string `json:"symptom"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-				symptom = strings.TrimSpace(req.Symptom)
+				symptom = ai.SanitizeSymptom(req.Symptom) // 去控制字符与首尾空白
 			}
 		}
-		if len(symptom) > 2000 {
+		if utf8.RuneCountInString(symptom) > ai.MaxSymptomRunes {
 			http.Error(w, "故障现象过长（≤2000 字符）", http.StatusBadRequest)
 			return
 		}
 		if err := o.Analyze(callID, symptom); err != nil {
+			if errors.Is(err, ai.ErrDisabled) {
+				http.Error(w, "该项目的 AI 诊断未启用", http.StatusConflict)
+				return
+			}
 			http.Error(w, "AI 分析入队失败: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 		writeJSON(w, map[string]any{"status": "queued", "callId": callID})
 	}
+}
+
+// aiEnabledFor 判断项目是否启用 AI：优先用运行时的按项目判断（AIEnabledFor），
+// 未提供时回落到构造时的静态开关。
+func aiEnabledFor(o Options, project string) bool {
+	if o.AIEnabledFor != nil {
+		return o.AIEnabledFor(project)
+	}
+	return o.AIEnabled
 }
 
 func findingRefs(rows []store.FindingRow) []topology.FindingRef {

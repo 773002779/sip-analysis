@@ -8,6 +8,7 @@ import (
 
 	"siptrace/internal/auth"
 	"siptrace/internal/config"
+	"siptrace/internal/skill"
 	"siptrace/internal/store"
 	"siptrace/internal/topology"
 	webassets "siptrace/web"
@@ -30,6 +31,12 @@ type Options struct {
 	// RetentionChanged 在管理台保存保留天数成功后调用，用于立即触发一次按项目
 	// 清理；nil = 不回调。
 	RetentionChanged func()
+	// Skills 非 nil 时注册 /api/admin/skill* 路由（诊断 Skill 管理）。
+	Skills *skill.Service
+	// AIEnabledFor 按项目判断 AI 是否启用（nil = 回落 AIEnabled）；AnalyzeLimiter
+	// 非 nil 时对公开的 analyze 接口按 IP 限流。
+	AIEnabledFor   func(project string) bool
+	AnalyzeLimiter *AnalyzeLimiter
 }
 
 // New 构建 HTTP 服务（M2: 叠加 /metrics；M4: 详情拓扑/根因/AI）。
@@ -90,6 +97,14 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("POST /api/admin/rules/{id}/enable", adminAuth(o.Admin, handleAdminSetRuleEnabled(st, o.Admin, true)))
 		mux.HandleFunc("POST /api/admin/rules/{id}/disable", adminAuth(o.Admin, handleAdminSetRuleEnabled(st, o.Admin, false)))
 		mux.HandleFunc("DELETE /api/admin/rules/{id}", adminAuth(o.Admin, handleAdminDeleteRule(st, o.Admin)))
+		if o.Skills != nil {
+			mux.HandleFunc("GET /api/admin/skill", adminAuth(o.Admin, handleAdminGetSkill(o.Skills, st)))
+			mux.HandleFunc("GET /api/admin/skill/versions", adminAuth(o.Admin, handleAdminSkillVersions(o.Skills)))
+			mux.HandleFunc("PUT /api/admin/skill", adminAuth(o.Admin, handleAdminSaveSkill(o.Skills, o.Admin)))
+			mux.HandleFunc("POST /api/admin/skill/versions/{version}/restore", adminAuth(o.Admin, handleAdminRestoreSkill(o.Skills, o.Admin)))
+			mux.HandleFunc("PUT /api/admin/skill/enabled", adminAuth(o.Admin, handleAdminSkillEnabled(o.Skills, o.Admin)))
+			mux.HandleFunc("POST /api/admin/skill/builtin", adminAuth(o.Admin, handleAdminSkillBuiltin(o.Skills, o.Admin)))
+		}
 	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))

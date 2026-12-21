@@ -129,9 +129,9 @@ func TestCallDetailReturnsFindings(t *testing.T) {
 			LocalEP, RemoteEP, Codec, Direction string
 		} `json:"legs"`
 		Streams []struct {
-			SrcIP, DstIP               string
-			SrcPort, DstPort, SSRC     int
-			Packets, Lost              int
+			SrcIP, DstIP           string
+			SrcPort, DstPort, SSRC int
+			Packets, Lost          int
 		} `json:"streams"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
@@ -519,7 +519,7 @@ func TestAnalyzeWithSymptom(t *testing.T) {
 		seen = false
 	}
 
-	// 现象超长（>2000 字符）拒绝。
+	// 现象超长（>2000 字符）拒绝；恰好 2000 个字符（多字节）放行。
 	long := strings.Repeat("x", 2001)
 	resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "application/json",
 		strings.NewReader(`{"symptom":"`+long+`"}`))
@@ -529,6 +529,16 @@ func TestAnalyzeWithSymptom(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("超长现象应 400, 实际 %d", resp.StatusCode)
+	}
+	ok := strings.Repeat("症", 2000)
+	resp, err = http.Post(srv.URL+"/api/calls/w1/analyze", "application/json",
+		strings.NewReader(`{"symptom":"`+ok+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("2000 个字符应放行, 实际 %d", resp.StatusCode)
 	}
 }
 
