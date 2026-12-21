@@ -59,3 +59,19 @@ func (s *Store) SetProjectMeta(name, displayName string, enabled bool) error {
 		displayName, boolInt(enabled), name)
 	return err
 }
+
+// GetProject 读取项目登记行；未登记时 ok=false。
+func (s *Store) GetProject(name string) (ProjectRow, bool, error) {
+	var r ProjectRow
+	var en int
+	err := s.db.QueryRow(`SELECT name,COALESCE(NULLIF(display_name,''),name),enabled,COALESCE(created_at,0)
+		FROM projects WHERE name=?`, name).Scan(&r.Name, &r.DisplayName, &en, &r.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProjectRow{}, false, nil
+	}
+	if err != nil {
+		return ProjectRow{}, false, err
+	}
+	r.Enabled = en == 1
+	return r, true, nil
+}

@@ -169,6 +169,82 @@ func (s *Store) DeleteCustomRule(project, id string) error {
 	return err
 }
 
+// GetKB 读取本项目一条知识库案例；id 不存在或属于其它项目时 ok=false。
+func (s *Store) GetKB(project string, id int64) (KBEntry, bool, error) {
+	out, err := s.scanKB(s.db.Query(`SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
+		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
+		FROM kb_entries WHERE project=? AND id=?`, defaultTenant(project), id))
+	if err != nil || len(out) == 0 {
+		return KBEntry{}, false, err
+	}
+	return out[0], true, nil
+}
+
+// UpdateKB 编辑知识库案例的人工字段：命中的规则集合、组件段、根因、责任
+// 组件、备注。指纹与来源通话不可改——指纹决定「同类症状」的匹配，改指纹
+// 等于另建案例。id 不存在或属于其它项目时 ok=false。
+func (s *Store) UpdateKB(e KBEntry) (bool, error) {
+	ids, _ := json.Marshal(e.RuleIDs)
+	res, err := s.db.Exec(`UPDATE kb_entries SET rule_ids=?,segment=?,root_cause=?,component=?,notes=?
+		WHERE project=? AND id=?`, string(ids), e.Segment, e.RootCause, e.Component, e.Notes,
+		defaultTenant(e.Project), e.ID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// SearchKB 按关键字检索本项目知识库案例（指纹/根因/责任组件/备注的子串，
+// 时间倒序）；q 为空时即全部案例。
+func (s *Store) SearchKB(project, q string) ([]KBEntry, error) {
+	query := `SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
+		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
+		FROM kb_entries WHERE project=?`
+	args := []any{defaultTenant(project)}
+	if q = strings.TrimSpace(q); q != "" {
+		pat := "%" + q + "%"
+		query += ` AND (fingerprint LIKE ? OR root_cause LIKE ? OR component LIKE ? OR notes LIKE ?)`
+		args = append(args, pat, pat, pat, pat)
+	}
+	return s.scanKB(s.db.Query(query+" ORDER BY id DESC", args...))
+}
+
+// GetCustomRule 读取本项目一条自定义规则；不存在或属于其它项目时 ok=false。
+func (s *Store) GetCustomRule(project, id string) (rules.CustomRule, bool, error) {
+	out, err := s.listCustomRules(`SELECT project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at
+		FROM custom_rules WHERE project=? AND id=?`, defaultTenant(project), id)
+	if err != nil || len(out) == 0 {
+		return rules.CustomRule{}, false, err
+	}
+	return out[0], true, nil
+}
+
+// CreateCustomRule 新建自定义规则，ID 在项目内自增（C-0001 起）：取号与写入
+// 在同一条 INSERT…SELECT 里完成，并发创建不会撞号。
+func (s *Store) CreateCustomRule(r rules.CustomRule) (string, error) {
+	ids, _ := json.Marshal(r.RuleIDs)
+	var id string
+	err := s.db.QueryRow(`INSERT INTO custom_rules(project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at)
+		SELECT ?,'C-'||printf('%04d',COALESCE(MAX(CAST(substr(id,3) AS INTEGER)),0)+1),?,?,?,?,?,?,?,?,?,?,?
+		FROM custom_rules WHERE project=? RETURNING id`,
+		defaultTenant(r.Project), r.Title, r.Severity, r.Confidence, boolInt(r.Problem), string(ids),
+		r.Segment, r.SIPCode, r.Text, r.Cause, boolInt(r.Enabled), r.CreatedAt, defaultTenant(r.Project)).Scan(&id)
+	return id, err
+}
+
+// SetCustomRuleEnabled 启停本项目一条自定义规则；规则不存在或不属于本项目时
+// ok=false。
+func (s *Store) SetCustomRuleEnabled(project, id string, enabled bool) (bool, error) {
+	res, err := s.db.Exec(`UPDATE custom_rules SET enabled=? WHERE project=? AND id=?`,
+		boolInt(enabled), defaultTenant(project), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // TakeAIJob 取出最早的 queued 任务并标记 running（单 worker 消费），返回
 // call_id 与用户报告的故障现象（历史任务为空串）。无任务返回 false。
 func (s *Store) TakeAIJob(now int64) (string, string, bool, error) {

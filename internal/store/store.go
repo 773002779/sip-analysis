@@ -55,6 +55,7 @@ type CallFilter struct {
 	UntilMs int64  // 开始时间上界
 	Project string // 项目精确匹配（空=全部）
 	Env     string // 环境精确匹配（空=全部）
+	Q       string // 关键字：Call-ID/主叫/被叫任一模糊匹配（管理台检索）
 }
 
 type Store struct{ db *sql.DB }
@@ -305,6 +306,11 @@ func (s *Store) ListCalls(f CallFilter) ([]CallRow, error) {
 	if f.Env != "" {
 		conds = append(conds, "env=?")
 		args = append(args, f.Env)
+	}
+	if f.Q != "" {
+		conds = append(conds, "(call_id LIKE ? OR from_uri LIKE ? OR to_uri LIKE ?)")
+		pat := "%" + f.Q + "%"
+		args = append(args, pat, pat, pat)
 	}
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
