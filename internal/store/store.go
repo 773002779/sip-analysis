@@ -607,6 +607,62 @@ func (s *Store) PurgeBefore(cutoffMs int64) error {
 	return tx.Commit()
 }
 
+// PurgeBeforeProject 只清理指定项目的到期数据（规格 §6.4：项目级保留天数）。
+// 时间口径与 PurgeBefore 相同：结束时间（无结束/为 0 则开始时间）早于 cutoff
+// 的通话视为到期，0/未知时间永不删除；到期通话的全部关联行随 calls 行一并
+// 删除。rtp_hop_streams / ai_jobs 自带 project 列，直接按 project + 时间裁剪，
+// 不经 calls 子查询（rtp_hop_streams 本就没有 call_id）。
+func (s *Store) PurgeBeforeProject(project string, cutoffMs int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const cond = `project=? AND COALESCE(NULLIF(ended_at,0), started_at) > 0
+		AND COALESCE(NULLIF(ended_at,0), started_at) < ?`
+	for _, tbl := range []string{"signaling_msgs", "media_legs", "rtp_streams", "events", "diagnoses", "call_groups"} {
+		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE call_id IN
+			(SELECT call_id FROM calls WHERE `+cond+`)`, project, cutoffMs); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM rtp_hop_streams WHERE project=? AND last_ts>0 AND last_ts<?`,
+		project, cutoffMs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM ai_jobs WHERE project=? AND updated_at>0 AND updated_at<?`,
+		project, cutoffMs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM calls WHERE `+cond, project, cutoffMs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListProjectNames 返回需要按保留期清理的项目：projects 表 ∪ calls ∪ agents
+// 的去重项目名（排除空串）。agent 上报/历史通话出现过的项目即使未在管理台
+// 登记也要清理，避免租户数据只增不减。
+func (s *Store) ListProjectNames() ([]string, error) {
+	rows, err := s.db.Query(`SELECT name FROM projects
+		UNION SELECT project FROM calls UNION SELECT project FROM agents ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		if n != "" {
+			out = append(out, n)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) SaveEvents(rows []EventRow) error {
 	if len(rows) == 0 {
 		return nil

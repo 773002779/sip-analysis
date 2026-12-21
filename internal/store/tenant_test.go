@@ -163,6 +163,59 @@ func TestListProjectEnvsTenantAggregation(t *testing.T) {
 	}
 }
 
+// TestPurgeBeforeProject：按项目保留清理只删指定项目的到期数据（规格 §6.4）。
+// 时间口径与 PurgeBefore 一致：COALESCE(NULLIF(ended_at,0), started_at)，
+// 其他项目的同期通话不受影响。
+func TestPurgeBeforeProject(t *testing.T) {
+	st := openTestStore(t)
+	old := time.Now().Add(-48 * time.Hour).UnixMilli()
+	recent := time.Now().Add(-time.Hour).UnixMilli()
+	for _, c := range []CallRow{
+		{CallID: "old-demo", Project: "demo", Env: "lab", StartedAt: old, EndedAt: old},
+		// started_at 很旧但 ended_at 新（长通话）：按 ended_at 口径不应被删。
+		{CallID: "long-demo", Project: "demo", Env: "lab", StartedAt: old, EndedAt: recent},
+		{CallID: "old-test", Project: "test", Env: "stage", StartedAt: old, EndedAt: old},
+	} {
+		if err := st.UpsertCall(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SaveMsgs([]MsgRow{{CallID: "old-demo", Ts: old, Raw: "x", Project: "demo", Env: "lab"}}); err != nil {
+		t.Fatal(err)
+	}
+	// 仅出现在 agents 的项目：ListProjectNames 也必须返回它。
+	if err := st.UpsertAgent("agentonly", "lab", "kam1", "h1", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().Add(-24 * time.Hour).UnixMilli()
+	if err := st.PurgeBeforeProject("demo", cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CallDetail("old-demo"); err == nil {
+		t.Fatal("demo 到期通话应被删除")
+	}
+	if _, _, err := st.CallDetail("long-demo"); err != nil {
+		t.Fatalf("ended_at 未到期的长通话不应被删除: %v", err)
+	}
+	if _, _, err := st.CallDetail("old-test"); err != nil {
+		t.Fatalf("test 通话不应被删除: %v", err)
+	}
+	names, err := st.ListProjectNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		seen[n] = true
+	}
+	if !seen["test"] {
+		t.Fatalf("清理后项目列表应包含 test: %v", names)
+	}
+	if !seen["agentonly"] {
+		t.Fatalf("ListProjectNames 应包含仅登记于 agents 的项目: %v", names)
+	}
+}
+
 // TestUpsertAIJobTenant：AI 任务从 calls 行带入租户，供按项目清理；通话不存在
 // 时回落 default/default 而不是 NULL。
 func TestUpsertAIJobTenant(t *testing.T) {

@@ -34,6 +34,7 @@ import (
 	"siptrace/internal/pcapring"
 	"siptrace/internal/pipeline"
 	"siptrace/internal/server"
+	"siptrace/internal/settings"
 	"siptrace/internal/store"
 	"siptrace/internal/web"
 )
@@ -223,9 +224,9 @@ func startAgentMetrics(addr string) (*http.Server, error) {
 	return srv, nil
 }
 
-// runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / retention 24h）。
-// SIGINT/SIGTERM → 停维护协程（等待退出）→ 有界 GracefulStop（drain 在途 RPC）
-// → FinalizeAll → 有界 Web 停机 → 关库。
+// runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / 每小时按项目
+// 保留清理）。SIGINT/SIGTERM → 停维护协程（等待退出）→ 有界 GracefulStop
+// （drain 在途 RPC）→ FinalizeAll → 有界 Web 停机 → 关库。
 func runServer(cfg config.ServerConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -255,13 +256,23 @@ func runServer(cfg config.ServerConfig) error {
 	rt.SetAIQueue(aiq)
 	go aiq.Run(ctx)
 
+	// 管理台保存保留天数 → 非阻塞通知维护协程立即按项目清理（规格 §6.3）。
+	retentionNotify := make(chan struct{}, 1)
+
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
 		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
-			Components:  cfg.Topology.Components,
-			Inventories: rt.InventoryProvider(),
-			AIEnabled:   cfg.AIEnabled(),
-			Analyze:     aiq.Enqueue,
+			Components:   cfg.Topology.Components,
+			Inventories:  rt.InventoryProvider(),
+			AIEnabled:    cfg.AIEnabled(),
+			Analyze:      aiq.Enqueue,
+			ServerConfig: cfg,
+			RetentionChanged: func() {
+				select {
+				case retentionNotify <- struct{}{}:
+				default:
+				}
+			},
 		})}
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -270,9 +281,9 @@ func runServer(cfg config.ServerConfig) error {
 		}()
 	}
 
-	// Sweep 5s + retention 24h；退出时必须先等它停下，避免 Sweep 写库与
+	// Sweep 5s + 每小时按项目保留清理；退出时必须先等它停下，避免 Sweep 写库与
 	// FinalizeAll / st.Close 并发。
-	stopMaint := startMaintenance(ctx, rt, st, cfg)
+	stopMaint := startMaintenance(ctx, rt, st, cfg, retentionNotify)
 	defer stopMaint()
 	if cfg.WebEnabled() {
 		fmt.Printf("server 启动：gRPC=%s Web=%s（Ctrl+C 退出）\n", cfg.ListenAddr, webURL(cfg.WebAddr))
@@ -389,16 +400,25 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 	}
 	defer st.Close()
 	rt := server.NewRuntime(st, scfg)
+	// 管理台保存保留天数 → 非阻塞通知维护协程立即按项目清理（规格 §6.3）。
+	retentionNotify := make(chan struct{}, 1)
 	httpSrv := &http.Server{Handler: web.New(st, web.Options{
-		Components:  scfg.Topology.Components,
-		Inventories: rt.InventoryProvider(),
+		Components:   scfg.Topology.Components,
+		Inventories:  rt.InventoryProvider(),
+		ServerConfig: scfg,
+		RetentionChanged: func() {
+			select {
+			case retentionNotify <- struct{}{}:
+			default:
+			}
+		},
 	})}
 	go func() {
 		if err := httpSrv.Serve(lis); err != nil && err != http.ErrServerClosed {
 			log.Printf("Web 服务退出: %v", err)
 		}
 	}()
-	stopMaint := startMaintenance(ctx, rt, st, scfg) // Sweep 5s + retention 24h
+	stopMaint := startMaintenance(ctx, rt, st, scfg, retentionNotify) // Sweep 5s + 每小时按项目保留清理
 	defer stopMaint()
 
 	fmt.Printf("standalone 启动：agent=%s 源=%s Web=%s（Ctrl+C 退出）\n",
@@ -414,13 +434,14 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 
 // startMaintenance 启动周期维护协程，返回幂等的停止函数：取消子 ctx 并在
 // 5s 内等待其退出（超时记日志后继续停机，避免挂死）。done channel 保证
-// 调用方在关库/收尾前不会与 Sweep 并发写。
-func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig) func() {
+// 调用方在关库/收尾前不会与 Sweep 并发写。retentionNotify 透传给
+// runMaintenance（管理台保存保留天数后的即时清理信号）。
+func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig, retentionNotify <-chan struct{}) func() {
 	mctx, mcancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runMaintenance(mctx, rt, st, scfg)
+		runMaintenance(mctx, rt, st, scfg, retentionNotify)
 	}()
 	return func() {
 		mcancel()
@@ -433,21 +454,48 @@ func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Stor
 }
 
 // runMaintenance 是 server/standalone 共用的周期维护：每 5s 对空闲通话收尾，
-// 每 24h 按 retention_days 清理历史。ctx 取消即退出。
+// 每小时按项目保留天数清理历史（M7.2），并清理过期的管理台会话。
+// retentionNotify 是管理台保存保留天数后的即时清理信号（缓冲 1、非阻塞发送，
+// 从不关闭，退出靠 ctx 取消）；与每小时 ticker 共用同一个 purge，天然串行。
 // 保留清理在进入循环前先跑一次：短命进程（回放后退出、频繁重启）不会等到
-// 24h ticker，旧数据也能在启动时被裁剪。
-func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig) {
+// ticker，旧数据也能在启动时被裁剪。
+func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig, retentionNotify <-chan struct{}) {
 	purge := func() {
-		cutoff := time.Now().Add(-time.Duration(scfg.RetentionDays) * 24 * time.Hour).UnixMilli()
-		if err := st.PurgeBefore(cutoff); err != nil {
-			log.Printf("保留清理失败: %v", err)
+		names, err := st.ListProjectNames()
+		if err != nil {
+			log.Printf("读取项目列表失败: %v", err)
+			return
+		}
+		if len(names) == 0 {
+			names = []string{"default"}
+		}
+		defDays := scfg.RetentionDays
+		if defDays < 1 || defDays > settings.MaxRetentionDays {
+			// YAML 默认值配错时不能直接用：days<1 会清光数据，超上限乘 24h
+			// 会溢出成负数（截止时间落到未来，同样清空项目）。回落 30 天。
+			log.Printf("retention_days=%d 非法，回落默认 30 天", defDays)
+			defDays = 30
+		}
+		for _, p := range names {
+			days, err := settings.EffectiveRetention(st, p, defDays)
+			if err != nil {
+				log.Printf("读取项目 %s 保留天数失败，使用默认 %d 天: %v", p, defDays, err)
+				days = defDays
+			}
+			cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+			if err := st.PurgeBeforeProject(p, cutoff); err != nil {
+				log.Printf("项目 %s 保留清理失败: %v", p, err)
+			}
+		}
+		if err := st.DeleteExpiredSessions(time.Now().UnixMilli()); err != nil {
+			log.Printf("清理过期会话失败: %v", err)
 		}
 	}
-	purge() // 启动即清理一次，与 ticker 行为一致（保留天数不变）
+	purge() // 启动即清理一次，与 ticker 行为一致
 
 	sweep := time.NewTicker(5 * time.Second)
 	defer sweep.Stop()
-	retention := time.NewTicker(24 * time.Hour)
+	retention := time.NewTicker(time.Hour)
 	defer retention.Stop()
 	for {
 		select {
@@ -458,6 +506,8 @@ func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, sc
 				log.Printf("空闲收尾失败: %v", err)
 			}
 		case <-retention.C:
+			purge()
+		case <-retentionNotify:
 			purge()
 		}
 	}
