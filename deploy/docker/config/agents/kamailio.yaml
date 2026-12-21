@@ -2,6 +2,8 @@
 # 直接抓组件容器 netns 内的 eth0（无需 docker.sock / veth 解析）。
 # 指标端口绑定在组件 netns 内，从宿主以组件 IP 访问（如 172.20.0.10:9103/metrics）。
 agent_id: kamailio
+project: default
+env: default
 host: kamailio
 server_addr: 172.20.0.1:9090
 metrics_addr: 0.0.0.0:9103

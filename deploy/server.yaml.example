@@ -5,3 +5,10 @@ web: true
 idle_timeout_sec: 60
 retention_days: 7
 b2bua_window_ms: 2000
+
+# 管理员认证（M7.2）：会话时长与 API Key 加密主密钥。
+# master_key 留空时仍可登录/改非密钥参数，但保存模型 Key 会被拒绝；
+# 生成方式：openssl rand -base64 32（或 openssl rand -hex 32）。
+admin:
+  session_hours: 12
+  master_key: ""

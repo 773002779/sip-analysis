@@ -4,7 +4,7 @@ package server
 
 import (
 	"context"
-	"errors"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -20,7 +20,7 @@ import (
 type Runtime struct {
 	st  *store.Store
 	cfg config.ServerConfig
-	inv *topology.Inventory
+	inv *topology.InventoryProvider
 	aiq *AIQueue // AI 异步队列（cmd 层装配后注入，可为 nil）
 
 	mu         sync.Mutex
@@ -28,19 +28,28 @@ type Runtime struct {
 	agents     map[string]time.Time
 }
 
-// NewRuntime 构造 Runtime；脏表与 agent 表为空。
+// NewRuntime 构造 Runtime；脏表与 agent 表为空。组件清单经
+// InventoryProvider 按 (project, env) 解析：env_configs 有覆盖用覆盖，
+// 否则回落 server.yaml 的全局清单；读库失败同样回落（IP 节点不阻断收尾）。
 func NewRuntime(st *store.Store, cfg config.ServerConfig) *Runtime {
+	inv := topology.NewInventoryProvider(func(project, env string) ([]config.Component, bool, error) {
+		ec, ok, err := st.GetEnvConfig(project, env)
+		return ec.Components, ok, err
+	}, cfg.Topology.Components)
 	return &Runtime{
 		st:         st,
 		cfg:        cfg,
-		inv:        topology.NewInventory(cfg.Topology.Components),
+		inv:        inv,
 		lastActive: map[string]time.Time{},
 		agents:     map[string]time.Time{},
 	}
 }
 
-// Inventory 返回组件清单（测试/诊断用）。
-func (r *Runtime) Inventory() *topology.Inventory { return r.inv }
+// Inventory 返回组件清单（测试/诊断用）：默认租户口径，兼容旧调用。
+func (r *Runtime) Inventory() *topology.Inventory { return r.inv.For("default", "default") }
+
+// InventoryProvider 暴露清单提供者给 cmd 层装配 Web，与 Runtime 共用同一份缓存。
+func (r *Runtime) InventoryProvider() *topology.InventoryProvider { return r.inv }
 
 // SetAIQueue 注入 AI 异步队列（NewRuntime 之后装配，收尾侧自动触发用）。
 func (r *Runtime) SetAIQueue(q *AIQueue) { r.aiq = q }
@@ -49,20 +58,34 @@ func (r *Runtime) SetAIQueue(q *AIQueue) { r.aiq = q }
 // 并刷新通话活动时间（收尾调度依据）。now 用服务器接收时间（NTP 前提下的兜底锚定）。
 //
 // hop 一律取服务器认定的 agentID：调用方载荷里的 Hop 不可信，会被覆盖。
+// project/env 是批次的租户，同样以服务器收到的值为准写回每行信令；空值不
+// 在此兜底（配置层才兜底），server 端直接拒绝，避免写入无人认领的租户。
 // 无 Call-ID 的畸形信令整行丢弃——不落库、不进脏表，也不影响同批其他行。
 // 空 Call-ID 行被丢弃后仍需为 agent 刷新 last_seen（纯跳流批次同理）。
-func (r *Runtime) Ingest(agentID string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
-	if agentID == "" {
-		return errors.New("agent_id 为空")
+func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
+	if err := config.ValidateAgentID(agentID); err != nil {
+		return err
+	}
+	if err := config.ValidateTenantName("project", project); err != nil {
+		return err
+	}
+	if err := config.ValidateTenantName("env", env); err != nil {
+		return err
+	}
+	// agent 上报自动登记项目（幂等，管理台未预先建项也能出现在元数据里）；
+	// 失败只打日志不阻断上报——登记失败不影响本批数据落库。
+	if err := r.st.EnsureProject(project, now.UnixMilli()); err != nil {
+		log.Printf("登记项目 %s 失败: %v", project, err)
 	}
 	// 用新切片而非 sip[:0] 原地复用：避免改写调用方底层数组（后续任务/重试
-	// 可能复用同一批次切片），Hop 覆盖只发生在副本上。
+	// 可能复用同一批次切片），Hop/租户覆盖只发生在副本上。
 	clean := make([]store.MsgRow, 0, len(sip))
 	for _, m := range sip {
 		if m.CallID == "" {
 			continue // 无 Call-ID 的畸形消息：丢弃（不入脏表、不落库）
 		}
 		m.Hop = agentID
+		m.Project, m.Env = project, env
 		clean = append(clean, m)
 	}
 	if len(clean) > 0 {
@@ -71,12 +94,12 @@ func (r *Runtime) Ingest(agentID string, sip []store.MsgRow, deltas []store.HopS
 		}
 	}
 	if len(deltas) > 0 {
-		if err := r.st.UpsertHopStreams(agentID, deltas); err != nil {
+		if err := r.st.UpsertHopStreams(project, env, agentID, deltas); err != nil {
 			return err
 		}
 	}
 	// agent 上报即视为存活：即便本批没有可落库的信令（纯跳流/全被丢弃）也刷新。
-	if err := r.st.TouchAgent(agentID, now.UnixMilli()); err != nil {
+	if err := r.st.TouchAgent(project, env, agentID, now.UnixMilli()); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -117,16 +140,22 @@ type LocalSink struct {
 func NewLocalSink(rt *Runtime) *LocalSink { return &LocalSink{rt: rt} }
 
 // Ingest 把一个批次直接交给本进程 Runtime：先按需登记 agent，再做幂等落库。
-// agent_id 与 gRPC Send 走同一套校验（config.ValidateAgentID），非法值直接拒绝，
-// 避免无人认领或畸形 hop 落库。
+// agent_id/project/env 与 gRPC Send 走同一套校验，非法值直接拒绝，
+// 避免无人认领或畸形 hop/租户落库。
 func (l *LocalSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
 	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
 		return err
 	}
+	if err := config.ValidateTenantName("project", b.GetProject()); err != nil {
+		return err
+	}
+	if err := config.ValidateTenantName("env", b.GetEnv()); err != nil {
+		return err
+	}
 	if b.GetHost() != "" {
-		if err := l.rt.st.UpsertAgent(b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
+		if err := l.rt.st.UpsertAgent(b.GetProject(), b.GetEnv(), b.GetAgentId(), b.GetHost(), time.Now().UnixMilli()); err != nil {
 			return err
 		}
 	}
-	return l.rt.Ingest(b.GetAgentId(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
+	return l.rt.Ingest(b.GetAgentId(), b.GetProject(), b.GetEnv(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
 }

@@ -2,11 +2,13 @@ package web
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"siptrace/internal/config"
 	"siptrace/internal/store"
@@ -127,9 +129,9 @@ func TestCallDetailReturnsFindings(t *testing.T) {
 			LocalEP, RemoteEP, Codec, Direction string
 		} `json:"legs"`
 		Streams []struct {
-			SrcIP, DstIP               string
-			SrcPort, DstPort, SSRC     int
-			Packets, Lost              int
+			SrcIP, DstIP           string
+			SrcPort, DstPort, SSRC int
+			Packets, Lost          int
 		} `json:"streams"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
@@ -333,7 +335,7 @@ func TestCallDetailM4Fields(t *testing.T) {
 	}
 }
 
-// TestAnalyzeDisabledAndFeedback 校验手动 AI 触发的 409 与反馈闭环。
+// TestAnalyzeDisabledAndFeedback 校验手动 AI 触发的 409。
 func TestAnalyzeDisabledAndFeedback(t *testing.T) {
 	srv := httptest.NewServer(setup(t))
 	defer srv.Close()
@@ -347,57 +349,9 @@ func TestAnalyzeDisabledAndFeedback(t *testing.T) {
 	}
 }
 
-func TestFeedbackCreatesKBAndCustomRule(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "fb.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
-	st.ReplaceFindings("w1", []store.FindingRow{{
-		CallID: "w1", RuleID: "R-MEDIA-03", Severity: "严重", Confidence: 0.9,
-		Text: "媒体单向", Source: "rule", Problem: true, Segment: "natsim→ua-b", Hop: "ua-b",
-	}})
-	srv := httptest.NewServer(New(st))
-	defer srv.Close()
-
-	body := `{"rootCause":"人工确认：NAT 会话过期导致入向媒体丢弃","component":"natsim","notes":"案例一号","writeRule":true}`
-	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("反馈应 201, 实际 %d", resp.StatusCode)
-	}
-	var out struct {
-		KBID   int64  `json:"kbId"`
-		RuleID string `json:"ruleId"`
-	}
-	json.NewDecoder(resp.Body).Decode(&out)
-	if out.KBID == 0 || out.RuleID != "C-0001" {
-		t.Fatalf("返回异常: %+v", out)
-	}
-	kb, err := st.ListKB()
-	if err != nil || len(kb) != 1 {
-		t.Fatalf("知识库应 1 条: %v %+v", err, kb)
-	}
-	if kb[0].RootCause != "人工确认：NAT 会话过期导致入向媒体丢弃" ||
-		kb[0].Segment != "natsim→ua-b" || len(kb[0].RuleIDs) != 1 || kb[0].RuleIDs[0] != "R-MEDIA-03" {
-		t.Fatalf("知识库字段异常: %+v", kb[0])
-	}
-	rules, err := st.ListCustomRules()
-	if err != nil || len(rules) != 1 {
-		t.Fatalf("自定义规则应 1 条: %v %+v", err, rules)
-	}
-	if rules[0].ID != "C-0001" || !rules[0].Problem || rules[0].Cause != kb[0].RootCause ||
-		len(rules[0].RuleIDs) != 1 || rules[0].Segment != "natsim→ua-b" || !rules[0].Enabled {
-		t.Fatalf("自定义规则字段异常: %+v", rules[0])
-	}
-}
-
-func TestFeedbackRejectsNoProblem(t *testing.T) {
-	srv := httptest.NewServer(setup(t)) // w1 无问题结论
+// 公开反馈已下线：POST 落到 SPA 兜底（GET /），方法不允许 → 405。
+func TestPublicFeedbackRetired(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
 	defer srv.Close()
 	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json",
 		strings.NewReader(`{"rootCause":"x"}`))
@@ -405,25 +359,22 @@ func TestFeedbackRejectsNoProblem(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("无问题结论应 400, 实际 %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("公开反馈应已下线（405），实际 %d", resp.StatusCode)
 	}
 }
 
-func TestKBListEndpoint(t *testing.T) {
-	srv := httptest.NewServer(setupWith(t, func(st *store.Store) {
-		st.InsertKB(store.KBEntry{Fingerprint: "R-X@s", RootCause: "r", CreatedAt: 1})
-	}))
+// 公开知识库已下线：GET /api/kb 落到 SPA 兜底 → 404。
+func TestPublicKBRetiredEndpoint(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
 	defer srv.Close()
 	resp, err := http.Get(srv.URL + "/api/kb")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	var entries []store.KBEntry
-	json.NewDecoder(resp.Body).Decode(&entries)
-	if len(entries) != 1 || entries[0].RootCause != "r" {
-		t.Fatalf("知识库列表异常: %+v", entries)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("公开知识库应已下线（404），实际 %d", resp.StatusCode)
 	}
 }
 
@@ -467,6 +418,27 @@ func TestListCallsFilterParams(t *testing.T) {
 	}
 }
 
+// TestListCallsFilterByProjectEnv：列表 API 的 project/env 查询参数精确过滤，
+// 不传时返回全部租户的通话。
+func TestListCallsFilterByProjectEnv(t *testing.T) {
+	h := setupWith(t, func(st *store.Store) {
+		st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended", Project: "demo", Env: "lab"})
+		st.UpsertCall(store.CallRow{CallID: "w2", From: "100", To: "200", State: "ended", Project: "test", Env: "stage"})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	var got []store.CallRow
+	resp, err := http.Get(srv.URL + "/api/calls?project=demo&env=lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if len(got) != 1 || got[0].CallID != "w1" {
+		t.Fatalf("筛选结果错误: %+v", got)
+	}
+}
+
 // TestCallDetailCoverage 部分采集场景：拓扑 2 组件但只部署 1 个 agent，
 // 详情 API 的 coverage 字段要点名未采集组件，结论声明只覆盖已采集段。
 func TestCallDetailCoverage(t *testing.T) {
@@ -481,7 +453,7 @@ func TestCallDetailCoverage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertAgent("kamailio", "h", 1); err != nil {
+	if err := st.UpsertAgent("default", "default", "kamailio", "h", 1); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(New(st, Options{Components: []config.Component{
@@ -547,7 +519,7 @@ func TestAnalyzeWithSymptom(t *testing.T) {
 		seen = false
 	}
 
-	// 现象超长（>2000 字符）拒绝。
+	// 现象超长（>2000 字符）拒绝；恰好 2000 个字符（多字节）放行。
 	long := strings.Repeat("x", 2001)
 	resp, err := http.Post(srv.URL+"/api/calls/w1/analyze", "application/json",
 		strings.NewReader(`{"symptom":"`+long+`"}`))
@@ -557,5 +529,198 @@ func TestAnalyzeWithSymptom(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("超长现象应 400, 实际 %d", resp.StatusCode)
+	}
+	ok := strings.Repeat("症", 2000)
+	resp, err = http.Post(srv.URL+"/api/calls/w1/analyze", "application/json",
+		strings.NewReader(`{"symptom":"`+ok+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("2000 个字符应放行, 实际 %d", resp.StatusCode)
+	}
+}
+
+// TestCallDetailTenantInventory 详情页组件清单按通话租户解析：env_configs
+// 覆盖生效（拓扑节点用环境组件名）、覆盖度只统计本租户 agent 与环境组件，
+// 其它租户回落全局清单（全局组件不被环境覆盖混入）。
+func TestCallDetailTenantInventory(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// 全局清单（server.yaml 口径的回落值）：另一 IP 段，验证环境覆盖后不混用。
+	fallback := []config.Component{
+		{Name: "kamailio", Role: "sip-proxy", IPs: []string{"172.20.0.10"}},
+	}
+	// test/stage 环境覆盖：kamailio-stage + fs-stage（fs 无 agent，覆盖度应点名）。
+	if err := st.PutEnvConfig("test", "stage", []config.Component{
+		{Name: "kamailio-stage", Role: "sip-proxy", IPs: []string{"172.30.0.10"}},
+		{Name: "fs-stage", Role: "b2bua", IPs: []string{"172.30.0.20"}},
+	}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	// 两条通话：test/stage 走环境清单，demo/lab 回落全局清单。
+	if err := st.UpsertCall(store.CallRow{CallID: "s1", From: "100", To: "200", State: "ended", Project: "test", Env: "stage"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(store.CallRow{CallID: "d1", From: "100", To: "200", State: "ended", Project: "demo", Env: "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kamailio-stage", []store.MsgRow{{
+		CallID: "s1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "172.30.0.10", Ts: 100,
+		Project: "test", Env: "stage",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("fs-stage", []store.MsgRow{{
+		CallID: "s1", Status: "200 OK", Raw: "200 ...", SrcIP: "172.30.0.20", Ts: 110,
+		Project: "test", Env: "stage",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kamailio", []store.MsgRow{{
+		CallID: "d1", Method: "INVITE", IsRequest: true, Raw: "INVITE ...", SrcIP: "172.20.0.10", Ts: 100,
+		Project: "demo", Env: "lab",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgent("test", "stage", "kamailio-stage", "h", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgent("demo", "lab", "kamailio", "h", 1); err != nil {
+		t.Fatal(err)
+	}
+	// 与 Runtime 同口径构造 provider：env_configs 覆盖 + 全局回落。
+	provs := topology.NewInventoryProvider(func(project, env string) ([]config.Component, bool, error) {
+		ec, ok, err := st.GetEnvConfig(project, env)
+		return ec.Components, ok, err
+	}, fallback)
+	srv := httptest.NewServer(New(st, Options{Components: fallback, Inventories: provs}))
+	defer srv.Close()
+
+	fetch := func(callID string) (nodes []string, cov topology.Coverage) {
+		resp, err := http.Get(srv.URL + "/api/calls/" + callID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var d struct {
+			Topology struct {
+				Nodes []struct {
+					ID string `json:"id"`
+				} `json:"nodes"`
+			} `json:"topology"`
+			Coverage topology.Coverage `json:"coverage"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+			t.Fatalf("解码 %s 详情失败: %v", callID, err)
+		}
+		for _, n := range d.Topology.Nodes {
+			nodes = append(nodes, n.ID)
+		}
+		return nodes, d.Coverage
+	}
+
+	// test/stage：拓扑节点用环境组件名（IP 已映射），覆盖度点名无 agent 的 fs-stage。
+	nodes, cov := fetch("s1")
+	if !containsStr(nodes, "kamailio-stage") || !containsStr(nodes, "fs-stage") {
+		t.Fatalf("环境清单未生效，nodes=%v", nodes)
+	}
+	if len(cov.Missing) != 1 || cov.Missing[0] != "fs-stage" {
+		t.Fatalf("覆盖度未按环境清单点名未采集组件: %+v", cov)
+	}
+	// demo/lab：回落全局清单（kamailio 全覆盖）。
+	nodes, cov = fetch("d1")
+	if !containsStr(nodes, "kamailio") || containsStr(nodes, "kamailio-stage") {
+		t.Fatalf("未配置环境应回落全局清单，nodes=%v", nodes)
+	}
+	if len(cov.Missing) != 0 || len(cov.Expected) != 1 || cov.Expected[0] != "kamailio" {
+		t.Fatalf("覆盖度应按全局清单计算: %+v", cov)
+	}
+}
+
+func containsStr(xs []string, v string) bool {
+	for _, x := range xs {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// TestMetaProjects 验证公开元数据端点：以已登记 agent 为准列出项目→环境，
+// 附在线数（2 分钟阈值）与 24h 通话/问题计数。
+func TestMetaProjects(t *testing.T) {
+	now := time.Now().UnixMilli()
+	h := setupWith(t, func(st *store.Store) {
+		st.EnsureProject("demo", now)
+		st.UpsertAgent("demo", "lab", "kamailio", "h", now)
+		st.UpsertCall(store.CallRow{CallID: "d1", From: "1", To: "2", State: "ended",
+			StartedAt: now, Project: "demo", Env: "lab", HasProblem: true})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/meta/projects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got []store.ProjectEnv
+	json.NewDecoder(resp.Body).Decode(&got)
+	if len(got) != 1 || got[0].Project != "demo" || got[0].Env != "lab" ||
+		got[0].AgentsOnline != 1 || got[0].Calls24h != 1 || got[0].Problems24h != 1 {
+		t.Fatalf("项目元数据错误: %+v", got)
+	}
+}
+
+// TestMetaProjectsEmptyIsArray 真正空库（无 agent/无通话）应返回 []，而不是
+// null，与列表类 API 空集口径一致。
+func TestMetaProjectsEmptyIsArray(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "empty.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	srv := httptest.NewServer(New(st))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/meta/projects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := strings.TrimSpace(string(b)); body != "[]" {
+		t.Fatalf("空库响应体应为 []，实际为 %q", body)
+	}
+}
+
+// TestListCallsEmptyIsArray 租户筛选无命中时应返回 []，而不是 null：前端
+// 直接取 length/遍历，null 会抛 TypeError。
+func TestListCallsEmptyIsArray(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls?project=no-such&env=no-such")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := strings.TrimSpace(string(b)); body != "[]" {
+		t.Fatalf("无命中响应体应为 []，实际为 %q", body)
 	}
 }

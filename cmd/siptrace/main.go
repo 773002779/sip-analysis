@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc"
 
 	"siptrace/internal/agent"
+	"siptrace/internal/auth"
 	"siptrace/internal/capture"
 	"siptrace/internal/config"
 	"siptrace/internal/dialog"
@@ -34,6 +35,8 @@ import (
 	"siptrace/internal/pcapring"
 	"siptrace/internal/pipeline"
 	"siptrace/internal/server"
+	"siptrace/internal/settings"
+	"siptrace/internal/skill"
 	"siptrace/internal/store"
 	"siptrace/internal/web"
 )
@@ -223,9 +226,32 @@ func startAgentMetrics(addr string) (*http.Server, error) {
 	return srv, nil
 }
 
-// runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / retention 24h）。
-// SIGINT/SIGTERM → 停维护协程（等待退出）→ 有界 GracefulStop（drain 在途 RPC）
-// → FinalizeAll → 有界 Web 停机 → 关库。
+// setupAdmin 是 server/standalone 共用的管理台认证启动接线：幂等登记 default
+// 项目（失败仅记日志，项目登记不是关键路径，不中断启动）→ 构造 auth 服务
+// （主密钥格式错误在这里报错，调用方须终止启动）→ admins 表为空时引导创建
+// 超管 admin。初始密码只在创建那一刻打印一次到 stdout（不写日志文件）；
+// 已有账号时 created=false、密码为空。
+func setupAdmin(st *store.Store, cfg config.AdminConfig) (*auth.Service, string, bool, error) {
+	if err := st.EnsureProject("default", time.Now().UnixMilli()); err != nil {
+		log.Printf("登记默认项目失败（不影响启动）: %v", err)
+	}
+	svc, err := auth.NewService(st, cfg)
+	if err != nil {
+		return nil, "", false, err
+	}
+	pw, created, err := svc.Bootstrap(time.Now())
+	if err != nil {
+		return nil, "", false, err
+	}
+	if created {
+		fmt.Printf("首次启动：已创建超级管理员 admin，初始密码：%s（请立即登录修改）\n", pw)
+	}
+	return svc, pw, created, nil
+}
+
+// runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / 每小时按项目
+// 保留清理）。SIGINT/SIGTERM → 停维护协程（等待退出）→ 有界 GracefulStop
+// （drain 在途 RPC）→ FinalizeAll → 有界 Web 停机 → 关库。
 func runServer(cfg config.ServerConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -234,6 +260,10 @@ func runServer(cfg config.ServerConfig) error {
 		return err
 	}
 	defer st.Close()
+	adminSvc, _, _, err := setupAdmin(st, cfg.Admin)
+	if err != nil {
+		return err
+	}
 	rt := server.NewRuntime(st, cfg)
 	lis, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -249,18 +279,41 @@ func runServer(cfg config.ServerConfig) error {
 		}
 	}()
 
+	// 诊断 Skill：首次启动写入内置默认手册（global v1），失败仅记日志不中断启动。
+	skills := skill.NewService(st)
+	if err := skills.Bootstrap(time.Now().UnixMilli(), "system"); err != nil {
+		log.Printf("初始化诊断 Skill 失败: %v", err)
+	}
 	// AI 异步队列：收尾侧覆盖度评估自动入队 + 详情页手动触发；
 	// 未启用（ai.enabled=false）时 Run/Enqueue 均为空操作。
-	aiq := server.NewAIQueue(st, cfg, rt.Inventory())
+	aiq := server.NewAIQueue(st, cfg, server.AIOptions{
+		DecryptKey: adminSvc.DecryptKey,        // 库中加密的模型 Key
+		Inventory:  rt.InventoryProvider().For, // 按租户的组件清单（对账 AI 结论用）
+	})
 	rt.SetAIQueue(aiq)
 	go aiq.Run(ctx)
+
+	// 管理台保存保留天数 → 非阻塞通知维护协程立即按项目清理（规格 §6.3）。
+	retentionNotify := make(chan struct{}, 1)
 
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
 		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
-			Components: cfg.Topology.Components,
-			AIEnabled:  cfg.AIEnabled(),
-			Analyze:    aiq.Enqueue,
+			Components:     cfg.Topology.Components,
+			Inventories:    rt.InventoryProvider(),
+			Admin:          adminSvc,
+			AIEnabled:      cfg.AIEnabled(),
+			AIEnabledFor:   aiq.EnabledFor,
+			Skills:         skills,
+			Analyze:        aiq.Enqueue,
+			AnalyzeLimiter: web.NewAnalyzeLimiter(),
+			ServerConfig:   cfg,
+			RetentionChanged: func() {
+				select {
+				case retentionNotify <- struct{}{}:
+				default:
+				}
+			},
 		})}
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -269,9 +322,9 @@ func runServer(cfg config.ServerConfig) error {
 		}()
 	}
 
-	// Sweep 5s + retention 24h；退出时必须先等它停下，避免 Sweep 写库与
+	// Sweep 5s + 每小时按项目保留清理；退出时必须先等它停下，避免 Sweep 写库与
 	// FinalizeAll / st.Close 并发。
-	stopMaint := startMaintenance(ctx, rt, st, cfg)
+	stopMaint := startMaintenance(ctx, rt, st, cfg, retentionNotify)
 	defer stopMaint()
 	if cfg.WebEnabled() {
 		fmt.Printf("server 启动：gRPC=%s Web=%s（Ctrl+C 退出）\n", cfg.ListenAddr, webURL(cfg.WebAddr))
@@ -328,6 +381,8 @@ func defaultAgentConfig() config.AgentConfig {
 	host, _ := os.Hostname()
 	return config.AgentConfig{
 		AgentID:           "local",
+		Project:           "default",
+		Env:               "default",
 		Host:              host,
 		MetricsAddr:       ":9100",
 		BPF:               capture.BPFSIPRTP,
@@ -346,6 +401,7 @@ func standaloneServerConfig(dbPath, webAddr string) config.ServerConfig {
 	return config.ServerConfig{
 		DBPath: dbPath, WebAddr: webAddr, Web: &on,
 		ListenAddr: ":0", IdleTimeoutSec: 60, RetentionDays: 7, B2BUAWindowMs: 2000,
+		Admin: config.AdminConfig{SessionHours: 12},
 	}
 }
 
@@ -384,16 +440,31 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 		return err
 	}
 	defer st.Close()
+	adminSvc, _, _, err := setupAdmin(st, scfg.Admin)
+	if err != nil {
+		return err
+	}
 	rt := server.NewRuntime(st, scfg)
+	// 管理台保存保留天数 → 非阻塞通知维护协程立即按项目清理（规格 §6.3）。
+	retentionNotify := make(chan struct{}, 1)
 	httpSrv := &http.Server{Handler: web.New(st, web.Options{
-		Components: scfg.Topology.Components,
+		Components:   scfg.Topology.Components,
+		Inventories:  rt.InventoryProvider(),
+		Admin:        adminSvc,
+		ServerConfig: scfg,
+		RetentionChanged: func() {
+			select {
+			case retentionNotify <- struct{}{}:
+			default:
+			}
+		},
 	})}
 	go func() {
 		if err := httpSrv.Serve(lis); err != nil && err != http.ErrServerClosed {
 			log.Printf("Web 服务退出: %v", err)
 		}
 	}()
-	stopMaint := startMaintenance(ctx, rt, st, scfg) // Sweep 5s + retention 24h
+	stopMaint := startMaintenance(ctx, rt, st, scfg, retentionNotify) // Sweep 5s + 每小时按项目保留清理
 	defer stopMaint()
 
 	fmt.Printf("standalone 启动：agent=%s 源=%s Web=%s（Ctrl+C 退出）\n",
@@ -409,13 +480,14 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 
 // startMaintenance 启动周期维护协程，返回幂等的停止函数：取消子 ctx 并在
 // 5s 内等待其退出（超时记日志后继续停机，避免挂死）。done channel 保证
-// 调用方在关库/收尾前不会与 Sweep 并发写。
-func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig) func() {
+// 调用方在关库/收尾前不会与 Sweep 并发写。retentionNotify 透传给
+// runMaintenance（管理台保存保留天数后的即时清理信号）。
+func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig, retentionNotify <-chan struct{}) func() {
 	mctx, mcancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runMaintenance(mctx, rt, st, scfg)
+		runMaintenance(mctx, rt, st, scfg, retentionNotify)
 	}()
 	return func() {
 		mcancel()
@@ -428,21 +500,48 @@ func startMaintenance(parent context.Context, rt *server.Runtime, st *store.Stor
 }
 
 // runMaintenance 是 server/standalone 共用的周期维护：每 5s 对空闲通话收尾，
-// 每 24h 按 retention_days 清理历史。ctx 取消即退出。
+// 每小时按项目保留天数清理历史（M7.2），并清理过期的管理台会话。
+// retentionNotify 是管理台保存保留天数后的即时清理信号（缓冲 1、非阻塞发送，
+// 从不关闭，退出靠 ctx 取消）；与每小时 ticker 共用同一个 purge，天然串行。
 // 保留清理在进入循环前先跑一次：短命进程（回放后退出、频繁重启）不会等到
-// 24h ticker，旧数据也能在启动时被裁剪。
-func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig) {
+// ticker，旧数据也能在启动时被裁剪。
+func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, scfg config.ServerConfig, retentionNotify <-chan struct{}) {
 	purge := func() {
-		cutoff := time.Now().Add(-time.Duration(scfg.RetentionDays) * 24 * time.Hour).UnixMilli()
-		if err := st.PurgeBefore(cutoff); err != nil {
-			log.Printf("保留清理失败: %v", err)
+		names, err := st.ListProjectNames()
+		if err != nil {
+			log.Printf("读取项目列表失败: %v", err)
+			return
+		}
+		if len(names) == 0 {
+			names = []string{"default"}
+		}
+		defDays := scfg.RetentionDays
+		if defDays < 1 || defDays > settings.MaxRetentionDays {
+			// YAML 默认值配错时不能直接用：days<1 会清光数据，超上限乘 24h
+			// 会溢出成负数（截止时间落到未来，同样清空项目）。回落 30 天。
+			log.Printf("retention_days=%d 非法，回落默认 30 天", defDays)
+			defDays = 30
+		}
+		for _, p := range names {
+			days, err := settings.EffectiveRetention(st, p, defDays)
+			if err != nil {
+				log.Printf("读取项目 %s 保留天数失败，使用默认 %d 天: %v", p, defDays, err)
+				days = defDays
+			}
+			cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+			if err := st.PurgeBeforeProject(p, cutoff); err != nil {
+				log.Printf("项目 %s 保留清理失败: %v", p, err)
+			}
+		}
+		if err := st.DeleteExpiredSessions(time.Now().UnixMilli()); err != nil {
+			log.Printf("清理过期会话失败: %v", err)
 		}
 	}
-	purge() // 启动即清理一次，与 ticker 行为一致（保留天数不变）
+	purge() // 启动即清理一次，与 ticker 行为一致
 
 	sweep := time.NewTicker(5 * time.Second)
 	defer sweep.Stop()
-	retention := time.NewTicker(24 * time.Hour)
+	retention := time.NewTicker(time.Hour)
 	defer retention.Stop()
 	for {
 		select {
@@ -453,6 +552,8 @@ func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, sc
 				log.Printf("空闲收尾失败: %v", err)
 			}
 		case <-retention.C:
+			purge()
+		case <-retentionNotify:
 			purge()
 		}
 	}

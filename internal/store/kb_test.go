@@ -35,37 +35,97 @@ func TestKBCRUDAndMatch(t *testing.T) {
 		t.Fatal("应返回自增 ID")
 	}
 
-	hits, err := st.KBByFingerprint(fp)
+	hits, err := st.KBByFingerprint("default", fp)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("指纹应命中 1 条: %v %v", err, hits)
 	}
 	if hits[0].RootCause != "NAT 会话过期" || hits[0].HitCount != 0 {
 		t.Fatalf("命中案例字段异常: %+v", hits[0])
 	}
-	if hits, _ := st.KBByFingerprint("other"); len(hits) != 0 {
+	if hits, _ := st.KBByFingerprint("default", "other"); len(hits) != 0 {
 		t.Fatal("未登记指纹不应命中")
 	}
-	if hits, _ := st.KBByFingerprint(""); hits != nil {
+	if hits, _ := st.KBByFingerprint("default", ""); hits != nil {
 		t.Fatal("空指纹不应查询")
 	}
 
-	if err := st.BumpKBHits(fp); err != nil {
+	if err := st.BumpKBHits("default", fp); err != nil {
 		t.Fatalf("累加命中失败: %v", err)
 	}
-	hits, _ = st.KBByFingerprint(fp)
+	hits, _ = st.KBByFingerprint("default", fp)
 	if hits[0].HitCount != 1 {
 		t.Fatalf("命中计数应为 1: %+v", hits[0])
 	}
 
-	list, err := st.ListKB()
+	list, err := st.ListKB("")
 	if err != nil || len(list) != 1 {
 		t.Fatalf("知识库列表应有 1 条: %v %v", err, list)
 	}
-	if err := st.DeleteKB(id); err != nil {
+	if err := st.DeleteKB("default", id); err != nil {
 		t.Fatalf("删除知识库失败: %v", err)
 	}
-	if list, _ = st.ListKB(); len(list) != 0 {
+	if list, _ = st.ListKB(""); len(list) != 0 {
 		t.Fatal("删除后应为空")
+	}
+}
+
+// TestKBFingerprintIsolatedByProject 知识库按项目隔离：同一指纹在不同项目
+// 各自命中各自案例，命中计数也不跨项目累加。
+func TestKBFingerprintIsolatedByProject(t *testing.T) {
+	st := openTestStore(t)
+	if _, err := st.InsertKB(KBEntry{Project: "demo", Fingerprint: "R-X@seg", RootCause: "demo 根因", CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertKB(KBEntry{Project: "test", Fingerprint: "R-X@seg", RootCause: "test 根因", CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.KBByFingerprint("demo", "R-X@seg")
+	if err != nil || len(hits) != 1 || hits[0].RootCause != "demo 根因" {
+		t.Fatalf("知识库跨项目命中: %+v err=%v", hits, err)
+	}
+	if err := st.BumpKBHits("demo", "R-X@seg"); err != nil {
+		t.Fatal(err)
+	}
+	testHits, _ := st.KBByFingerprint("test", "R-X@seg")
+	if testHits[0].HitCount != 0 {
+		t.Fatalf("命中计数不应跨项目累加: %+v", testHits[0])
+	}
+}
+
+// TestCustomRulesIsolatedByProject 自定义规则按项目隔离：不同项目各自
+// 从 C-0001 起（复合主键 (project,id)），列表/启用/删除均按项目过滤。
+func TestCustomRulesIsolatedByProject(t *testing.T) {
+	st := openTestStore(t)
+	mk := func(project string) rules.CustomRule {
+		return rules.CustomRule{Project: project, ID: "C-0001", Title: "知识库反馈", Severity: rules.SeverityImportant,
+			Confidence: 0.9, Problem: true, RuleIDs: []string{"R-X"}, Text: "已知案例",
+			Cause: "根因", Enabled: true, CreatedAt: 9}
+	}
+	if err := st.SaveCustomRule(mk("demo")); err != nil {
+		t.Fatal(err)
+	}
+	// 同 ID 在另一项目可共存（各自从 C-0001 起）。
+	if err := st.SaveCustomRule(mk("test")); err != nil {
+		t.Fatalf("不同项目同名规则应共存: %v", err)
+	}
+	demo, _ := st.ListCustomRules("demo")
+	test, _ := st.ListCustomRules("test")
+	if len(demo) != 1 || len(test) != 1 {
+		t.Fatalf("规则应按项目隔离: demo=%v test=%v", demo, test)
+	}
+	act, _ := st.ActiveCustomRules("demo")
+	if len(act) != 1 || act[0].Project != "demo" {
+		t.Fatalf("启用规则应按项目过滤: %+v", act)
+	}
+	// 删除带项目条件：删 demo 的不影响 test 的。
+	if err := st.DeleteCustomRule("demo", "C-0001"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.ListCustomRules("test"); len(got) != 1 {
+		t.Fatalf("删 demo 不应影响 test: %+v", got)
+	}
+	if got, _ := st.ListCustomRules("demo"); len(got) != 0 {
+		t.Fatalf("删除后应为空: %+v", got)
 	}
 }
 
@@ -89,10 +149,10 @@ func TestCustomRulesPersistence(t *testing.T) {
 	if err := st.SaveCustomRule(r); err != nil {
 		t.Fatalf("更新自定义规则失败: %v", err)
 	}
-	if act, _ := st.ActiveCustomRules(); len(act) != 0 {
+	if act, _ := st.ActiveCustomRules("default"); len(act) != 0 {
 		t.Fatalf("停用规则不应出现在 Active: %+v", act)
 	}
-	all, err := st.ListCustomRules()
+	all, err := st.ListCustomRules("default")
 	if err != nil || len(all) != 1 {
 		t.Fatalf("列表应含 1 条: %v %v", err, all)
 	}
@@ -101,10 +161,10 @@ func TestCustomRulesPersistence(t *testing.T) {
 		len(got.RuleIDs) != 2 || got.RuleIDs[1] != "R-MEDIA-03" {
 		t.Fatalf("回读字段异常: %+v", got)
 	}
-	if err := st.DeleteCustomRule("C-0001"); err != nil {
+	if err := st.DeleteCustomRule("default", "C-0001"); err != nil {
 		t.Fatalf("删除自定义规则失败: %v", err)
 	}
-	if all, _ = st.ListCustomRules(); len(all) != 0 {
+	if all, _ = st.ListCustomRules("default"); len(all) != 0 {
 		t.Fatal("删除后应为空")
 	}
 }

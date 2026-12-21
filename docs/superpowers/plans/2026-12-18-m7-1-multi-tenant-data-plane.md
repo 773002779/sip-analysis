@@ -718,6 +718,7 @@ git commit -m "feat(store): M7 租户列与复合主键迁移"
   - `(*Store).ListHopStreams(project, env, hop string) ([]HopStreamRow, error)`
   - `(*Store).ListCallIDsByHopsTime(project, env string, hops []string, fromMs, toMs int64) ([]string, error)`
   - `(*Runtime).Ingest(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error`
+  - `store.MsgRow.Project/Env`；`SaveMsgsHop` 按行写入租户，`ListMsgsByCall` 返回租户
   - `tenantOf(msgs []store.MsgRow) (project, env string)`（server 包内部，Task 5 复用）
 
 - [ ] **Step 1: 写失败测试**
@@ -919,6 +920,67 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 
 `LocalSink.Ingest` 同样改为 `UpsertAgent(b.GetProject(), b.GetEnv(), ...)` 与 `Ingest(b.GetAgentId(), b.GetProject(), b.GetEnv(), ...)`。
 
+- [ ] **Step 4b: 信令租户列随 Ingest 落库**
+
+`Ingest` 已把 `m.Project/m.Env` 写到内存副本；本步让 `SaveMsgsHop` 真正落库，否则 `tenantOf`/合组查询会永远读回 default。
+
+`MsgRow` 增加：
+
+```go
+	Project   string // 租户：项目；旧数据/兼容调用为 default
+	Env       string // 租户：环境；同上
+```
+
+`SaveMsgsHop` 的 INSERT 改为：
+
+```go
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO signaling_msgs
+		(project,env,call_id,hop,ts,method,status,is_request,raw,src_ip,dst_ip,dst_port)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+```
+
+循环里：
+
+```go
+		project, env := r.Project, r.Env
+		if project == "" {
+			project = "default"
+		}
+		if env == "" {
+			env = "default"
+		}
+		if _, err := stmt.Exec(project, env, r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw,
+			srcIP, dstIP, dstPort); err != nil {
+```
+
+`ListMsgsByCall` 的 SELECT 增加 `project,env` 并扫描到 `m.Project/m.Env`。
+
+在 `internal/store/tenant_test.go` 追加：
+
+```go
+func TestMsgsTenantRoundTrip(t *testing.T) {
+	st := openTestStore(t)
+	rows := []MsgRow{
+		{CallID: "c1", Hop: "kamailio", Ts: 1000, Method: "INVITE", IsRequest: true, Raw: "r1", Project: "demo", Env: "lab"},
+		{CallID: "c1", Hop: "kamailio", Ts: 1001, Method: "INVITE", IsRequest: true, Raw: "r2", Project: "test", Env: "stage"},
+	}
+	if err := st.SaveMsgsHop("kamailio", rows); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListMsgsByCall("c1")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("应读回两条租户消息，got %d err=%v", len(got), err)
+	}
+	seen := map[string]bool{}
+	for _, m := range got {
+		seen[m.Project+"/"+m.Env] = true
+	}
+	if !seen["demo/lab"] || !seen["test/stage"] {
+		t.Fatalf("消息租户未落库: %+v", got)
+	}
+}
+```
+
 - [ ] **Step 5: finalize 按租户取跳流与 agent**
 
 先在本任务定义租户 helper（Task 5 继续使用）：
@@ -1070,13 +1132,6 @@ Expected: 编译失败或筛选不生效。
 
 - [ ] **Step 3: store 增加租户字段与 SQL**
 
-`MsgRow` 增加：
-
-```go
-	Project   string // 租户：项目；M7 之前为 default
-	Env       string // 租户：环境；同上
-```
-
 `CallRow` 增加：
 
 ```go
@@ -1090,26 +1145,6 @@ Expected: 编译失败或筛选不生效。
 	Project string // 项目精确匹配（空=全部）
 	Env     string // 环境精确匹配（空=全部）
 ```
-
-`SaveMsgsHop` 的 INSERT 改为：
-
-```go
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO signaling_msgs
-		(project,env,call_id,hop,ts,method,status,is_request,raw,src_ip,dst_ip,dst_port)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
-```
-
-循环里：
-
-```go
-		project, env := r.Project, r.Env
-		if project == "" { project = "default" }
-		if env == "" { env = "default" }
-		if _, err := stmt.Exec(project, env, r.CallID, hop, r.Ts, r.Method, r.Status, ir, r.Raw,
-			srcIP, dstIP, dstPort); err != nil {
-```
-
-`ListMsgsByCall` 的 SELECT 增加 `project,env` 并扫描到 `m.Project/m.Env`。
 
 `UpsertCall` 的 INSERT/UPDATE 改为：
 

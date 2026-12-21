@@ -34,6 +34,9 @@ RTP/RTCP 媒体统计 → 规则诊断 → Web 上屏。面向 kamailio / FreeSW
 
 - 每台 kamailio / FreeSWITCH 旁部署一个 agent，`agent_id` 即该采集点的 **hop 名**；
   同一 Call-ID 在不同机器出现 = 同一对话的不同 hop 观测。
+- **多集群**：agent 配置 `project/env` 标注所属项目与环境（一套集群一个环境，
+  默认 `default/default`），server 单实例接收，数据按 `(project, env)` 隔离；
+  列表页可按项目/环境筛选，组件清单也按环境覆盖（见 [docs/05](docs/05-siptrace-lab-deployment.md) §9.1）。
 - server 是唯一聚合点：`Call-ID + From/To` 关联对话，媒体腿模型描述
   “1 个对话组 + N 条腿”（B2BUA 场景 caller↔FS、FS↔callee 两条腿）。
 - 跨 hop 的“报文出现/缺失”模式用于段间定位：RTP 在 A 机观测到、B 机没观测到 →
@@ -100,6 +103,8 @@ server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `Final
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `agent_id` | 必填 | 采集点标识，即落库的 hop 名（standalone 缺省 `local`） |
+| `project` | `default` | 所属项目（多租户一级键）；字符集 `[A-Za-z0-9._-]`，长度 ≤64 |
+| `env` | `default` | 所属环境（多租户二级键，一套集群一个环境）；规则同上 |
 | `host` | 机器名 | 主机描述，随上报写入 `agents` 表 |
 | `server_addr` | agent 必填 | server gRPC 地址 `host:port`（standalone 不经过网络，可不填） |
 | `metrics_addr` | `:9100` | 独立 agent 的 Prometheus `/metrics` 监听地址（standalone 不额外监听） |
@@ -144,17 +149,33 @@ P0 校验：agent 侧 `batch_ms/queue_size/stream_interval_sec/ring_bytes` 必�
 server 侧 `idle_timeout_sec/retention_days/b2bua_window_ms` 必须为正；`topology`
 组件名唯一/IP 合法/role 枚举；`ai.enabled` 时 base_url/model/trigger 必填。
 
+### AI 诊断 Skill 与按项目开关
+
+AI 深度诊断的提示词由「诊断 Skill」驱动：全局默认手册（global）+ 项目覆盖
+（project），支持版本历史、回滚、恢复内置默认与恢复继承，管理台「诊断 Skill」
+标签页维护。内置手册要点：只诊断通话、七步流程、常见模式库、置信度校准、
+输出要求与反例。服务端护栏：严格 JSON 解析拒绝未知字段、组件/组件段对账
+（对照按租户组件清单，清单外组件清空）、失败置 `error` 不落结论、结果带
+`skill_scope/skill_version/model` 元数据。
+
+AI 配置支持按项目覆盖并热生效（管理台项目设置保存后下一个任务即用新值）；
+项目关闭 AI 时手动诊断接口返回 409。公开诊断接口 `POST /api/calls/{callID}/analyze`
+按 IP 限流：每分钟 10 次、每小时 60 次。
+
 ## Web UI 与 API
 
 Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 
 - 通话列表：时间、主叫、被叫、状态、“有问题”过滤（`?problem=1`）、根因列、AI 状态。
-- 通话详情：根因面板（规则分析/AI 结论/知识库命中/人工反馈表单）→ 组件拓扑
-  （ECharts：信令实线/媒体虚线、问题标红）→ 信令阶梯（ECharts：X 组件列、
-  Y 相对时间）→ 诊断结论表（含组件段/问题/来源/根因）→ 媒体腿表 → RTP 流表
-  （含起止时间）→ 原始信令。
+- 通话详情：根因面板（规则分析/AI 结论/知识库命中/人工反馈表单）→ 信令拓扑
+  与媒体路径两张可折叠拓扑图（ECharts：共用节点布局，信令弧向下、媒体线
+  向上，问题标红）→ 信令时序表（点击行看报文原文）→ 诊断结论表（含组件段/
+  问题/来源/根因）→ 媒体腿表 → RTP 流表（含起止时间）→ 原始信令。
 - API：
-  - `GET /api/calls?limit=50&problem=1`：通话列表（行含 `RootCause/AIStatus`）；
+  - `GET /api/meta/projects`：公开的 `[{project, env, agentsOnline, calls24h, problems24h}]`
+    项目→环境元数据（匿名可达，供列表页下拉；空库返回 `[]`）；
+  - `GET /api/calls?limit=50&problem=1&project=default&env=lab`：通话列表
+    （行含 `RootCause/AIStatus`；`project/env` 省略 = 不过滤，列表页按租户筛选）；
   - `GET /api/calls/{callID}`：`{call, msgs, legs, streams, findings, hops,
     diagSummary, group, analysis, topology, sequence, knowledge, ai, aiEnabled}`，
     `hops` 为信令/腿/流中出现过的 hop 去重升序数组，`topology/sequence` 是
@@ -165,6 +186,14 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
   - `GET /api/kb`：知识库案例列表；
   - `GET /api/health`：`{"ok":true}`；
   - `GET /metrics`：Prometheus 文本输出。
+- 管理 API（需登录会话）：
+  - `GET /api/admin/skill?scope=global|project:<p>`：作用域的 Skill 管理视图
+    （`record` 自己的记录、`effective` 实际生效内容、`source` 来源 project/global/none）；
+  - `GET /api/admin/skill/versions?scope=`：版本历史（倒序，不含内容）；
+  - `PUT /api/admin/skill`：保存内容为新版本并启用（`{scope, content, note}`，内容 ≤64KB）；
+  - `POST /api/admin/skill/versions/{version}/restore`：回滚（以旧内容生成新版本）；
+  - `PUT /api/admin/skill/enabled`：启停（项目作用域停用 = 恢复继承全局）；
+  - `POST /api/admin/skill/builtin`：恢复内置默认（生成新版本）。
 
 ## `/metrics` 指标
 

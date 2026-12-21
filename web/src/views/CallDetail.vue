@@ -1,19 +1,26 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { analyzeCall, callDetail, feedbackCall } from '../api'
+import { analyzeCall, callDetail } from '../api'
 import CallTopology from '../components/CallTopology.vue'
 import RawModal from '../components/RawModal.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
+import { deriveTopo } from '../topoModel.js'
 
 const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
-const topoOpen = ref(true) // 组件拓扑展开/收起（标题栏点击切换）
+const sigOpen = ref(true) // 「信令拓扑」展开/收起（标题栏点击切换）
+const mediaOpen = ref(true) // 「媒体路径」展开/收起
 const modalRow = ref(null) // 时序表弹框中的报文行；null 表示关闭
 
 async function load() { data.value = await callDetail(props.id) }
 onMounted(load)
+
+// 两张拓扑图（信令/媒体）共用同一份 topology/streams 数据；这里先推导一次，
+// 只用于各自的空态判断（对应连线为空即无观测），画图由 CallTopology 自己完成。
+const derived = computed(() => (data.value ? deriveTopo(data.value.topology, data.value.streams || []) : null))
+const hasTopo = computed(() => !!derived.value && derived.value.nodes.length > 0)
 
 async function runAnalyze(symptom = '') {
   try {
@@ -25,17 +32,6 @@ async function runAnalyze(symptom = '') {
     setTimeout(load, 8000)
   } catch (e) {
     msg.value = 'AI 分析触发失败：' + e.message
-  }
-}
-
-async function runFeedback(payload) {
-  try {
-    const out = await feedbackCall(props.id, payload)
-    payload.done(out.ruleId
-      ? `已写入知识库（案例 #${out.kbId}）并生成自定义规则 ${out.ruleId}，下次同症状通话将直接命中。`
-      : `已写入知识库（案例 #${out.kbId}）。`)
-  } catch (e) {
-    msg.value = '反馈失败：' + e.message
   }
 }
 
@@ -129,23 +125,36 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
       <p v-if="msg" class="banner">{{ msg }}</p>
     </div>
 
-    <!-- 根因面板：规则分析 + AI + 知识库 + 人工反馈 -->
+    <!-- 根因面板：规则分析 + AI 深度诊断（匿名可用；反馈收敛到管理台） -->
     <div class="card">
       <h3>根因与诊断</h3>
       <RootCausePanel :analysis="data.analysis" :ai="data.ai" :ai-enabled="data.aiEnabled"
-        :knowledge="data.knowledge" @analyze="runAnalyze" @feedback="runFeedback" />
+        :knowledge="data.knowledge" @analyze="runAnalyze" />
       <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
     </div>
 
+    <!-- 拓扑分图：信令与媒体各一张，共用节点布局，上下对齐 -->
     <div class="card">
-      <h3 class="card-toggle" :aria-expanded="topoOpen" @click="topoOpen = !topoOpen">
-        <span>组件拓扑</span>
-        <span class="toggle-hint">{{ topoOpen ? '收起 ▾' : '展开 ▸' }}</span>
+      <h3 class="card-toggle" :aria-expanded="sigOpen" @click="sigOpen = !sigOpen">
+        <span>信令拓扑</span>
+        <span class="toggle-hint">{{ sigOpen ? '收起 ▾' : '展开 ▸' }}</span>
       </h3>
-      <div v-if="topoOpen">
-        <CallTopology v-if="data.topology && data.topology.nodes && data.topology.nodes.length"
-          :topo="data.topology" :streams="data.streams || []" />
-        <p v-else class="empty">无拓扑观测</p>
+      <div v-if="sigOpen">
+        <CallTopology v-if="hasTopo && derived.signaling.length" :topo="data.topology"
+          :streams="data.streams || []" mode="signaling" />
+        <p v-else class="empty">无信令拓扑观测</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-toggle" :aria-expanded="mediaOpen" @click="mediaOpen = !mediaOpen">
+        <span>媒体路径</span>
+        <span class="toggle-hint">{{ mediaOpen ? '收起 ▾' : '展开 ▸' }}</span>
+      </h3>
+      <div v-if="mediaOpen">
+        <CallTopology v-if="hasTopo && derived.media.length" :topo="data.topology"
+          :streams="data.streams || []" mode="media" />
+        <p v-else class="empty">无媒体路径观测</p>
       </div>
     </div>
 

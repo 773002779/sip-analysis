@@ -28,7 +28,7 @@ func TestFinalizeSingleHop(t *testing.T) {
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 1, Packets: 100, FirstTs: 120, LastTs: 340},
 		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 20000, DstPort: 16384, SSRC: 2, Packets: 100, FirstTs: 130, LastTs: 340},
 	}
-	if err := rt.Ingest("kam1", msgs, deltas, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", msgs, deltas, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Sweep(now.Add(61 * time.Second)); err != nil {
@@ -81,10 +81,10 @@ func TestFinalizeB2BUAGroup(t *testing.T) {
 		{CallID: "b1", Ts: 150, Method: "INVITE", IsRequest: true, Raw: inviteFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
 		{CallID: "b1", Ts: 350, Method: "BYE", IsRequest: true, Raw: byeFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
 	}
-	if err := rt.Ingest("kam1", a, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", a, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("fs1", b, nil, now); err != nil {
+	if err := rt.Ingest("fs1", "default", "default", b, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Sweep(now.Add(61 * time.Second)); err != nil {
@@ -114,7 +114,7 @@ func TestFinalizeSDPOfferAddrFromFirstSDP(t *testing.T) {
 		{CallID: "g2", Ts: 200, Status: "200 OK", SrcIP: "10.0.0.2",
 			Raw: okWithSDP("g2", "10.0.0.2", 20000)},
 	}
-	if err := rt.Ingest("kam1", msgs, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", msgs, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.FinalizeNow("g2"); err != nil {
@@ -154,10 +154,10 @@ func TestFinalizePerHopSDPGuardsIndependent(t *testing.T) {
 		{CallID: "h1", Ts: 105, Method: "INVITE", IsRequest: true, Raw: invite},
 		{CallID: "h1", Ts: 200, Status: "200 OK", Raw: okWithSDP("h1", "10.0.0.2", 20000)},
 	}
-	if err := rt.Ingest("kam1", hopA, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", hopA, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("fs1", hopB, nil, now); err != nil {
+	if err := rt.Ingest("fs1", "default", "default", hopB, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.FinalizeNow("h1"); err != nil {
@@ -249,7 +249,7 @@ func TestFinalizeRetransmittedInviteSDP(t *testing.T) {
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 1, Packets: 100, FirstTs: 120, LastTs: 340},
 		{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 20000, DstPort: 16384, SSRC: 2, Packets: 100, FirstTs: 130, LastTs: 340},
 	}
-	if err := rt.Ingest("kam1", msgs, deltas, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", msgs, deltas, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.FinalizeNow("r1"); err != nil {
@@ -300,7 +300,7 @@ func TestFinalizeMedia04Answered(t *testing.T) {
 			{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 1, Packets: 10, FirstTs: 220, LastTs: 300},
 			{SrcIP: "10.0.0.2", DstIP: "10.0.0.1", SrcPort: 20000, DstPort: 16384, SSRC: 2, Packets: 10, FirstTs: 220, LastTs: 300},
 		}
-		if err := rt.Ingest("kam1", msgs, deltas, now); err != nil {
+		if err := rt.Ingest("kam1", "default", "default", msgs, deltas, now); err != nil {
 			t.Fatal(err)
 		}
 		if err := rt.FinalizeNow("m1"); err != nil {
@@ -327,7 +327,7 @@ func TestFinalizeMedia04Answered(t *testing.T) {
 			{CallID: "m2", Ts: 100, Method: "INVITE", IsRequest: true, Raw: inviteWithSDP("m2", "10.0.0.1", 16384)},
 			{CallID: "m2", Ts: 200, Status: "200 OK", Raw: okWithSDP("m2", "10.0.0.2", 20000)},
 		}
-		if err := rt.Ingest("kam1", msgs, nil, now); err != nil {
+		if err := rt.Ingest("kam1", "default", "default", msgs, nil, now); err != nil {
 			t.Fatal(err)
 		}
 		if err := rt.FinalizeNow("m2"); err != nil {
@@ -364,12 +364,12 @@ func TestFinalizeReadFailurePropagates(t *testing.T) {
 	now := time.Unix(1000, 0)
 	msgs := []store.MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true,
 		Raw: inviteFrom("c1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")}}
-	if err := rt.Ingest("kam1", msgs, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", msgs, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	st.Close() // 之后所有读库操作失败
 
-	if _, err := hopStatsOf(st, "kam1"); err == nil {
+	if _, err := hopStatsOf(st, "default", "default", "kam1"); err == nil {
 		t.Fatal("hopStatsOf 读失败应返回错误，不得吞掉并返回 nil")
 	}
 	if _, err := rt.buildViews("c1"); err == nil {
@@ -393,7 +393,7 @@ func TestSweepKeepsDirtyWhenFinalizeFails(t *testing.T) {
 	now := time.Unix(1000, 0)
 	msgs := []store.MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true,
 		Raw: inviteFrom("c1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")}}
-	if err := rt.Ingest("kam1", msgs, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", msgs, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	st.Close() // 制造收尾失败（读库报错）
@@ -414,10 +414,10 @@ func TestFinalizeAllAndMetrics(t *testing.T) {
 		Raw: inviteFrom("c1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")}}
 	b := []store.MsgRow{{CallID: "c2", Ts: 200, Method: "INVITE", IsRequest: true,
 		Raw: inviteFrom("c2", "sip:300@10.0.0.3", "sip:400@10.0.0.4")}}
-	if err := rt.Ingest("kam1", a, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", a, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("kam1", b, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", b, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if got := rt.MetricsActiveGroups(); got != 2 {
@@ -457,7 +457,7 @@ func TestFinalizeIdempotentFindingContent(t *testing.T) {
 	deltas := []store.HopStreamRow{
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 1, Packets: 10, FirstTs: 220, LastTs: 300},
 	}
-	if err := rt.Ingest("kam1", msgs, deltas, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", msgs, deltas, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.FinalizeNow("f1"); err != nil {
@@ -519,10 +519,10 @@ func TestHopViewsSameHopAndSorted(t *testing.T) {
 		Raw: inviteFrom("m1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")}}
 	m2 := []store.MsgRow{{CallID: "m2", Ts: 200, Method: "INVITE", IsRequest: true,
 		Raw: inviteFrom("m2", "sip:300@10.0.0.3", "sip:400@10.0.0.4")}}
-	if err := rt.Ingest("kam1", m1, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", m1, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("kam1", m2, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", m2, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	v1, err := rt.buildViews("m1")
@@ -568,10 +568,10 @@ func TestCorrelateKeepsExistingGroupWhenPeerMissing(t *testing.T) {
 		Raw: inviteFrom("s1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")}}
 	s2 := []store.MsgRow{{CallID: "s2", Ts: 150, Method: "INVITE", IsRequest: true,
 		Raw: inviteFrom("s2", "sip:900@10.0.0.9", "sip:800@10.0.0.8")}}
-	if err := rt.Ingest("kam1", s1, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", s1, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("kam1", s2, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", s2, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	// 既有映射：s1 属于 g1（g1 的其它成员行不存在，模拟候选集只覆盖局部）。
@@ -609,10 +609,10 @@ func TestFinalizeKeepsExistingGroupOutsideWindow(t *testing.T) {
 		{CallID: "a1", Ts: 10300, Method: "BYE", IsRequest: true,
 			Raw: byeFrom("a1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
 	}
-	if err := rt.Ingest("kam1", b, nil, now); err != nil {
+	if err := rt.Ingest("kam1", "default", "default", b, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Ingest("fs1", a, nil, now); err != nil {
+	if err := rt.Ingest("fs1", "default", "default", a, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	// 旧组 ID 取最早起始的 b1，规范组 ID 应为 a1。
@@ -645,6 +645,125 @@ func TestFinalizeKeepsExistingGroupOutsideWindow(t *testing.T) {
 	}
 }
 
+// TestFinalizeTenantGroupIsolation 双租户端到端：两租户各自的 agent 同名
+// （都是 kamailio）、通话落在相同时间窗且 From/To 互换（同租户下必合组的
+// B2BUA 形态），收尾后不得跨租户合组（GroupOf 只含本租户成员），通话行
+// 的 project/env 也要落对租户。
+func TestFinalizeTenantGroupIsolation(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	a := []store.MsgRow{
+		{CallID: "a1", Ts: 100, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("a1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+		{CallID: "a1", Ts: 300, Method: "BYE", IsRequest: true,
+			Raw: byeFrom("a1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+	}
+	b := []store.MsgRow{
+		{CallID: "b1", Ts: 150, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
+		{CallID: "b1", Ts: 350, Method: "BYE", IsRequest: true,
+			Raw: byeFrom("b1", "sip:200@10.0.0.2", "sip:100@10.0.0.1")},
+	}
+	if err := rt.Ingest("kamailio", "demo", "lab", a, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Ingest("kamailio", "test", "stage", b, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("a1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("b1"); err != nil {
+		t.Fatal(err)
+	}
+	// 不跨租户合组：各自单例成组。
+	for _, id := range []string{"a1", "b1"} {
+		gid, members, err := st.GroupOf(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gid != id || !slices.Equal(members, []string{id}) {
+			t.Fatalf("通话 %s 跨租户合组: gid=%q members=%v", id, gid, members)
+		}
+	}
+	// 通话行租户正确落库；ListCalls 按租户过滤各自只返回一条。
+	ca, _, _, _, _, err := st.CallFull("a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _, _, _, _, err := st.CallFull("b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ca.Project != "demo" || ca.Env != "lab" {
+		t.Fatalf("a1 租户落库错误: %+v", ca)
+	}
+	if cb.Project != "test" || cb.Env != "stage" {
+		t.Fatalf("b1 租户落库错误: %+v", cb)
+	}
+	demo, err := st.ListCalls(store.CallFilter{Project: "demo", Env: "lab", Limit: 10})
+	if err != nil || len(demo) != 1 || demo[0].CallID != "a1" {
+		t.Fatalf("按租户 demo/lab 过滤失败: %+v err=%v", demo, err)
+	}
+	test, err := st.ListCalls(store.CallFilter{Project: "test", Env: "stage", Limit: 10})
+	if err != nil || len(test) != 1 || test[0].CallID != "b1" {
+		t.Fatalf("按租户 test/stage 过滤失败: %+v err=%v", test, err)
+	}
+}
+
+// TestFinalizeCrossTenantCallIDMajority：同一 Call-ID 跨租户出现（违约回放/
+// 配置错误）时，收尾按多数归属且不跨租户合并：calls 行、hop 链、诊断只取
+// 多数租户的消息；少数租户的消息仍保留在库中供排查，但不出现在详情里。
+func TestFinalizeCrossTenantCallIDMajority(t *testing.T) {
+	st := openTestStore(t)
+	rt := NewRuntime(st, testServerConfig())
+	now := time.Unix(1000, 0)
+	demo := []store.MsgRow{
+		{CallID: "x1", Ts: 100, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("x1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+		{CallID: "x1", Ts: 300, Method: "BYE", IsRequest: true,
+			Raw: byeFrom("x1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+	}
+	stage := []store.MsgRow{
+		{CallID: "x1", Ts: 110, Method: "INVITE", IsRequest: true,
+			Raw: inviteFrom("x1", "sip:100@10.0.0.1", "sip:200@10.0.0.2")},
+	}
+	if err := rt.Ingest("kam-a", "demo", "lab", demo, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Ingest("kam-b", "test", "stage", stage, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.FinalizeNow("x1"); err != nil {
+		t.Fatal(err)
+	}
+	c, msgs, legs, _, _, err := st.CallFull("x1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Project != "demo" || c.Env != "lab" {
+		t.Fatalf("应归属多数租户 demo/lab: %+v", c)
+	}
+	for _, m := range msgs {
+		if m.Project != "demo" || m.Env != "lab" || m.Hop != "kam-a" {
+			t.Fatalf("详情混入少数租户消息: %+v", m)
+		}
+	}
+	for _, l := range legs {
+		if l.Hop != "kam-a" {
+			t.Fatalf("详情混入少数租户媒体腿: %+v", l)
+		}
+	}
+	// 少数租户不再单独出现同名通话（Call-ID 全局主键），但消息仍保留。
+	if got, err := st.ListCalls(store.CallFilter{Project: "test", Env: "stage", Limit: 10}); err != nil || len(got) != 0 {
+		t.Fatalf("少数租户不应有独立通话行: %+v err=%v", got, err)
+	}
+	if raw, err := st.ListMsgsByCall("x1"); err != nil || len(raw) != 3 {
+		t.Fatalf("原始消息应保留全部 3 条: %d err=%v", len(raw), err)
+	}
+}
+
 // TestFinalizeSkipsNonInviteDialog：REGISTER 等非 INVITE 开局的消息保留在
 // signaling_msgs（证据），但不得生成 calls 行/诊断，避免通话列表出现
 // From/To 为空、state=null 的伪通话。
@@ -664,7 +783,7 @@ func TestFinalizeSkipsNonInviteDialog(t *testing.T) {
 		{CallID: "reg-1", Ts: 100, Method: "REGISTER", IsRequest: true, Raw: regRaw},
 		{CallID: "reg-1", Ts: 110, Status: "200 OK", Raw: okRaw},
 	}
-	if err := rt.Ingest("ua-a", msgs, nil, now); err != nil {
+	if err := rt.Ingest("ua-a", "default", "default", msgs, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.FinalizeNow("reg-1"); err != nil {

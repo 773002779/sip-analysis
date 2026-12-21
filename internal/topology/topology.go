@@ -146,6 +146,24 @@ func (inv *Inventory) MediaCapable(hop string) bool {
 	return true
 }
 
+// Components 返回清单内全部组件（按名称排序，输出确定）；覆盖度等需要
+// 组件全集的调用方使用（Inventory 索引本身只做按名/按 IP 查询）。
+func (inv *Inventory) Components() []config.Component {
+	if inv == nil || len(inv.byName) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(inv.byName))
+	for n := range inv.byName {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]config.Component, 0, len(names))
+	for _, n := range names {
+		out = append(out, inv.byName[n])
+	}
+	return out
+}
+
 // IsRelayIP 判断 IP 是否属于媒体中继/B2BUA 组件（R-NAT-01 白名单用）。
 func (inv *Inventory) IsRelayIP(ip string) bool {
 	c, ok := inv.ComponentForIP(ip)

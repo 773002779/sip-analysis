@@ -2,11 +2,14 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -19,25 +22,30 @@ const MaxAgentIDLen = 64
 // ValidateAgentID 校验 agent_id：非空、长度 ≤ 64 字节、字符集 [A-Za-z0-9._-]。
 // 配置加载、gRPC 上报与单机直连共用这一处规则，避免三处校验漂移。
 // 错误信息为中文，并给出整个 id（非 ASCII 字符按 rune 展示，不输出乱码单字节）。
-func ValidateAgentID(id string) error {
-	if id == "" {
-		return errors.New("agent_id 为空")
+func ValidateAgentID(id string) error { return validateName("agent_id", id) }
+
+// ValidateTenantName 校验 project/env：与 agent_id 相同的长度与字符集规则。
+func ValidateTenantName(kind, v string) error { return validateName(kind, v) }
+
+func validateName(kind, v string) error {
+	if v == "" {
+		return fmt.Errorf("%s 为空", kind)
 	}
-	if len(id) > MaxAgentIDLen {
-		return fmt.Errorf("agent_id 过长（%d 字节，最多 %d）：%q", len(id), MaxAgentIDLen, id)
+	if len(v) > MaxAgentIDLen {
+		return fmt.Errorf("%s 过长（%d 字节，最多 %d）：%q", kind, len(v), MaxAgentIDLen, v)
 	}
-	for i := 0; i < len(id); {
-		c := id[i]
+	for i := 0; i < len(v); {
+		c := v[i]
 		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
 			c == '.' || c == '_' || c == '-' {
 			i++
 			continue
 		}
-		r, size := utf8.DecodeRuneInString(id[i:])
+		r, size := utf8.DecodeRuneInString(v[i:])
 		if r == utf8.RuneError && size == 1 {
-			return fmt.Errorf("agent_id 含非法字节 %#x（id=%q；仅允许字母、数字、'.'、'_'、'-'）", id[i], id)
+			return fmt.Errorf("%s 含非法字节 %#x（值=%q；仅允许字母、数字、'.'、'_'、'-'）", kind, v[i], v)
 		}
-		return fmt.Errorf("agent_id 含非法字符 %q（id=%q；仅允许字母、数字、'.'、'_'、'-'）", r, id)
+		return fmt.Errorf("%s 含非法字符 %q（值=%q；仅允许字母、数字、'.'、'_'、'-'）", kind, r, v)
 	}
 	return nil
 }
@@ -45,6 +53,8 @@ func ValidateAgentID(id string) error {
 // AgentConfig 是 agent 角色配置。
 type AgentConfig struct {
 	AgentID           string `yaml:"agent_id"`
+	Project           string `yaml:"project"` // 项目（租户）；默认 default
+	Env               string `yaml:"env"`     // 环境（一套集群）；默认 default
 	Host              string `yaml:"host"`
 	ServerAddr        string `yaml:"server_addr"`
 	MetricsAddr       string `yaml:"metrics_addr"`
@@ -106,6 +116,14 @@ type AIConfig struct {
 	Trigger     string  `yaml:"trigger"` // uncovered|manual|always
 }
 
+// AdminConfig 是管理员认证与密钥加密配置（M7.2）。
+type AdminConfig struct {
+	SessionHours int    `yaml:"session_hours"`
+	MasterKey    string `yaml:"master_key"`
+}
+
+const defaultSessionHours = 12
+
 // ServerConfig 是 server 角色配置。
 type ServerConfig struct {
 	ListenAddr     string         `yaml:"listen_addr"`
@@ -117,6 +135,7 @@ type ServerConfig struct {
 	B2BUAWindowMs  int64          `yaml:"b2bua_window_ms"`
 	Topology       TopologyConfig `yaml:"topology"`
 	AI             AIConfig       `yaml:"ai"`
+	Admin          AdminConfig    `yaml:"admin"`
 }
 
 // AIEnabled 返回 AI 根因分析是否启用：未配置时默认关闭。
@@ -142,6 +161,12 @@ func LoadAgent(path string) (AgentConfig, error) {
 	if err := ValidateAgentID(c.AgentID); err != nil {
 		return c, err
 	}
+	if err := ValidateTenantName("project", c.Project); err != nil {
+		return c, err
+	}
+	if err := ValidateTenantName("env", c.Env); err != nil {
+		return c, err
+	}
 	if c.ServerAddr == "" {
 		return c, errors.New("配置缺少 server_addr")
 	}
@@ -165,6 +190,12 @@ func LoadStandalone(path string) (AgentConfig, error) {
 	if err := ValidateAgentID(c.AgentID); err != nil {
 		return c, err
 	}
+	if err := ValidateTenantName("project", c.Project); err != nil {
+		return c, err
+	}
+	if err := ValidateTenantName("env", c.Env); err != nil {
+		return c, err
+	}
 	if err := validateAgentValues(c); err != nil {
 		return c, err
 	}
@@ -182,6 +213,9 @@ func validateAgentValues(c AgentConfig) error {
 // LoadServer 加载并校验 server 配置。
 func LoadServer(path string) (ServerConfig, error) {
 	var c ServerConfig
+	// admin.session_hours 默认 12，但显式写 0 属于配置错误而非“未配置”：
+	// 先填入默认值再解码，YAML 中出现的 0 会覆盖它并被 validateAdmin 拒绝。
+	c.Admin.SessionHours = defaultSessionHours
 	if err := decode(path, &c); err != nil {
 		return c, err
 	}
@@ -198,14 +232,50 @@ func LoadServer(path string) (ServerConfig, error) {
 	if err := validateAI(c.AI); err != nil {
 		return c, err
 	}
+	if err := validateAdmin(c.Admin); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
-// validateTopology 校验组件清单：名字唯一、角色合法、IP 可解析。
-// 组件清单是可选的：未配置时拓扑图退回“观测 IP 自动成节点”。
-func validateTopology(t TopologyConfig) error {
+// validateAdmin 校验会话时长与主密钥格式。master_key 允许为空（未用 AI Key
+// 的部署不受影响），非空时必须是 64 位 hex 或 32 字节 base64——具体解码由
+// config.ParseMasterKey 完成，这里只做启动期快速失败。
+func validateAdmin(a AdminConfig) error {
+	if a.SessionHours <= 0 || a.SessionHours > 24*30 {
+		return fmt.Errorf("取值非法：admin.session_hours 必须在 1..720 之间")
+	}
+	if a.MasterKey == "" {
+		return nil
+	}
+	if _, err := ParseMasterKey(a.MasterKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ParseMasterKey 解析 AES-256 主密钥：64 位十六进制或 32 字节 base64。
+func ParseMasterKey(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, errors.New("admin.master_key 为空")
+	}
+	if len(s) == 64 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	return nil, errors.New("admin.master_key 非法：需为 64 位十六进制或 32 字节 base64（AES-256）")
+}
+
+// ValidateComponents 校验组件清单：名字唯一、角色合法、IP 可解析。
+// 管理 API（M7.2）保存环境组件时复用同一口径。
+func ValidateComponents(components []Component) error {
 	seen := map[string]bool{}
-	for _, cp := range t.Components {
+	for _, cp := range components {
 		if cp.Name == "" {
 			return errors.New("topology.components 存在空 name")
 		}
@@ -226,6 +296,10 @@ func validateTopology(t TopologyConfig) error {
 	}
 	return nil
 }
+
+// validateTopology 校验组件清单：名字唯一、角色合法、IP 可解析。
+// 组件清单是可选的：未配置时拓扑图退回“观测 IP 自动成节点”。
+func validateTopology(t TopologyConfig) error { return ValidateComponents(t.Components) }
 
 // validateAI 只在启用时校验必填项，避免未用 AI 的部署被默认值卡住。
 func validateAI(a AIConfig) error {
@@ -271,6 +345,12 @@ func decode(path string, out any) error {
 }
 
 func setAgentDefaults(c *AgentConfig) {
+	if c.Project == "" {
+		c.Project = "default"
+	}
+	if c.Env == "" {
+		c.Env = "default"
+	}
 	if c.MetricsAddr == "" {
 		c.MetricsAddr = ":9100"
 	}

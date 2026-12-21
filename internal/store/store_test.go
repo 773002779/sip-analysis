@@ -249,15 +249,15 @@ func TestHopStreamsAccumulate(t *testing.T) {
 	st := openTestStore(t)
 	d1 := []HopStreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7,
 		Packets: 50, Lost: 1, MaxJitter: 4, AvgJitter: 2, FirstTs: 1000, LastTs: 2000}}
-	if err := st.UpsertHopStreams("kam1", d1); err != nil {
+	if err := st.UpsertHopStreams("default", "default", "kam1", d1); err != nil {
 		t.Fatal(err)
 	}
 	d2 := []HopStreamRow{{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 16384, DstPort: 20000, SSRC: 7,
 		Packets: 50, Lost: 2, MaxJitter: 9, AvgJitter: 4, FirstTs: 2000, LastTs: 3000}}
-	if err := st.UpsertHopStreams("kam1", d2); err != nil {
+	if err := st.UpsertHopStreams("default", "default", "kam1", d2); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.ListHopStreams("kam1")
+	got, err := st.ListHopStreams("default", "default", "kam1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,6 +356,49 @@ func TestSaveGroupsUpdatesCallsGroupID(t *testing.T) {
 	}
 }
 
+// TestCallsFilterByTenant：通话行带租户落库，列表可按 project/env 精确过滤；
+// 不传租户返回全部。
+func TestCallsFilterByTenant(t *testing.T) {
+	st := openTestStore(t)
+	st.UpsertCall(CallRow{CallID: "c-demo", From: "100", To: "200", State: "ended", StartedAt: 100, Project: "demo", Env: "lab"})
+	st.UpsertCall(CallRow{CallID: "c-test", From: "100", To: "200", State: "ended", StartedAt: 200, Project: "test", Env: "stage"})
+	calls, err := st.ListCalls(CallFilter{Project: "demo", Env: "lab", Limit: 10})
+	if err != nil || len(calls) != 1 || calls[0].CallID != "c-demo" {
+		t.Fatalf("按租户过滤失败: %+v err=%v", calls, err)
+	}
+	if calls[0].Project != "demo" || calls[0].Env != "lab" {
+		t.Fatalf("返回行缺少租户: %+v", calls[0])
+	}
+	all, _ := st.ListCalls(CallFilter{Limit: 10})
+	if len(all) != 2 {
+		t.Fatalf("不传租户应返回全部，got %d", len(all))
+	}
+}
+
+// TestCallDetailTenant：CallDetail 的 calls 行与信令消息都必须带租户读回。
+// 消息查询若不 SELECT project,env（与 ListMsgsByCall 不一致），CallFull/
+// CallDetail 返回的消息租户为空，下游按租户兜底会全部回落 default。
+func TestCallDetailTenant(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.UpsertCall(CallRow{CallID: "c1", From: "100", To: "200", State: "ended", Project: "demo", Env: "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("kam1", []MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true,
+		Raw: "INVITE sip:x SIP/2.0\r\n\r\n", Project: "demo", Env: "lab"}}); err != nil {
+		t.Fatal(err)
+	}
+	c, msgs, err := st.CallDetail("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Project != "demo" || c.Env != "lab" {
+		t.Fatalf("CallDetail 通话行租户为空: %+v", c)
+	}
+	if len(msgs) != 1 || msgs[0].Project != "demo" || msgs[0].Env != "lab" {
+		t.Fatalf("CallDetail 消息租户为空: %+v", msgs)
+	}
+}
+
 // TestReplaceClearsLegacyNullHop：hop="" 的替换须同时清掉迁移前 hop 为 NULL 的行，
 // 且重复调用保持幂等（不残留旧行、不增长）。
 func TestReplaceClearsLegacyNullHop(t *testing.T) {
@@ -395,10 +438,10 @@ func TestReplaceClearsLegacyNullHop(t *testing.T) {
 
 func TestGroupsAndAgents(t *testing.T) {
 	st := openTestStore(t)
-	if err := st.UpsertAgent("kam1", "kam-host", 123); err != nil {
+	if err := st.UpsertAgent("default", "default", "kam1", "kam-host", 123); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TouchAgent("kam1", 456); err != nil {
+	if err := st.TouchAgent("default", "default", "kam1", 456); err != nil {
 		t.Fatal(err)
 	}
 	ags, _ := st.ListAgents()
@@ -430,7 +473,7 @@ func TestPurgeBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 跳级流聚合按 last_ts 独立裁剪：旧的删、新的留。
-	if err := st.UpsertHopStreams("kam1", []HopStreamRow{
+	if err := st.UpsertHopStreams("default", "default", "kam1", []HopStreamRow{
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 2, SSRC: 1, Packets: 1, LastTs: 100},
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 3, DstPort: 4, SSRC: 2, Packets: 1, LastTs: 5000},
 	}); err != nil {
@@ -486,7 +529,7 @@ func TestPurgeBeforeUsesStartedAtWhenEndedMissing(t *testing.T) {
 // 必须保留（与通话时间戳为 0 的处理一致）；last_ts 非 0 的旧行仍按 cutoff 删除。
 func TestPurgeBeforeKeepsHopStreamWithZeroLastTs(t *testing.T) {
 	st := openTestStore(t)
-	if err := st.UpsertHopStreams("kam1", []HopStreamRow{
+	if err := st.UpsertHopStreams("default", "default", "kam1", []HopStreamRow{
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 2, SSRC: 1, Packets: 1, LastTs: 0},
 		{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 3, DstPort: 4, SSRC: 2, Packets: 1, LastTs: 100},
 	}); err != nil {
@@ -611,7 +654,7 @@ func TestListCallIDsByHopsTime(t *testing.T) {
 	if err := s.SaveMsgsHop("fs1", rows("b1", "fs1", 1200)); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.ListCallIDsByHopsTime([]string{"kam1", "fs1"}, 0, 2000)
+	got, err := s.ListCallIDsByHopsTime("default", "default", []string{"kam1", "fs1"}, 0, 2000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,11 +662,11 @@ func TestListCallIDsByHopsTime(t *testing.T) {
 		t.Fatalf("候选=%v 应为 [a1 b1]（按时间窗与 hop 过滤、按 call_id 排序）", got)
 	}
 	// 只查 kam1：c1 在窗口外，a1 命中。
-	if got, _ := s.ListCallIDsByHopsTime([]string{"kam1"}, 0, 2000); len(got) != 1 || got[0] != "a1" {
+	if got, _ := s.ListCallIDsByHopsTime("default", "default", []string{"kam1"}, 0, 2000); len(got) != 1 || got[0] != "a1" {
 		t.Fatalf("按 hop 过滤失败：%v", got)
 	}
 	// 空 hop 集合：无候选。
-	if got, err := s.ListCallIDsByHopsTime(nil, 0, 2000); err != nil || len(got) != 0 {
+	if got, err := s.ListCallIDsByHopsTime("default", "default", nil, 0, 2000); err != nil || len(got) != 0 {
 		t.Fatalf("空 hop 应返回空：%v %v", got, err)
 	}
 }

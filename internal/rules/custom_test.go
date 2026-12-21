@@ -75,3 +75,36 @@ func TestFinalSIPCode(t *testing.T) {
 		t.Fatalf("无消息应为空串, 实际 %q", code)
 	}
 }
+
+func TestValidateCustomRule(t *testing.T) {
+	ok := CustomRule{Title: "NAT 老化", Severity: SeverityImportant, Confidence: 0.9, Problem: true,
+		RuleIDs: []string{"R-MEDIA-07"}, Text: "UDP NAT 会话老化", SIPCode: "488"}
+	if err := ValidateCustomRule(ok); err != nil {
+		t.Fatalf("合法规则应通过: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		r    CustomRule
+	}{
+		{"标题为空", CustomRule{Title: "  ", Severity: SeverityInfo, Text: "x", RuleIDs: []string{"R-1"}}},
+		{"结论文本为空", CustomRule{Title: "t", Severity: SeverityInfo, Text: " ", RuleIDs: []string{"R-1"}}},
+		{"级别非法", CustomRule{Title: "t", Severity: "致命", Text: "x", RuleIDs: []string{"R-1"}}},
+		{"置信度为负", CustomRule{Title: "t", Severity: SeverityInfo, Confidence: -0.1, Text: "x", RuleIDs: []string{"R-1"}}},
+		{"置信度越界", CustomRule{Title: "t", Severity: SeverityInfo, Confidence: 1.5, Text: "x", RuleIDs: []string{"R-1"}}},
+		{"没有任何条件", CustomRule{Title: "t", Severity: SeverityInfo, Text: "x"}},
+		{"响应码 99 位数不足", CustomRule{Title: "t", Severity: SeverityInfo, Text: "x", SIPCode: "99"}},
+		{"响应码 099 首位为零", CustomRule{Title: "t", Severity: SeverityInfo, Text: "x", SIPCode: "099"}},
+		{"响应码 1234 位数超出", CustomRule{Title: "t", Severity: SeverityInfo, Text: "x", SIPCode: "1234"}},
+	} {
+		if err := ValidateCustomRule(tc.r); err == nil {
+			t.Fatalf("%s 应被拒绝", tc.name)
+		}
+	}
+	// 只给组件段、或只给响应码，也算有匹配条件。
+	if err := ValidateCustomRule(CustomRule{Title: "t", Severity: SeverityInfo, Text: "x", Segment: "a→b"}); err != nil {
+		t.Fatalf("只给组件段应通过: %v", err)
+	}
+	if err := ValidateCustomRule(CustomRule{Title: "t", Severity: SeverityInfo, Text: "x", SIPCode: "503"}); err != nil {
+		t.Fatalf("只给响应码应通过: %v", err)
+	}
+}

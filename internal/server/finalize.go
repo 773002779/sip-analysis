@@ -120,12 +120,14 @@ func (r *Runtime) correlate(callID string) error {
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
+	project, env := tenantOf(callID, msgs)
+	msgs = filterTenant(msgs, project, env)
 	self := summaryOf(callID, msgs)
 	if self.From == "" || self.To == "" || len(self.Hops) == 0 {
 		return nil
 	}
 	hops := append([]string(nil), self.Hops...)
-	if ags, aerr := r.st.ListAgents(); aerr == nil {
+	if ags, aerr := r.st.ListAgentsByTenant(project, env); aerr == nil {
 		seen := map[string]bool{}
 		for _, h := range hops {
 			seen[h] = true
@@ -138,7 +140,7 @@ func (r *Runtime) correlate(callID string) error {
 		}
 	}
 	sort.Strings(hops)
-	ids, err := r.st.ListCallIDsByHopsTime(hops, self.StartedAt-r.cfg.B2BUAWindowMs, self.StartedAt+r.cfg.B2BUAWindowMs)
+	ids, err := r.st.ListCallIDsByHopsTime(project, env, hops, self.StartedAt-r.cfg.B2BUAWindowMs, self.StartedAt+r.cfg.B2BUAWindowMs)
 	if err != nil {
 		return err
 	}
@@ -157,7 +159,7 @@ func (r *Runtime) correlate(callID string) error {
 			return nil
 		}
 		present[id] = true
-		sums = append(sums, summaryOf(id, cms))
+		sums = append(sums, summaryOf(id, filterTenant(cms, project, env)))
 		return nil
 	}
 	for _, id := range ids {
@@ -283,6 +285,8 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	if err != nil || len(msgs) == 0 {
 		return nil, err
 	}
+	project, env := tenantOf(callID, msgs)
+	msgs = filterTenant(msgs, project, env)
 	var views []hopView
 	for _, hop := range hopsOf(msgs) {
 		hopMsgs := filterHop(msgs, hop) // ListMsgsByCall 已按 (ts,id) 升序
@@ -305,7 +309,7 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 		for i := range ruleLegs {
 			ruleLegs[i].Hop = hop
 		}
-		hopStats, err := hopStatsOf(r.st, hop)
+		hopStats, err := hopStatsOf(r.st, project, env, hop)
 		if err != nil {
 			// 读库失败不能降级成空流列表：否则 R-HOP-02/R-MEDIA-04 会基于
 			// 虚假的“无媒体”事实产出严重误报。返回错误让 Sweep 保留脏标记重试。
@@ -341,14 +345,15 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	// 媒体中继/NAT 节点通常没有 SIP（没有 Call-ID，进不了 hop 视图），但它们
 	// 的 RTP 是拓扑上的关键一段。把与该通话腿端点匹配的流按 hop 入库，只用于
 	// 拓扑/媒体边展示；不参与规则（避免同一路媒体被重复归因）。
-	if err := r.appendRelayViews(callID, views); err != nil {
+	if err := r.appendRelayViews(callID, project, env, views); err != nil {
 		return nil, err
 	}
 	return views, nil
 }
 
 // appendRelayViews 为 media-relay/nat 组件补 hop 视图：只填 dbStreams。
-func (r *Runtime) appendRelayViews(callID string, views []hopView) error {
+// 只在本通话所属租户内找中继 hop，避免其他环境的同名 agent 混入。
+func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView) error {
 	have := map[string]bool{}
 	var legs []media.LegRow
 	for _, v := range views {
@@ -358,19 +363,20 @@ func (r *Runtime) appendRelayViews(callID string, views []hopView) error {
 	if len(legs) == 0 {
 		return nil
 	}
-	agents, err := r.st.ListAgents()
+	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil {
 		return err
 	}
+	inv := r.inv.For(project, env)
 	for _, a := range agents {
 		if a.AgentID == "" || have[a.AgentID] {
 			continue
 		}
-		role := r.inv.Role(a.AgentID)
+		role := inv.Role(a.AgentID)
 		if role != config.RoleMediaRelay && role != config.RoleNAT {
 			continue
 		}
-		stats, err := hopStatsOf(r.st, a.AgentID)
+		stats, err := hopStatsOf(r.st, project, env, a.AgentID)
 		if err != nil {
 			return err
 		}
@@ -408,6 +414,9 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
+	project, env := tenantOf(callID, msgs)
+	msgs = filterTenant(msgs, project, env)
+	inv := r.inv.For(project, env)
 	var allRuleLegs []media.LegRow
 	var allStreams []rtp.StreamStats
 	merged := rebuildCall(msgs)
@@ -439,13 +448,13 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		SDPOfferAddr: offerAddr,
 		StreamIPs:    rules.StreamIPs(allStreams),
 		Hops:         groupViews,
-		MediaHops:    r.mediaHops(),
-		RelayIPs:     r.relayIPs(),
+		MediaHops:    r.mediaHops(project, env),
+		RelayIPs:     r.relayIPs(project, env),
 	}
 	findings := rules.Evaluate(inp)
-	// 自定义规则（知识库反馈「写入规则」生成）：条件命中则追加结论，
-	// 与内置规则同一套落库/根因链路。
-	findings = append(findings, r.evalCustomRules(inp, findings)...)
+	// 自定义规则（知识库反馈「写入规则」生成）：按通话项目加载，条件命中
+	// 则追加结论，与内置规则同一套落库/根因链路。
+	findings = append(findings, r.evalCustomRules(inp, findings, inv, project)...)
 	// server 侧没有本地采集管线，规则命中计数在这里补齐（与 pipeline 同口径：
 	// 每条 finding 一次，低基数 rule_id × severity）。重复收尾会重复计数，
 	// 与幂等落库不同——计数器语义是“评估次数”而非“去重后的结论数”。
@@ -480,10 +489,10 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 			Severity: f.Severity, Confidence: f.Confidence, Text: f.Text,
 			EvidenceJSON: string(ev), Source: "rule", Ts: ts,
 			Hop:          f.Hop,
-			SrcComponent: r.inv.NodeID(f.SrcIP),
-			DstComponent: r.inv.NodeID(f.DstIP),
-			Segment:      analysis.SegmentOf(f, r.inv),
-			Cause:        analysis.CauseFor(f, r.inv),
+			SrcComponent: inv.NodeID(f.SrcIP),
+			DstComponent: inv.NodeID(f.DstIP),
+			Segment:      analysis.SegmentOf(f, inv),
+			Cause:        analysis.CauseFor(f, inv),
 			Problem:      f.Problem,
 		})
 	}
@@ -492,11 +501,11 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		return err
 	}
 	// 根因分析：规则现象 → 组件段/因果链/下一步；随通话落库，列表可直接展示。
-	res := analysis.Analyze(merged, findings, r.inv)
+	res := analysis.Analyze(merged, findings, inv)
 	// 采集覆盖面：无问题结论且覆盖不全时，摘要改述为“已采集段正常；未采集段
 	// 不在判定范围”——无法采集全链路时不再给出含糊的“未发现故障”。
 	if res.Primary == nil && !merged.HasProblem {
-		if cov := r.coverageOf(groupViews); cov != nil {
+		if cov := r.coverageOf(project, env, groupViews); cov != nil {
 			if note := cov.UncoveredNote(); note != "" {
 				res.Summary = note
 			}
@@ -506,7 +515,7 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	if b, err := json.Marshal(res); err == nil {
 		rootJSON = string(b)
 	}
-	cr := callRow(merged, gid, hasProblem)
+	cr := callRow(merged, gid, hasProblem, project, env)
 	if err := r.st.UpsertCall(cr); err != nil {
 		return err
 	}
@@ -523,36 +532,39 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	}
 	// 覆盖度评估：规则已精准定位（Problem 且置信度达标）或知识库命中
 	// 已知根因时不再送 AI；未覆盖的问题通话按 ai.trigger 策略自动入队。
-	r.autoEnqueueAI(callID, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(rows))
+	// 知识库匹配按通话项目隔离：命中该项目已确认的根因才算已覆盖。
+	r.autoEnqueueAI(callID, project, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(rows))
 	return nil
 }
 
 // autoEnqueueAI 在知识库命中（计为已覆盖并累加命中数）后按策略触发 AI。
-func (r *Runtime) autoEnqueueAI(callID string, hasProblem, covered bool, fp string) {
+func (r *Runtime) autoEnqueueAI(callID, project string, hasProblem, covered bool, fp string) {
 	if r.aiq == nil || !hasProblem {
 		return
 	}
 	if !covered && fp != "" {
-		if hits, err := r.st.KBByFingerprint(fp); err != nil {
+		if hits, err := r.st.KBByFingerprint(project, fp); err != nil {
 			log.Printf("知识库匹配失败（Call-ID=%s）：%v", callID, err)
 		} else if len(hits) > 0 {
 			covered = true
-			if err := r.st.BumpKBHits(fp); err != nil {
+			if err := r.st.BumpKBHits(project, fp); err != nil {
 				log.Printf("知识库命中计数失败（Call-ID=%s）：%v", callID, err)
 			}
 		}
 	}
-	r.aiq.AutoEnqueue(callID, hasProblem, covered)
+	r.aiq.AutoEnqueue(callID, project, hasProblem, covered)
 }
 
-// coverageOf 计算本次诊断的采集覆盖面（拓扑组件全集 × 已注册 agent × 组内
-// 实际观测 hop）。组件清单或 agent 注册表不可用时返回 nil（无覆盖信息时
-// 不附加说明，保持旧行为）。
-func (r *Runtime) coverageOf(groupViews []rules.HopView) *topology.Coverage {
-	if len(r.cfg.Topology.Components) == 0 {
+// coverageOf 计算本次诊断的采集覆盖面（该租户拓扑组件全集 × 本租户已注册
+// agent × 组内实际观测 hop）。按租户取组件清单与 agent 表：其它租户的
+// agent 不计入本通话覆盖度。组件清单或 agent 注册表不可用时返回 nil
+// （无覆盖信息时不附加说明，保持旧行为）。
+func (r *Runtime) coverageOf(project, env string, groupViews []rules.HopView) *topology.Coverage {
+	comps := r.inv.For(project, env).Components()
+	if len(comps) == 0 {
 		return nil
 	}
-	agents, err := r.st.ListAgents()
+	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil || len(agents) == 0 {
 		return nil
 	}
@@ -564,27 +576,29 @@ func (r *Runtime) coverageOf(groupViews []rules.HopView) *topology.Coverage {
 	for _, v := range groupViews {
 		hops = append(hops, v.Hop)
 	}
-	cov := topology.BuildCoverage(r.cfg.Topology.Components, ids, hops)
+	cov := topology.BuildCoverage(comps, ids, hops)
 	return &cov
 }
 
-// mediaHops 标记每个已登记 agent 是否应看到媒体（信令代理为 false）。
-func (r *Runtime) mediaHops() map[string]bool {
-	agents, err := r.st.ListAgents()
+// mediaHops 标记本租户每个已登记 agent 是否应看到媒体（信令代理为 false）。
+func (r *Runtime) mediaHops(project, env string) map[string]bool {
+	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil || len(agents) == 0 {
 		return nil // 无拓扑信息：保持旧行为（所有 hop 都参与 R-HOP-02）
 	}
+	inv := r.inv.For(project, env)
 	m := make(map[string]bool, len(agents))
 	for _, a := range agents {
-		m[a.AgentID] = r.inv.MediaCapable(a.AgentID)
+		m[a.AgentID] = inv.MediaCapable(a.AgentID)
 	}
 	return m
 }
 
-// relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单）。
-func (r *Runtime) relayIPs() map[string]bool {
+// relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单），
+// 组件清单按 (project, env) 解析：环境覆盖后用该环境的组件地址。
+func (r *Runtime) relayIPs(project, env string) map[string]bool {
 	m := map[string]bool{}
-	for _, c := range r.cfg.Topology.Components {
+	for _, c := range r.inv.For(project, env).Components() {
 		if c.Role != config.RoleMediaRelay && c.Role != config.RoleB2BUA {
 			continue
 		}
@@ -647,6 +661,52 @@ func filterHop(msgs []store.MsgRow, hop string) []store.MsgRow {
 	return out
 }
 
+// tenantOf 取通话的租户归属。规格 §4.4 沿用 RFC 3261「Call-ID 全局唯一」的
+// 假设：正常情况同一 Call-ID 的消息只属于一个租户。若消息跨租户出现（同一
+// pcap 被回放到两个环境、或 agent 配置错误），按多数归属并告警，绝不跨租户
+// 合并；平票时取字典序最小的租户，保证重算结果稳定。
+func tenantOf(callID string, msgs []store.MsgRow) (project, env string) {
+	type key struct{ project, env string }
+	counts := map[key]int{}
+	for _, m := range msgs {
+		k := key{defaultIfEmpty(m.Project), defaultIfEmpty(m.Env)}
+		counts[k]++
+	}
+	project, env = "default", "default"
+	best := 0
+	for k, n := range counts {
+		if n > best || (n == best && (k.project < project ||
+			(k.project == project && k.env < env))) {
+			project, env, best = k.project, k.env, n
+		}
+	}
+	if len(counts) > 1 {
+		log.Printf("Call-ID %s 的消息跨租户出现（%d 个租户），按多数归属 %s/%s；"+
+			"Call-ID 应全局唯一（RFC 3261），请检查 agent project/env 配置",
+			callID, len(counts), project, env)
+	}
+	return project, env
+}
+
+// filterTenant 只保留指定租户的消息：收尾/合组/详情都按通话归属租户计算，
+// 避免跨租户合并出错误的 hop 链与诊断结论。
+func filterTenant(msgs []store.MsgRow, project, env string) []store.MsgRow {
+	out := make([]store.MsgRow, 0, len(msgs))
+	for _, m := range msgs {
+		if defaultIfEmpty(m.Project) == project && defaultIfEmpty(m.Env) == env {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func defaultIfEmpty(v string) string {
+	if v == "" {
+		return "default"
+	}
+	return v
+}
+
 func summaryOf(callID string, msgs []store.MsgRow) correlate.Summary {
 	c := rebuildCall(msgs)
 	var started int64
@@ -657,10 +717,10 @@ func summaryOf(callID string, msgs []store.MsgRow) correlate.Summary {
 		StartedAt: started, Hops: hopsOf(msgs)}
 }
 
-// hopStatsOf 读取某 hop 的跳级流统计。读失败必须返回错误向上传播：
+// hopStatsOf 读取某租户某 hop 的跳级流统计。读失败必须返回错误向上传播：
 // 把失败吞成空列表会让规则误判“无媒体”，产出假的 R-HOP-02/R-MEDIA-04。
-func hopStatsOf(st *store.Store, hop string) ([]rtp.StreamStats, error) {
-	rows, err := st.ListHopStreams(hop)
+func hopStatsOf(st *store.Store, project, env, hop string) ([]rtp.StreamStats, error) {
+	rows, err := st.ListHopStreams(project, env, hop)
 	if err != nil {
 		return nil, fmt.Errorf("读取 hop %s 流统计: %w", hop, err)
 	}
@@ -699,8 +759,11 @@ func hopViewCallID(v rules.HopView) string {
 	return v.Call.CallID
 }
 
-func callRow(c *dialog.Call, gid string, hasProblem bool) store.CallRow {
-	row := store.CallRow{CallID: c.CallID, From: c.From, To: c.To, State: c.State.String(), HasProblem: hasProblem, GroupID: gid}
+// callRow 由重建后的对话生成 calls 入库行；project/env 是收尾时按消息租户
+// （tenantOf）解析出的通话归属租户。
+func callRow(c *dialog.Call, gid string, hasProblem bool, project, env string) store.CallRow {
+	row := store.CallRow{CallID: c.CallID, From: c.From, To: c.To, State: c.State.String(),
+		HasProblem: hasProblem, GroupID: gid, Project: project, Env: env}
 	if !c.StartedAt.IsZero() {
 		row.StartedAt = c.StartedAt.UnixMilli()
 	}

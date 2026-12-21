@@ -1,11 +1,20 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
-import { analyzeCall, listCalls } from '../api'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { analyzeCall, listCalls, metaProjects } from '../api'
 
 const emit = defineEmits(['open'])
 const calls = ref([])
 const total = ref(0)
 const loading = ref(false)
+
+// 项目/环境不入 f：它们是跨查询的租户范围，reset() 不清空，且要写 localStorage。
+const meta = ref([])   // [{project, env, ...}]，空库时后端返回 []
+const project = ref(localStorage.getItem('siptrace.project') || '')
+const env = ref(localStorage.getItem('siptrace.env') || '')
+const projects = computed(() => [...new Set(meta.value.map((x) => x.project))].sort())
+const envs = computed(() =>
+  [...new Set(meta.value.filter((x) => !project.value || x.project === project.value).map((x) => x.env))].sort(),
+)
 
 // 筛选条件（与后端 /api/calls 参数一一对应）
 const f = reactive({
@@ -28,7 +37,11 @@ const ai = reactive({
 async function load() {
   loading.value = true
   try {
-    calls.value = await listCalls({
+    // 后端列表空集统一返回 []，这里仍兜底一次，避免旧版本接口返回 null 时
+    // 模板取 length 报错。
+    const rows = await listCalls({
+      project: project.value,
+      env: env.value,
       problem: f.problem || '',
       callId: f.callId,
       from: f.from,
@@ -37,6 +50,7 @@ async function load() {
       until: f.until,
       limit: 200,
     })
+    calls.value = Array.isArray(rows) ? rows : []
     total.value = calls.value.length
   } finally {
     loading.value = false
@@ -45,6 +59,10 @@ async function load() {
 function reset() {
   Object.assign(f, { problem: '', callId: '', from: '', to: '', since: '', until: '' })
   load()
+}
+// 切项目后，若已选环境不在新项目下则回落到「全部环境」，避免筛选串租户。
+function onProjectChange() {
+  if (env.value && !envs.value.includes(env.value)) env.value = ''
 }
 
 function openAi(callId) {
@@ -70,7 +88,31 @@ async function runAi() {
 function fmtTime(ms) {
   return ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—'
 }
-onMounted(load)
+// 先取项目/环境元数据，再加载列表，避免挂载时查两次。
+onMounted(async () => {
+  let metaOK = false
+  try {
+    const m = await metaProjects()
+    meta.value = Array.isArray(m) ? m : []
+    metaOK = Array.isArray(m)
+  } catch {
+    meta.value = []
+  }
+  // 仅在元数据可用时校验：请求失败时保留 localStorage 里记住的租户，
+  // 避免一次网络抖动把用户的选择清掉。
+  if (metaOK) {
+    // localStorage 里的租户可能已下线/改名：回落到「全部」，避免下拉空白
+    // 且把不存在的租户发给后端。
+    if (project.value && !projects.value.includes(project.value)) project.value = ''
+    if (env.value && !envs.value.includes(env.value)) env.value = ''
+  }
+  await load()
+})
+// 记住租户选择，刷新后仍停留在同一项目/环境。
+watch([project, env], () => {
+  localStorage.setItem('siptrace.project', project.value)
+  localStorage.setItem('siptrace.env', env.value)
+})
 </script>
 
 <template>
@@ -78,6 +120,20 @@ onMounted(load)
     <h3>通话列表<span class="meta" style="margin-left:12px">{{ loading ? '查询中…' : `共 ${total} 条` }}</span></h3>
 
     <div class="filters">
+      <div class="field">
+        <label>项目</label>
+        <select v-model="project" @change="onProjectChange">
+          <option value="">全部项目</option>
+          <option v-for="p in projects" :key="p" :value="p">{{ p }}</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>环境</label>
+        <select v-model="env">
+          <option value="">全部环境</option>
+          <option v-for="e in envs" :key="e" :value="e">{{ e }}</option>
+        </select>
+      </div>
       <div class="field">
         <label>开始时间</label>
         <input type="datetime-local" v-model="f.since" />

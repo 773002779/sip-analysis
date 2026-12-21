@@ -84,6 +84,7 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		}
 		b := &ingestpb.Batch{
 			AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
+			Project: toValidUTF8(cfg.Project), Env: toValidUTF8(cfg.Env),
 			SentAtMs: time.Now().UnixMilli(), Sip: pending, Streams: streams,
 		}
 		pending = nil

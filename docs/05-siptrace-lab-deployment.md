@@ -11,6 +11,10 @@ F1–F7 故障验证定位能力的过程。部署物全部在仓库 `deploy/doc
 > 为 M3 历史记录（`agent-entrypoint.sh` 已标 legacy）；F1–F7 场景与排障读数
 > 仍然有效，§9 的两条已知噪声（R-NAT-01 B 侧、R-HOP-01/02 未触发）在 M4
 > 已由中继白名单与 6 采集点布局解决。
+>
+> **M7 更新（2026-12）**：agent 增加 `project/env` 租户字段（§9.1），
+> server 新增管理台（登录、参数、Skill、审计）——见
+> [docs/07](07-siptrace-multi-tenant-admin-skill.md) 与本文 §9.2。
 
 ## 1. 环境
 
@@ -356,6 +360,94 @@ Debian 12 的 `libpcap.so.0.8` 依赖 `libdbus-1.so.3`，后者又依赖
 9. **B2BUA 同向启发式要求 host 改写**：若某 B2BUA 保留完全相同的 From/To
    host/port，只会按 Call-ID 各自成组；这是为避免把快速重试误并做的取舍。
 
+## 9.1 多项目/环境（M7.1）
+
+M7 起 agent 配置新增两个租户键，server 单实例按 `(project, env)` 隔离数据：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `project` | `default` | 项目（多租户一级键） |
+| `env` | `default` | 环境（二级键，**一套集群一个环境**） |
+
+- 字符集 `[A-Za-z0-9._-]`、非空、长度 ≤64；非法值在 agent 启动时直接报错；
+  上报批次里 `project/env` 为空/非法时 server **整批拒绝**（不落半批数据）。
+- 升级顺序：**必须先升 agent，再升 server**。M7 之前的 agent 不带租户字段，
+  新 server 会拒绝其批次；滚动升级时请先全量替换采集侧。
+- `agents`/`rtp_hop_streams` 主键已改为复合键 `(project, env, ...)`，不同环境
+  同名 `agent_id`（如都叫 `kamailio`）互不覆盖；迁移会自动重建旧库表并回填
+  `default/default`。
+- **Call-ID 仍是全局主键**（RFC 3261 假设 Call-ID 全局唯一）。若同一 Call-ID
+  的消息跨租户出现（例如把同一份 pcap 原样回放到两个环境、或 agent 的
+  `project/env` 配错），收尾按**多数归属**决定通话租户并打印告警日志，详情/
+  合组/诊断只使用该租户的消息，不跨租户合并；少数租户的消息仍保留在
+  `signaling_msgs` 供排查。
+- 组件清单按环境覆盖：`GET/PUT` 管理接口（M7.2 管理台）写入 `env_configs`，
+  server 端 `topology.InventoryProvider` 按 `(project, env)` 缓存；未配置的环境
+  回退到 `server.yaml` 的全局 `topology.components`。
+- 列表页顶部可选「项目/环境」下拉（全部 = 不过滤），选择记在浏览器
+  localStorage；`GET /api/calls?project=...&env=...` 同样可用于脚本筛选。
+- `GET /api/meta/projects` 返回各环境的 agent 在线数、24h 通话数与问题数，
+  供下拉与管理台展示；agent 首次上报时自动登记项目（无需预先建项目）。
+
+### 9.1.1 新增一个环境（集群）
+
+1. 在该集群每台 kamailio/FreeSWITCH/媒体机旁部署 agent，配置里写
+   `project: <项目>`、`env: <环境>`（`agent_id` 用组件名）；
+2. 启动后 agent 自动上报，server 端出现新的 `(project, env)`，`/api/meta/projects`
+   可见；
+3. 若该环境 IP 与全局组件清单不同，在管理台覆盖该环境的 `topology.components`
+   （M7.2 起），否则回退全局清单；
+4. 在列表页选择该环境即可只看本环境通话；不同环境的数据互不影响。
+
+实验室复验（双租户）步骤：另起一个 `project: test / env: stage` 的 agent，
+**回放与现有环境不同的 pcap**（如现有环境用 `basic_call.pcap`、新环境用
+`hop_a.pcap`，避免 Call-ID 与已有环境重复），确认 `/api/meta/projects` 同时
+出现 `default/default` 与 `test/stage`、`GET /api/calls?project=test&env=stage`
+只返回回放数据、两套环境的 hop 流计数互不覆盖。**2026-12-18 本机无法连通
+实验室 VM（192.168.21.142 关机），该项待 VM 恢复后补跑。**
+
+## 9.2 M7 多租户与管理台
+
+M7 在 server 侧补齐控制面：管理台（需登录）、运行时参数与版本化诊断 Skill，
+完整设计/运维说明见 [docs/07](07-siptrace-multi-tenant-admin-skill.md)。部署
+相关要点：
+
+- **agent 租户字段**：6 份实验室 sidecar 配置（`deploy/docker/config/agents/*.yaml`）
+  均已带 `project: default`、`env: default`；接第二套集群时改成对应
+  `project/env` 即可（同名 `agent_id` 在不同环境互不覆盖），见 §9.1.1。
+- **管理台入口**：`http://<VM>:8080/#/admin`（登录、概览、项目参数、环境
+  组件、管理员、通话反馈、知识库、自定义规则、诊断 Skill、审计日志九个
+  标签页；匿名查看页仍是 `http://<VM>:8080/#/`）。
+- **首启密码**：`admins` 表为空时首次启动自动创建超级管理员 `admin`，初始
+  密码只打印一次到 server 容器 stdout，登录后强制改密：
+
+  ```bash
+  docker logs siptrace-server | grep 初始密码
+  # 首次启动：已创建超级管理员 admin，初始密码：xxxxxxxx（请立即登录修改）
+  ```
+
+- **加密存 AI Key 需配主密钥**：`server.yaml` 的 `admin.master_key` 留空时
+  管理台不能保存模型 Key（其余功能正常）；实验室如需录入 Key，先配置
+  64 位 hex 主密钥（见 docs/07 §3.3）。
+
+### 9.2.1 实验环境部署命令（192.168.21.144）
+
+2026-12-22 M7 验收在 192.168.21.144（siplab 环境 `verify.sh` 13/13 通过）
+重建并冒烟，流程与 §4 相同（源码同步到 `/opt/siptrace/src` 后）：
+
+```bash
+cd /opt/siptrace/src
+bash deploy/docker/install-lab.sh        # server + 6 sidecar agent + mockai，共 8 容器
+docker logs siptrace-server | grep 初始密码   # 取首启超管密码（仅打印一次）
+# 浏览器打开 http://<VM>:8080/#/admin，用 admin / 初始密码登录，按提示改密
+```
+
+本轮冒烟记录（镜像 = feature/m7-multi-tenant HEAD 0b83b36）：首启密码/强制
+改密/概览、Skill v1→v2 与版本历史、下线路由 405/404/401、F1 故障通话命中
+R-MEDIA-03、手动 analyze 后 `AIJSON` 带 `skill_version=2`（管理台保存的
+Skill 真实生效）——详见 [docs/07 §8](07-siptrace-multi-tenant-admin-skill.md)。
+
+
 ## 10. 复现与清理
 
 ```bash
@@ -367,6 +459,8 @@ docker compose -f /opt/siptrace/src/deploy/docker/docker-compose.lab.yml up -d -
 
 # 查看诊断
 curl -s 'http://127.0.0.1:8080/api/calls?limit=20'
+curl -s 'http://127.0.0.1:8080/api/meta/projects'
+curl -s 'http://127.0.0.1:8080/api/calls?project=default&env=lab&limit=20'
 curl -s 'http://127.0.0.1:8080/api/calls/<Call-ID>'
 
 # 清理 siptrace（不动 siplab）

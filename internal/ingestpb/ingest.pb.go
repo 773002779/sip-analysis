@@ -28,6 +28,8 @@ type Batch struct {
 	SentAtMs      int64                  `protobuf:"varint,3,opt,name=sent_at_ms,json=sentAtMs,proto3" json:"sent_at_ms,omitempty"` // unix 毫秒
 	Sip           []*SipRecord           `protobuf:"bytes,4,rep,name=sip,proto3" json:"sip,omitempty"`
 	Streams       []*StreamDelta         `protobuf:"bytes,5,rep,name=streams,proto3" json:"streams,omitempty"`
+	Project       string                 `protobuf:"bytes,6,opt,name=project,proto3" json:"project,omitempty"` // 项目（租户）
+	Env           string                 `protobuf:"bytes,7,opt,name=env,proto3" json:"env,omitempty"`         // 环境（一套集群）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -95,6 +97,20 @@ func (x *Batch) GetStreams() []*StreamDelta {
 		return x.Streams
 	}
 	return nil
+}
+
+func (x *Batch) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *Batch) GetEnv() string {
+	if x != nil {
+		return x.Env
+	}
+	return ""
 }
 
 type SipRecord struct {
@@ -385,14 +401,16 @@ var File_ingest_proto protoreflect.FileDescriptor
 
 const file_ingest_proto_rawDesc = "" +
 	"\n" +
-	"\fingest.proto\x12\x12siptrace.ingest.v1\"\xc0\x01\n" +
+	"\fingest.proto\x12\x12siptrace.ingest.v1\"\xec\x01\n" +
 	"\x05Batch\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x1c\n" +
 	"\n" +
 	"sent_at_ms\x18\x03 \x01(\x03R\bsentAtMs\x12/\n" +
 	"\x03sip\x18\x04 \x03(\v2\x1d.siptrace.ingest.v1.SipRecordR\x03sip\x129\n" +
-	"\astreams\x18\x05 \x03(\v2\x1f.siptrace.ingest.v1.StreamDeltaR\astreams\"\xe3\x01\n" +
+	"\astreams\x18\x05 \x03(\v2\x1f.siptrace.ingest.v1.StreamDeltaR\astreams\x12\x18\n" +
+	"\aproject\x18\x06 \x01(\tR\aproject\x12\x10\n" +
+	"\x03env\x18\a \x01(\tR\x03env\"\xe3\x01\n" +
 	"\tSipRecord\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x13\n" +
 	"\x05ts_ms\x18\x02 \x01(\x03R\x04tsMs\x12\x16\n" +

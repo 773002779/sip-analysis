@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,5 +184,288 @@ func TestDeployServerConfigValid(t *testing.T) {
 	}
 	if !cfg.AIEnabled() {
 		t.Fatal("实验室 AI 应启用（指向本地 mock 端点）")
+	}
+}
+
+func TestAgentTenantDefaultsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	write := func(s string) {
+		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("缺省为 default/default", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\n")
+		c, err := LoadAgent(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Project != "default" || c.Env != "default" {
+			t.Fatalf("project/env 默认值应为 default/default，got %q/%q", c.Project, c.Env)
+		}
+	})
+
+	t.Run("显式值生效", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: demo\nenv: lab\n")
+		c, err := LoadAgent(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Project != "demo" || c.Env != "lab" {
+			t.Fatalf("project/env 未生效：%q/%q", c.Project, c.Env)
+		}
+	})
+
+	t.Run("空 project 回落 default", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: \"\"\n")
+		c, err := LoadAgent(path)
+		if err != nil || c.Project != "default" {
+			t.Fatalf("空 project 应回落 default，got %q err=%v", c.Project, err)
+		}
+	})
+
+	t.Run("空 env 回落 default", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: \"\"\n")
+		c, err := LoadAgent(path)
+		if err != nil || c.Env != "default" {
+			t.Fatalf("空 env 应回落 default，got %q err=%v", c.Env, err)
+		}
+	})
+
+	t.Run("非法 project 报中文错误", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: bad/name\n")
+		_, err := LoadAgent(path)
+		if err == nil || !strings.Contains(err.Error(), "project") ||
+			!strings.Contains(err.Error(), "非法字符") || !strings.Contains(err.Error(), "bad/name") {
+			t.Fatalf("非法 project 应报含 project/非法字符/值的错误，got %v", err)
+		}
+	})
+
+	t.Run("非法 env 报中文错误", func(t *testing.T) {
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: bad/name\n")
+		_, err := LoadAgent(path)
+		if err == nil || !strings.Contains(err.Error(), "env") ||
+			!strings.Contains(err.Error(), "非法字符") || !strings.Contains(err.Error(), "bad/name") {
+			t.Fatalf("非法 env 应报含 env/非法字符/值的错误，got %v", err)
+		}
+	})
+
+	t.Run("长度边界", func(t *testing.T) {
+		// 64 字节是上限：project/env 都应通过。
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: " +
+			strings.Repeat("a", MaxAgentIDLen) + "\nenv: " + strings.Repeat("b", MaxAgentIDLen) + "\n")
+		if _, err := LoadAgent(path); err != nil {
+			t.Fatalf("%d 字节 project/env 应合法: %v", MaxAgentIDLen, err)
+		}
+		// 65 字节应分别报过长，且指明是哪个字段。
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nproject: " +
+			strings.Repeat("a", MaxAgentIDLen+1) + "\n")
+		if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "project") ||
+			!strings.Contains(err.Error(), "过长") {
+			t.Fatalf("超长 project 应报含 project/过长 的错误，got %v", err)
+		}
+		write("agent_id: a1\nserver_addr: 127.0.0.1:9090\nenv: " +
+			strings.Repeat("a", MaxAgentIDLen+1) + "\n")
+		if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "env") ||
+			!strings.Contains(err.Error(), "过长") {
+			t.Fatalf("超长 env 应报含 env/过长 的错误，got %v", err)
+		}
+	})
+
+	t.Run("LoadStandalone 同样校验", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+			want string
+		}{
+			{"非法 project", "agent_id: local\nreplay_pcap: a.pcap\nproject: bad/name\n", "project"},
+			{"非法 env", "agent_id: local\nreplay_pcap: a.pcap\nenv: bad/name\n", "env"},
+			{"超长 env", "agent_id: local\nreplay_pcap: a.pcap\nenv: " +
+				strings.Repeat("a", MaxAgentIDLen+1) + "\n", "env"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				write(tc.body)
+				_, err := LoadStandalone(path)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("LoadStandalone 应拒绝非法 %s，got %v", tc.want, err)
+				}
+			})
+		}
+		// 合法且缺省时同样回落 default/default。
+		write("agent_id: local\nreplay_pcap: a.pcap\n")
+		c, err := LoadStandalone(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Project != "default" || c.Env != "default" {
+			t.Fatalf("LoadStandalone 默认租户应为 default/default，got %q/%q", c.Project, c.Env)
+		}
+	})
+}
+
+func TestAdminConfigDefaultsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yaml")
+	base := "db: x.db\n"
+	if err := os.WriteFile(path, []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Admin.SessionHours != 12 {
+		t.Fatalf("默认 session_hours 应为 12，got %d", c.Admin.SessionHours)
+	}
+	if c.Admin.MasterKey != "" {
+		t.Fatalf("默认 master_key 应为空，got %q", c.Admin.MasterKey)
+	}
+
+	bad := "db: x.db\nadmin:\n  session_hours: 0\n"
+	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServer(path); err == nil || !strings.Contains(err.Error(), "session_hours") {
+		t.Fatalf("session_hours=0 应报含 session_hours 的错误，got %v", err)
+	}
+
+	badKey := "db: x.db\nadmin:\n  master_key: \"not-a-key\"\n"
+	if err := os.WriteFile(path, []byte(badKey), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServer(path); err == nil || !strings.Contains(err.Error(), "master_key") {
+		t.Fatalf("非法 master_key 应在启动时报含 master_key 的错误，got %v", err)
+	}
+
+	// 合法主密钥不应被启动期校验误杀：64 位 hex 与 32 字节 base64 各加载一次。
+	validKeys := map[string]string{
+		"64 位 hex":     strings.Repeat("ab", 32),
+		"32 字节 base64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x01}, 32)),
+	}
+	for name, key := range validKeys {
+		t.Run("合法 master_key "+name, func(t *testing.T) {
+			body := "db: x.db\nadmin:\n  master_key: \"" + key + "\"\n"
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c, err := LoadServer(path)
+			if err != nil {
+				t.Fatalf("合法 %s master_key 不应被拒: %v", name, err)
+			}
+			if c.Admin.MasterKey != key {
+				t.Fatalf("master_key 原值未保留：got %q", c.Admin.MasterKey)
+			}
+			if c.Admin.SessionHours != 12 {
+				t.Fatalf("未配置 session_hours 时应回落 12，got %d", c.Admin.SessionHours)
+			}
+		})
+	}
+}
+
+// TestParseMasterKey 覆盖 AES-256 主密钥的两种合法编码与边界拒绝：
+// 64 位 hex / 32 字节 base64 成功且长度为 32；空白串、31 字节 base64、
+// 63 位 hex 与非 hex 的 64 字符均报错。
+func TestParseMasterKey(t *testing.T) {
+	hexKey := strings.Repeat("ab", 32) // 64 字符 hex → 32 字节
+	raw := bytes.Repeat([]byte{0xab}, 32)
+	b64Key := base64.StdEncoding.EncodeToString(raw)
+	b64Key31 := base64.StdEncoding.EncodeToString(raw[:31])
+
+	cases := []struct {
+		name    string
+		in      string
+		wantLen int    // 0 表示期望报错
+		wantErr string // wantLen == 0 时要求错误包含的片段
+	}{
+		{"64 位十六进制", hexKey, 32, ""},
+		{"32 字节 base64", b64Key, 32, ""},
+		{"前后空白", "  " + hexKey + "\n\t ", 32, ""},
+		{"31 字节 base64", b64Key31, 0, "非法"},
+		{"63 位十六进制", strings.Repeat("a", 63), 0, "非法"},
+		{"64 字符非 hex", strings.Repeat("z", 64), 0, "非法"},
+		{"空串", "", 0, "为空"},
+		{"纯空白", "   ", 0, "为空"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := ParseMasterKey(tc.in)
+			if tc.wantLen == 0 {
+				if err == nil {
+					t.Fatalf("ParseMasterKey(%q) 应报错，got %d 字节", tc.in, len(b))
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("错误应包含 %q，got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseMasterKey(%q) 应成功: %v", tc.in, err)
+			}
+			if len(b) != tc.wantLen {
+				t.Fatalf("ParseMasterKey(%q) 长度应为 %d，got %d", tc.in, tc.wantLen, len(b))
+			}
+		})
+	}
+
+	// 同一密钥的 hex 与 base64 编码必须解出相同字节。
+	hb, err := ParseMasterKey(hexKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bb, err := ParseMasterKey(b64Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(hb, bb) {
+		t.Fatalf("hex 与 base64 同值应解出相同字节：%x vs %x", hb, bb)
+	}
+}
+
+func TestValidateComponents(t *testing.T) {
+	if err := ValidateComponents([]Component{{Name: "a", Role: RoleEndpoint, IPs: []string{"10.0.0.1"}}}); err != nil {
+		t.Fatalf("合法组件被拒: %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "", Role: RoleEndpoint}}); err == nil ||
+		!strings.Contains(err.Error(), "空 name") {
+		t.Fatalf("空 name 应报含“空 name”的错误，got %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "a"}, {Name: "a"}}); err == nil ||
+		!strings.Contains(err.Error(), "组件名重复") {
+		t.Fatalf("重复组件名应报含“组件名重复”的错误，got %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "a", Role: "bogus"}}); err == nil ||
+		!strings.Contains(err.Error(), "role 非法") || !strings.Contains(err.Error(), "bogus") {
+		t.Fatalf("非法 role 应报含 role 非法/bogus 的错误，got %v", err)
+	}
+	if err := ValidateComponents([]Component{{Name: "a", IPs: []string{"bad-ip"}}}); err == nil ||
+		!strings.Contains(err.Error(), "IP 非法") || !strings.Contains(err.Error(), "bad-ip") {
+		t.Fatalf("非法 IP 应报含 IP 非法/bad-ip 的错误，got %v", err)
+	}
+}
+
+// TestDeployAgentConfigsValid 守住部署样例：agents/*.yaml 都必须能通过
+// LoadAgent（KnownFields 下键名拼错会在此暴露），且租户字段落在 default/default。
+func TestDeployAgentConfigsValid(t *testing.T) {
+	paths, err := filepath.Glob("../../deploy/docker/config/agents/*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Skip("未找到部署 agent 样例")
+	}
+	for _, p := range paths {
+		p := p
+		t.Run(filepath.Base(p), func(t *testing.T) {
+			cfg, err := LoadAgent(p)
+			if err != nil {
+				t.Fatalf("部署 agent 配置不合法: %v", err)
+			}
+			if cfg.Project != "default" || cfg.Env != "default" {
+				t.Fatalf("实验室 agent 租户应为 default/default，got %q/%q", cfg.Project, cfg.Env)
+			}
+		})
 	}
 }
