@@ -11,6 +11,10 @@ F1–F7 故障验证定位能力的过程。部署物全部在仓库 `deploy/doc
 > 为 M3 历史记录（`agent-entrypoint.sh` 已标 legacy）；F1–F7 场景与排障读数
 > 仍然有效，§9 的两条已知噪声（R-NAT-01 B 侧、R-HOP-01/02 未触发）在 M4
 > 已由中继白名单与 6 采集点布局解决。
+>
+> **M7 更新（2026-12）**：agent 增加 `project/env` 租户字段（§9.1），
+> server 新增管理台（登录、参数、Skill、审计）——见
+> [docs/07](07-siptrace-multi-tenant-admin-skill.md) 与本文 §9.2。
 
 ## 1. 环境
 
@@ -401,6 +405,48 @@ M7 起 agent 配置新增两个租户键，server 单实例按 `(project, env)` 
 出现 `default/default` 与 `test/stage`、`GET /api/calls?project=test&env=stage`
 只返回回放数据、两套环境的 hop 流计数互不覆盖。**2026-12-18 本机无法连通
 实验室 VM（192.168.21.142 关机），该项待 VM 恢复后补跑。**
+
+## 9.2 M7 多租户与管理台
+
+M7 在 server 侧补齐控制面：管理台（需登录）、运行时参数与版本化诊断 Skill，
+完整设计/运维说明见 [docs/07](07-siptrace-multi-tenant-admin-skill.md)。部署
+相关要点：
+
+- **agent 租户字段**：6 份实验室 sidecar 配置（`deploy/docker/config/agents/*.yaml`）
+  均已带 `project: default`、`env: default`；接第二套集群时改成对应
+  `project/env` 即可（同名 `agent_id` 在不同环境互不覆盖），见 §9.1.1。
+- **管理台入口**：`http://<VM>:8080/#/admin`（登录、概览、项目参数、环境
+  组件、管理员、通话反馈、知识库、自定义规则、诊断 Skill、审计日志九个
+  标签页；匿名查看页仍是 `http://<VM>:8080/#/`）。
+- **首启密码**：`admins` 表为空时首次启动自动创建超级管理员 `admin`，初始
+  密码只打印一次到 server 容器 stdout，登录后强制改密：
+
+  ```bash
+  docker logs siptrace-server | grep 初始密码
+  # 首次启动：已创建超级管理员 admin，初始密码：xxxxxxxx（请立即登录修改）
+  ```
+
+- **加密存 AI Key 需配主密钥**：`server.yaml` 的 `admin.master_key` 留空时
+  管理台不能保存模型 Key（其余功能正常）；实验室如需录入 Key，先配置
+  64 位 hex 主密钥（见 docs/07 §3.3）。
+
+### 9.2.1 实验环境部署命令（192.168.21.144）
+
+2026-12-22 M7 验收在 192.168.21.144（siplab 环境 `verify.sh` 13/13 通过）
+重建并冒烟，流程与 §4 相同（源码同步到 `/opt/siptrace/src` 后）：
+
+```bash
+cd /opt/siptrace/src
+bash deploy/docker/install-lab.sh        # server + 6 sidecar agent + mockai，共 8 容器
+docker logs siptrace-server | grep 初始密码   # 取首启超管密码（仅打印一次）
+# 浏览器打开 http://<VM>:8080/#/admin，用 admin / 初始密码登录，按提示改密
+```
+
+本轮冒烟记录（镜像 = feature/m7-multi-tenant HEAD 0b83b36）：首启密码/强制
+改密/概览、Skill v1→v2 与版本历史、下线路由 405/404/401、F1 故障通话命中
+R-MEDIA-03、手动 analyze 后 `AIJSON` 带 `skill_version=2`（管理台保存的
+Skill 真实生效）——详见 [docs/07 §8](07-siptrace-multi-tenant-admin-skill.md)。
+
 
 ## 10. 复现与清理
 
