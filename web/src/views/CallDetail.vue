@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { analyzeCall, callDetail, feedbackCall } from '../api'
+import { analyzeCall, callDetail } from '../api'
 import CallTopology from '../components/CallTopology.vue'
 import RawModal from '../components/RawModal.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
@@ -32,17 +32,6 @@ async function runAnalyze(symptom = '') {
     setTimeout(load, 8000)
   } catch (e) {
     msg.value = 'AI 分析触发失败：' + e.message
-  }
-}
-
-async function runFeedback(payload) {
-  try {
-    const out = await feedbackCall(props.id, payload)
-    payload.done(out.ruleId
-      ? `已写入知识库（案例 #${out.kbId}）并生成自定义规则 ${out.ruleId}，下次同症状通话将直接命中。`
-      : `已写入知识库（案例 #${out.kbId}）。`)
-  } catch (e) {
-    msg.value = '反馈失败：' + e.message
   }
 }
 
@@ -136,11 +125,11 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
       <p v-if="msg" class="banner">{{ msg }}</p>
     </div>
 
-    <!-- 根因面板：规则分析 + AI + 知识库 + 人工反馈 -->
+    <!-- 根因面板：规则分析 + AI 深度诊断（匿名可用；反馈收敛到管理台） -->
     <div class="card">
       <h3>根因与诊断</h3>
       <RootCausePanel :analysis="data.analysis" :ai="data.ai" :ai-enabled="data.aiEnabled"
-        :knowledge="data.knowledge" @analyze="runAnalyze" @feedback="runFeedback" />
+        :knowledge="data.knowledge" @analyze="runAnalyze" />
       <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
     </div>
 

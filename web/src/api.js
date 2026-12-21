@@ -37,7 +37,5 @@ export const callDetail = (id) => get(`/api/calls/${encodeURIComponent(id)}`)
 // （症状驱动再诊断，正常/异常通话都可触发），可为空。
 export const analyzeCall = (id, symptom = '') =>
   post(`/api/calls/${encodeURIComponent(id)}/analyze`, symptom ? { symptom } : {})
-export const feedbackCall = (id, payload) => post(`/api/calls/${encodeURIComponent(id)}/feedback`, payload)
-export const listKB = () => get('/api/kb')
 // metaProjects 返回公开的项目→环境元数据（登录页与筛选下拉用，匿名可达）。
 export const metaProjects = () => get('/api/meta/projects')
