@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"sort"
@@ -355,98 +354,6 @@ func aiView(c store.CallRow) map[string]any {
 	return v
 }
 
-// handleFeedback 是人工反馈闭环入口：把确认/修正后的根因写入知识库；
-// 勾选 writeRule 时同步生成一条自定义规则（收尾引擎运行时加载评估，
-// 无需改代码重新编译）。
-func handleFeedback(st *store.Store) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		callID := r.PathValue("callID")
-		var req struct {
-			RootCause string `json:"rootCause"`
-			Component string `json:"component"`
-			Notes     string `json:"notes"`
-			WriteRule bool   `json:"writeRule"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "请求体不是合法 JSON", http.StatusBadRequest)
-			return
-		}
-		if strings.TrimSpace(req.RootCause) == "" {
-			http.Error(w, "rootCause 不能为空", http.StatusBadRequest)
-			return
-		}
-		g, _, _, _, err := st.LoadGroup(callID)
-		if err != nil {
-			log.Printf("查询通话组失败（反馈 Call-ID=%s）：%v", callID, err)
-			http.Error(w, "查询通话失败", http.StatusInternalServerError)
-			return
-		}
-		// 反馈命中的项目取自该通话：知识库案例/自定义规则落到通话所属
-		// 项目，其他项目不受影响（空回落 default）。组内无成员说明通话
-		// 不存在（LoadGroup 对缺失通话返回空观测）。
-		if len(g.Calls) == 0 {
-			http.Error(w, "通话不存在", http.StatusNotFound)
-			return
-		}
-		project := g.Calls[0].Project
-		if project == "" {
-			project = "default"
-		}
-		fp := store.Fingerprint(g.Findings)
-		if fp == "" {
-			http.Error(w, "该通话没有问题结论，无法形成症状指纹", http.StatusBadRequest)
-			return
-		}
-		segment, ruleIDs := feedbackTarget(g.Findings)
-		now := time.Now().UnixMilli()
-		id, err := st.InsertKB(store.KBEntry{
-			Project: project, Fingerprint: fp, RuleIDs: ruleIDs, Segment: segment,
-			RootCause: req.RootCause, Component: req.Component, Notes: req.Notes,
-			SourceCall: callID, CreatedAt: now,
-		})
-		if err != nil {
-			log.Printf("写入知识库失败（Call-ID=%s）：%v", callID, err)
-			http.Error(w, "写入知识库失败", http.StatusInternalServerError)
-			return
-		}
-		var ruleID string
-		if req.WriteRule {
-			ruleID = nextCustomRuleID(st, project)
-			if err := st.SaveCustomRule(rules.CustomRule{
-				Project: project, ID: ruleID, Title: "知识库反馈：" + clip(req.RootCause, 24),
-				Severity: rules.SeverityImportant, Confidence: 0.9, Problem: true,
-				RuleIDs: ruleIDs, Segment: segment,
-				Text:  "人工确认根因（案例 #" + strconv.FormatInt(id, 10) + "）",
-				Cause: req.RootCause, Enabled: true, CreatedAt: now,
-			}); err != nil {
-				log.Printf("写入自定义规则失败（Call-ID=%s）：%v", callID, err)
-				http.Error(w, "写入自定义规则失败", http.StatusInternalServerError)
-				return
-			}
-		}
-		w.WriteHeader(http.StatusCreated)
-		writeJSON(w, map[string]any{"kbId": id, "ruleId": ruleID})
-	}
-}
-
-// handleListKB 返回知识库案例列表（管理页用）。按 project 查询参数过滤；
-// 本阶段仍为公开路由（M7.4 下线收口），无参数时不过滤，与通话列表口径一致。
-func handleListKB(st *store.Store) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		project := strings.TrimSpace(r.URL.Query().Get("project"))
-		entries, err := st.ListKB(project)
-		if err != nil {
-			log.Printf("查询知识库失败: %v", err)
-			http.Error(w, "查询知识库失败", http.StatusInternalServerError)
-			return
-		}
-		if entries == nil {
-			entries = []store.KBEntry{}
-		}
-		writeJSON(w, entries)
-	}
-}
-
 // feedbackTarget 从组内问题结论取反馈锚点：段取最严重问题结论的组件段，
 // 规则集合取全部问题结论的 ruleID 去重升序。AI 结论（source=ai）不参与：
 // 它是本通话的分析产物而非可复现症状，进自定义规则条件后新通话永远
@@ -473,23 +380,6 @@ func feedbackTarget(findings []store.FindingRow) (segment string, ruleIDs []stri
 		segment = best.Segment
 	}
 	return segment, ruleIDs
-}
-
-// nextCustomRuleID 生成该项目下一个自定义规则 ID（C-0001 起，顺延）。
-// 编号按项目独立：不同项目各自从 C-0001 起（主键 (project,id)）。
-func nextCustomRuleID(st *store.Store, project string) string {
-	rs, err := st.ListCustomRules(project)
-	if err != nil {
-		return "C-0001" // 查询失败时退回起始 ID（保存会失败并返回错误）
-	}
-	max := 0
-	for _, r := range rs {
-		var n int
-		if _, err := fmt.Sscanf(r.ID, "C-%d", &n); err == nil && n > max {
-			max = n
-		}
-	}
-	return fmt.Sprintf("C-%04d", max+1)
 }
 
 func clip(s string, n int) string {

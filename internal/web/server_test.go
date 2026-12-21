@@ -335,7 +335,7 @@ func TestCallDetailM4Fields(t *testing.T) {
 	}
 }
 
-// TestAnalyzeDisabledAndFeedback 校验手动 AI 触发的 409 与反馈闭环。
+// TestAnalyzeDisabledAndFeedback 校验手动 AI 触发的 409。
 func TestAnalyzeDisabledAndFeedback(t *testing.T) {
 	srv := httptest.NewServer(setup(t))
 	defer srv.Close()
@@ -349,57 +349,9 @@ func TestAnalyzeDisabledAndFeedback(t *testing.T) {
 	}
 }
 
-func TestFeedbackCreatesKBAndCustomRule(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "fb.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
-	st.ReplaceFindings("w1", []store.FindingRow{{
-		CallID: "w1", RuleID: "R-MEDIA-03", Severity: "严重", Confidence: 0.9,
-		Text: "媒体单向", Source: "rule", Problem: true, Segment: "natsim→ua-b", Hop: "ua-b",
-	}})
-	srv := httptest.NewServer(New(st))
-	defer srv.Close()
-
-	body := `{"rootCause":"人工确认：NAT 会话过期导致入向媒体丢弃","component":"natsim","notes":"案例一号","writeRule":true}`
-	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("反馈应 201, 实际 %d", resp.StatusCode)
-	}
-	var out struct {
-		KBID   int64  `json:"kbId"`
-		RuleID string `json:"ruleId"`
-	}
-	json.NewDecoder(resp.Body).Decode(&out)
-	if out.KBID == 0 || out.RuleID != "C-0001" {
-		t.Fatalf("返回异常: %+v", out)
-	}
-	kb, err := st.ListKB("default")
-	if err != nil || len(kb) != 1 {
-		t.Fatalf("知识库应 1 条: %v %+v", err, kb)
-	}
-	if kb[0].RootCause != "人工确认：NAT 会话过期导致入向媒体丢弃" ||
-		kb[0].Segment != "natsim→ua-b" || len(kb[0].RuleIDs) != 1 || kb[0].RuleIDs[0] != "R-MEDIA-03" {
-		t.Fatalf("知识库字段异常: %+v", kb[0])
-	}
-	rules, err := st.ListCustomRules("default")
-	if err != nil || len(rules) != 1 {
-		t.Fatalf("自定义规则应 1 条: %v %+v", err, rules)
-	}
-	if rules[0].ID != "C-0001" || !rules[0].Problem || rules[0].Cause != kb[0].RootCause ||
-		len(rules[0].RuleIDs) != 1 || rules[0].Segment != "natsim→ua-b" || !rules[0].Enabled {
-		t.Fatalf("自定义规则字段异常: %+v", rules[0])
-	}
-}
-
-func TestFeedbackRejectsNoProblem(t *testing.T) {
-	srv := httptest.NewServer(setup(t)) // w1 无问题结论
+// 公开反馈已下线：POST 落到 SPA 兜底（GET /），方法不允许 → 405。
+func TestPublicFeedbackRetired(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
 	defer srv.Close()
 	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json",
 		strings.NewReader(`{"rootCause":"x"}`))
@@ -407,82 +359,22 @@ func TestFeedbackRejectsNoProblem(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("无问题结论应 400, 实际 %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("公开反馈应已下线（405），实际 %d", resp.StatusCode)
 	}
 }
 
-func TestKBListEndpoint(t *testing.T) {
-	srv := httptest.NewServer(setupWith(t, func(st *store.Store) {
-		st.InsertKB(store.KBEntry{Fingerprint: "R-X@s", RootCause: "r", CreatedAt: 1})
-	}))
+// 公开知识库已下线：GET /api/kb 落到 SPA 兜底 → 404。
+func TestPublicKBRetiredEndpoint(t *testing.T) {
+	srv := httptest.NewServer(setup(t))
 	defer srv.Close()
 	resp, err := http.Get(srv.URL + "/api/kb")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	var entries []store.KBEntry
-	json.NewDecoder(resp.Body).Decode(&entries)
-	if len(entries) != 1 || entries[0].RootCause != "r" {
-		t.Fatalf("知识库列表异常: %+v", entries)
-	}
-}
-
-// TestFeedbackAndKBProjectIsolation 反馈写入的知识库/自定义规则带通话项目
-// （w1 属 demo），/api/kb 按 project 查询参数过滤。
-func TestFeedbackAndKBProjectIsolation(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "fbp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended", Project: "demo"})
-	st.ReplaceFindings("w1", []store.FindingRow{{
-		CallID: "w1", RuleID: "R-MEDIA-03", Severity: "严重", Confidence: 0.9,
-		Text: "媒体单向", Source: "rule", Problem: true, Segment: "natsim→ua-b", Hop: "ua-b",
-	}})
-	srv := httptest.NewServer(New(st))
-	defer srv.Close()
-	body := `{"rootCause":"demo 项目根因","writeRule":true}`
-	resp, err := http.Post(srv.URL+"/api/calls/w1/feedback", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("反馈应 201, 实际 %d", resp.StatusCode)
-	}
-
-	// 知识库写入带通话项目；/api/kb 按 project 过滤。
-	listKB := func(q string) []store.KBEntry {
-		resp, err := http.Get(srv.URL + "/api/kb" + q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var entries []store.KBEntry
-		json.NewDecoder(resp.Body).Decode(&entries)
-		return entries
-	}
-	kb := listKB("?project=demo")
-	if len(kb) != 1 || kb[0].Project != "demo" || kb[0].RootCause != "demo 项目根因" {
-		t.Fatalf("demo 项目知识库异常: %+v", kb)
-	}
-	if got := listKB("?project=other"); len(got) != 0 {
-		t.Fatalf("其他项目不应看到 demo 案例: %+v", got)
-	}
-
-	// 自定义规则同落 demo 项目，ID 从该项目的 C-0001 起。
-	rules, err := st.ListCustomRules("demo")
-	if err != nil || len(rules) != 1 {
-		t.Fatalf("demo 规则应 1 条: %v %+v", err, rules)
-	}
-	if rules[0].ID != "C-0001" || rules[0].Project != "demo" || rules[0].Cause != "demo 项目根因" {
-		t.Fatalf("自定义规则字段异常: %+v", rules[0])
-	}
-	if got, _ := st.ListCustomRules("other"); len(got) != 0 {
-		t.Fatalf("其他项目不应有规则: %+v", got)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("公开知识库应已下线（404），实际 %d", resp.StatusCode)
 	}
 }
 
@@ -820,26 +712,5 @@ func TestListCallsEmptyIsArray(t *testing.T) {
 	}
 	if body := strings.TrimSpace(string(b)); body != "[]" {
 		t.Fatalf("无命中响应体应为 []，实际为 %q", body)
-	}
-}
-
-// TestListKBEmptyIsArray 空知识库应返回 []，而不是 null（管理页按数组渲染）。
-func TestListKBEmptyIsArray(t *testing.T) {
-	srv := httptest.NewServer(setup(t))
-	defer srv.Close()
-	resp, err := http.Get(srv.URL + "/api/kb?project=no-such")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("code=%d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if body := strings.TrimSpace(string(b)); body != "[]" {
-		t.Fatalf("空知识库响应体应为 []，实际为 %q", body)
 	}
 }

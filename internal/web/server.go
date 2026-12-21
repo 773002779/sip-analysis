@@ -43,8 +43,6 @@ func New(st *store.Store, opts ...Options) http.Handler {
 	mux.HandleFunc("GET /api/calls", handleListCalls(st))
 	mux.HandleFunc("GET /api/calls/{callID}", handleCallDetail(st, o))
 	mux.HandleFunc("POST /api/calls/{callID}/analyze", handleAnalyze(st, o))
-	mux.HandleFunc("POST /api/calls/{callID}/feedback", handleFeedback(st))
-	mux.HandleFunc("GET /api/kb", handleListKB(st))
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"ok":true}`))
@@ -75,6 +73,23 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminGetEnvComponents(st, o.ServerConfig.Topology.Components)))
 		mux.HandleFunc("PUT /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminPutEnvComponents(st, o.Admin, o.Inventories)))
 		mux.HandleFunc("DELETE /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminDeleteEnvComponents(st, o.Admin, o.Inventories)))
+		// 管理台：概览、项目增改、通话检索与反馈（项目隔离：越权 404）。
+		mux.HandleFunc("GET /api/admin/overview", adminAuth(o.Admin, handleAdminOverview(st, o.Admin, o.ServerConfig)))
+		mux.HandleFunc("POST /api/admin/projects", adminAuth(o.Admin, handleAdminCreateProject(st, o.Admin)))
+		mux.HandleFunc("PUT /api/admin/projects/{name}", adminAuth(o.Admin, handleAdminUpdateProject(st, o.Admin)))
+		mux.HandleFunc("GET /api/admin/calls", adminAuth(o.Admin, handleAdminListCalls(st)))
+		mux.HandleFunc("POST /api/admin/calls/{callID}/feedback", adminAuth(o.Admin, handleAdminFeedback(st, o.Admin)))
+		// 知识库与自定义规则管理（项目隔离：越权 404）。
+		mux.HandleFunc("GET /api/admin/kb", adminAuth(o.Admin, handleAdminListKB(st)))
+		mux.HandleFunc("POST /api/admin/kb", adminAuth(o.Admin, handleAdminCreateKB(st, o.Admin)))
+		mux.HandleFunc("PUT /api/admin/kb/{id}", adminAuth(o.Admin, handleAdminUpdateKB(st, o.Admin)))
+		mux.HandleFunc("DELETE /api/admin/kb/{id}", adminAuth(o.Admin, handleAdminDeleteKB(st, o.Admin)))
+		mux.HandleFunc("GET /api/admin/rules", adminAuth(o.Admin, handleAdminListRules(st)))
+		mux.HandleFunc("POST /api/admin/rules", adminAuth(o.Admin, handleAdminCreateRule(st, o.Admin)))
+		mux.HandleFunc("PUT /api/admin/rules/{id}", adminAuth(o.Admin, handleAdminUpdateRule(st, o.Admin)))
+		mux.HandleFunc("POST /api/admin/rules/{id}/enable", adminAuth(o.Admin, handleAdminSetRuleEnabled(st, o.Admin, true)))
+		mux.HandleFunc("POST /api/admin/rules/{id}/disable", adminAuth(o.Admin, handleAdminSetRuleEnabled(st, o.Admin, false)))
+		mux.HandleFunc("DELETE /api/admin/rules/{id}", adminAuth(o.Admin, handleAdminDeleteRule(st, o.Admin)))
 	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
