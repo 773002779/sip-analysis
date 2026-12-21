@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"errors"
+	"regexp"
 	"strings"
 
 	"siptrace/internal/sip"
@@ -117,4 +119,35 @@ func FinalSIPCode(msgs []*sip.Message) string {
 		code = strings.TrimSpace(strings.SplitN(m.Status, " ", 2)[0])
 	}
 	return code
+}
+
+
+// sipCodePattern 匹配 SIP 响应码：3 位数字（1xx–6xx）。
+var sipCodePattern = regexp.MustCompile(`^[1-6]\d\d$`)
+
+// ValidateCustomRule 校验管理台提交的自定义规则：标题与结论文本必填，严重级别
+// 与置信度取值合法，并且至少要有一个匹配条件——无条件的规则会对所有带结论
+// 的通话生效，等于把同一个根因安到每一通电话上。
+func ValidateCustomRule(r CustomRule) error {
+	if strings.TrimSpace(r.Title) == "" {
+		return errors.New("title 不能为空")
+	}
+	if strings.TrimSpace(r.Text) == "" {
+		return errors.New("text 不能为空")
+	}
+	switch r.Severity {
+	case SeverityCritical, SeverityImportant, SeverityInfo:
+	default:
+		return errors.New("severity 须为 严重、重要 或 提示")
+	}
+	if r.Confidence < 0 || r.Confidence > 1 {
+		return errors.New("confidence 须在 0 到 1 之间")
+	}
+	if len(r.RuleIDs) == 0 && r.Segment == "" && r.SIPCode == "" {
+		return errors.New("至少需要一个匹配条件（ruleIds、segment 或 sipCode）")
+	}
+	if r.SIPCode != "" && !sipCodePattern.MatchString(r.SIPCode) {
+		return errors.New("sipCode 须为 3 位 SIP 响应码")
+	}
+	return nil
 }
