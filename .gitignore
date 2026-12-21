@@ -4,3 +4,7 @@ web/node_modules/
 /siptrace
 data/
 testdata/*.generated.pcap
+
+# 控制方工作区（冒烟脚本、副本、构建缓存）不入库
+.smoke/
+.zcode/
