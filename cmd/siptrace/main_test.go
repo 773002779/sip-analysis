@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -244,5 +245,87 @@ func TestStartMaintenanceStops(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("停止维护协程超时")
+	}
+}
+
+// setupAdmin 空库首启：创建超级管理员 admin 并返回非空初始密码（≥10 字符
+// 密码策略），同时登记 default 项目。再次调用（库已有 admin）不重复创建：
+// created=false 且密码为空——初始密码只显示一次。
+func TestSetupAdminBootstrap(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.AdminConfig{SessionHours: 12}
+
+	svc, pw, created, err := setupAdmin(st, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc == nil {
+		t.Fatal("首启应返回非 nil 的 auth 服务")
+	}
+	if !created {
+		t.Fatal("空库首启应创建超管（created=true）")
+	}
+	if len(pw) < 10 {
+		t.Fatalf("初始密码应 ≥10 字符，got %q（长度 %d）", pw, len(pw))
+	}
+	if _, ok, err := st.AdminByUsername("admin"); err != nil || !ok {
+		t.Fatalf("应存在超管 admin：ok=%v err=%v", ok, err)
+	}
+	if _, ok := projectExists(st, "default"); !ok {
+		t.Fatal("setupAdmin 后 default 项目应已登记")
+	}
+
+	svc2, pw2, created2, err := setupAdmin(st, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc2 == nil || created2 {
+		t.Fatalf("已有 admin 时 created 应为 false：created=%v svc=%v", created2, svc2 != nil)
+	}
+	if pw2 != "" {
+		t.Fatalf("已有 admin 时不应返回密码，got %q", pw2)
+	}
+	// 只有一个超管，未被重复创建破坏。
+	admins, err := st.ListAdmins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(admins) != 1 {
+		t.Fatalf("重复 Bootstrap 不应再建账号，got %d 个", len(admins))
+	}
+}
+
+// projectExists 用 ListProjects 判断项目是否已登记（无单行 GetProject）。
+func projectExists(st *store.Store, name string) (store.ProjectRow, bool) {
+	rows, err := st.ListProjects()
+	if err != nil {
+		return store.ProjectRow{}, false
+	}
+	for _, r := range rows {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return store.ProjectRow{}, false
+}
+
+// 主密钥非法（如 32 字节要求下的 "short"）时 NewService 报错，setupAdmin
+// 必须把错误透传给调用方——主密钥格式错误要启动失败，不能吞掉。
+func TestSetupAdminBadMasterKey(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _, _, err = setupAdmin(st, config.AdminConfig{MasterKey: "short"})
+	if err == nil {
+		t.Fatal("非法 master_key 应返回错误")
+	}
+	if !strings.Contains(err.Error(), "master_key") {
+		t.Fatalf("错误应提示 master_key 问题，got %v", err)
 	}
 }

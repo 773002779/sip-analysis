@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc"
 
 	"siptrace/internal/agent"
+	"siptrace/internal/auth"
 	"siptrace/internal/capture"
 	"siptrace/internal/config"
 	"siptrace/internal/dialog"
@@ -224,6 +225,29 @@ func startAgentMetrics(addr string) (*http.Server, error) {
 	return srv, nil
 }
 
+// setupAdmin 是 server/standalone 共用的管理台认证启动接线：幂等登记 default
+// 项目（失败仅记日志，项目登记不是关键路径，不中断启动）→ 构造 auth 服务
+// （主密钥格式错误在这里报错，调用方须终止启动）→ admins 表为空时引导创建
+// 超管 admin。初始密码只在创建那一刻打印一次到 stdout（不写日志文件）；
+// 已有账号时 created=false、密码为空。
+func setupAdmin(st *store.Store, cfg config.AdminConfig) (*auth.Service, string, bool, error) {
+	if err := st.EnsureProject("default", time.Now().UnixMilli()); err != nil {
+		log.Printf("登记默认项目失败（不影响启动）: %v", err)
+	}
+	svc, err := auth.NewService(st, cfg)
+	if err != nil {
+		return nil, "", false, err
+	}
+	pw, created, err := svc.Bootstrap(time.Now())
+	if err != nil {
+		return nil, "", false, err
+	}
+	if created {
+		fmt.Printf("首次启动：已创建超级管理员 admin，初始密码：%s（请立即登录修改）\n", pw)
+	}
+	return svc, pw, created, nil
+}
+
 // runServer 聚合侧：gRPC 监听 + 可选 Web + 周期维护（Sweep 5s / 每小时按项目
 // 保留清理）。SIGINT/SIGTERM → 停维护协程（等待退出）→ 有界 GracefulStop
 // （drain 在途 RPC）→ FinalizeAll → 有界 Web 停机 → 关库。
@@ -235,6 +259,10 @@ func runServer(cfg config.ServerConfig) error {
 		return err
 	}
 	defer st.Close()
+	adminSvc, _, _, err := setupAdmin(st, cfg.Admin)
+	if err != nil {
+		return err
+	}
 	rt := server.NewRuntime(st, cfg)
 	lis, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -264,6 +292,7 @@ func runServer(cfg config.ServerConfig) error {
 		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
 			Components:   cfg.Topology.Components,
 			Inventories:  rt.InventoryProvider(),
+			Admin:        adminSvc,
 			AIEnabled:    cfg.AIEnabled(),
 			Analyze:      aiq.Enqueue,
 			ServerConfig: cfg,
@@ -399,12 +428,17 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 		return err
 	}
 	defer st.Close()
+	adminSvc, _, _, err := setupAdmin(st, scfg.Admin)
+	if err != nil {
+		return err
+	}
 	rt := server.NewRuntime(st, scfg)
 	// 管理台保存保留天数 → 非阻塞通知维护协程立即按项目清理（规格 §6.3）。
 	retentionNotify := make(chan struct{}, 1)
 	httpSrv := &http.Server{Handler: web.New(st, web.Options{
 		Components:   scfg.Topology.Components,
 		Inventories:  rt.InventoryProvider(),
+		Admin:        adminSvc,
 		ServerConfig: scfg,
 		RetentionChanged: func() {
 			select {
