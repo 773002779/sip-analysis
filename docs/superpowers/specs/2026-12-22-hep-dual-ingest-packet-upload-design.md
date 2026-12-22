@@ -1,7 +1,7 @@
 # M8 设计：HEP 双采集 + agent 包上送 + 服务端统一证据
 
-日期：2026-12-22
-状态：设计已获用户逐节确认（4/4 ok），待评审定稿
+日期：2026-12-22（2026-12-23 增补 Homer 功能评估范围：单通话导出 + RTCP-HEP）
+状态：设计已获用户逐节确认（4/4 ok），范围增补后待评审定稿
 前置：M4-M7 已合并 main（67bd14c）
 
 ## 1. 背景与目标
@@ -35,7 +35,8 @@ HEP 只重发 kamailio 本来就在内存里的信令（几十条/秒，fire-and
 
 ### 1.3 已确认的决策（用户拍板）
 
-- 双采集方式并存；实验室只切 kamailio（其余 5 个 sidecar 不动）；
+- 双采集方式并存；实验室切 kamailio（HEP 信令）**与 rtpengine（RTCP-HEP媒体统计）**，
+  其余 4 个 sidecar（freeswitch/ua-a/ua-b/natsim）不动；对应 agent 停用（6→4）；
 - agent 场景：全量原始包（SIP+RTP）实时上送服务端；
 - agent 允许上送延迟，**本地 2GB 证据环保留**（兜底证据，限流丢弃的包唯一可靠副本）；
 - 防突增：**静态限流 + 丢包计数**（两道闸门，非自适应降级、非仅服务端熔断）；
@@ -74,8 +75,10 @@ HEP 只重发 kamailio 本来就在内存里的信令（几十条/秒，fire-and
   预计 `hep.go`（解析）+ `hepserver.go`（监听/限流/攒批）约 400 行。
 - TLV 消费：时间戳（秒 + 微秒）、四元组、Protocol Type、Capture Agent ID、Capture ID、
   Payload；Correlation ID（X-CID）本期不消费。
-- **只收 SIP**（ProtoType=1）：Payload 复用 `sip.Parse`；其余类型丢弃并计数。
-  rtpengine RTCP-HEP 消费列为后续可选增强。
+- **收两类 ProtoType**：
+  - **SIP（=1）**：Payload 复用 `sip.Parse`，转 SipRecord；
+  - **RTCP（=5）**：见 §3.4，rtpengine 媒体统计接入（2026-12-23 范围增补）；
+  - 其余类型丢弃并计数。
 - UTF-8 清洗点前移修正：`agent.go` 的 toValidUTF8 前提是"wire 生产侧是 agent"；
   HEP 打破该前提，internal/hep 内对 CallID/Method/Raw 等统一 ToValidUTF8。
 
@@ -88,14 +91,43 @@ hep:
   max_msgs_per_sec: 500       # 全局令牌桶限流，超出丢弃并计数
   capture_ids:
     "1": {agent_id: kamailio, project: default, env: default}
+    "2": {agent_id: rtpengine, project: default, env: default}
 ```
 
 - capture-id → 三元组一次性给出归属；生产多租户多 capture-id 共用一个监听口。
-- 未映射/畸形/超限/非 SIP：静默丢 + 指标
-  `siptrace_hep_dgram_total{result=ok|malformed|unknown_cid|non_sip|rate_limited}`，日志限频。
+- 未映射/畸形/超限/不支持类型：静默丢 + 指标
+  `siptrace_hep_dgram_total{result=ok|malformed|unknown_cid|non_sip|rtcp_ok|rate_limited}`，日志限频。
 - 攒批与 agent 同口径（满 100 条或 200ms）转成同形批次进 Runtime.Ingest。
 
-### 3.3 实验室切换（只动 kamailio）
+### 3.4 RTCP-HEP 媒体统计（rtpengine 切换）
+
+**解码与映射**：ProtoType=5 的 Payload 是标准 RTCP 复合包。解析 SR（_sender report_：
+fraction lost、累计丢包数、jitter）与 XR（VoIP metrics block）→ 映射进现有 `StreamDelta`
+（Packets/Lost/MaxJitterMs/AvgJitterMs；XR 的 MOS 不落库——store 无列、避免 schema 膨胀，
+仅计数指标）。RR（receiver report）同样消费。坏包丢弃计数。
+
+**归属（关键：RTCP 无 call_id）**：只有四元组 + SSRC。按 capture-id 映射归属到
+`agent_id=rtpengine`；StreamDelta 走现有 hop 流表幂等累加路径入库。
+
+**防双计（唯一动 runtime 语义的点）**：同一条流（src,dst,sport,dport,ssrc）可能同时有
+agent 包级统计与 RTCP-HEP 统计两个来源。流表累加语义加**来源 last-writer-wins**：
+每个五元组键记录最后写入来源，新增量整体替换该键的累计值而非叠加
+（叠加必双计包数）。切换窗口内旧的 agent 增量被 RTCP 增量覆盖，最终值正确。
+回放/standalone 单一来源路径不受影响（last-writer-wins 退化为普通覆盖）。
+
+**实验室切换（rtpengine）**：
+- rtpengine 的 Homer 出口在**容器启动参数**（siplab compose command 行），不在 cfg：
+  加 `--homer 172.20.0.1:9060 --homer-protocol udp --homer-id 2` 后 recreate；
+- `compose stop siptrace-agent-rtpengine` + `watch-agents.sh` 名单去 rtpengine（6→4）；
+  rtpengine 不发 SIP，其 agent 的信令计数本就近零，停用无损失；
+- compose.lab.yml 注释 `agent-rtpengine`（与 kamailio 同样留回滚痕迹）。
+
+**F1/F6 验收基线改写**（详见 §8）：rtpengine 段媒体证据从"agent 包级"退到
+"RTCP 统计级"——R-MEDIA-01/02（丢包/抖动阈值）与 R-MEDIA-07 由 RTCP 触发；
+R-HOP-02（包级"有流但对端无流"链路定位）改由 **ua-b 侧 agent** 承担观测
+（ua-b 在 b-net 直接收端媒体）。
+
+### 3.3 实验室切换（kamailio HEP + rtpengine RTCP，共 2 个组件）
 
 - VM `/opt/lab/huawu/lab/kamailio/kamailio.cfg` 追加独立 siptrace 块（211 行 cfg 末尾）：
   loadmodule（模块已在镜像内）、`modparam("siptrace","duplicate_uri","sip:172.20.0.1:9060")`、
@@ -103,13 +135,14 @@ hep:
   request/reply 路由各加 `sip_trace("d")`；
   **不碰 F3/F4 的 `#FAULT_F*#` 注入行**（fault.sh 用 sed 解注 + restart/recreate，不冲突）。
   重建 kamailio 镜像生效；回滚 = 删除该 cfg 块重建。
+- rtpengine 切法见 §3.4（compose command 加 --homer 参数 + 停 agent）。
 - 仓库：新增 `deploy/hep/kamailio-siptrace.inc`（cfg 片段，文档附合并说明）；
-  `docker-compose.lab.yml` 注释掉 `agent-kamailio` 服务（留回滚痕迹）；
-  `watch-agents.sh` 的 AGENTS 名单去掉 kamailio（6→5）。
-- verify.sh：指标探测从 6 agent 改 5；新增 HEP 存活探测（发一条合成 HEP3 包看计数）。
-- kamailio 原指标 9103 停止存在（agent 不再跑），文档端口表同步。
+  `docker-compose.lab.yml` 注释掉 `agent-kamailio`、`agent-rtpengine` 两个服务（留回滚痕迹）；
+  `watch-agents.sh` 的 AGENTS 名单去掉 kamailio、rtpengine（6→4）。
+- verify.sh：指标探测从 6 agent 改 4；新增 HEP 存活探测（发一条合成 HEP3 包看计数）。
+- kamailio 9103、rtpengine 9105 指标停止存在（agent 不再跑），文档端口表同步。
 
-**明确不做**：HEP over TCP、HEP 鉴权 TLV、rtpengine RTCP-HEP 消费、payload 压缩。
+**明确不做**：HEP over TCP、HEP 鉴权 TLV、payload 压缩、XR MOS 落库。
 
 ## 4. agent 包上送 + 双闸门限流
 
@@ -167,8 +200,15 @@ select 双路：
 ### 5.2 管理台「证据」页（admin 鉴权内）
 
 - `GET /api/admin/evidence?project&env`：枚举文件系统，列 agent → 2 分片 path/size/mtime；
-- `GET /api/admin/evidence/file?project&env&agent&shard=0|1`：下载 pcap。
+- `GET /api/admin/evidence/file?project&env&agent&shard=0|1`：下载 pcap 分片。
   **只接受结构化键**，路径拼接收敛在单函数并校验归一化前缀，杜绝目录穿越。
+- **单通话 pcap 导出**（Homer「按 Call-ID 导出」对齐，2026-12-23 增补）：
+  `GET /api/admin/evidence/call?project&env&call_id&shard=0|1`（分片参数先收窄实现，
+  分片合并导出列为后续）。实现：按 call_id 查库取首末信令时间窗（±30s 缓冲）与
+  涉及 IP/端口集合（SIP 四元组 + SDP 媒体地址），流式扫分片 pcap，
+  命中时间窗且四元组命中的包重写进响应（pcapgo Writer 直写 HTTP body，不落临时文件）。
+  动态响应头 `Content-Disposition: attachment; filename="<call_id>.pcap"`，
+  call_id 经 URL 转义防头注入。返回的包侧仍标注来源分片，方便翻全量原始分片。
 - retention 清理任务把超出保留期的 pcap 一并删除（轮转是主机制，retention 兜底）。
 
 ### 5.3 指标
@@ -180,46 +220,68 @@ agent 侧 packets ok/rate_limited/queue_full 三计数。
 
 | 位置 | 新增键 | 默认 |
 |---|---|---|
-| server.yaml | hep.enabled / listen_addr / max_msgs_per_sec / capture_ids | enabled:false |
+| server.yaml | hep.enabled / listen_addr / max_msgs_per_sec / capture_ids（kamailio cid=1、rtpengine cid=2） | enabled:false |
 | server.yaml | evidence.dir / ring_bytes / ingest_rate_limit_bytes_sec / max_open_rings | /var/lib/siptrace/pcap、2GB、32MB/s、16 |
 | agents/*.yaml | packets_enabled / packet_batch_bytes / packets_queue_bytes / packets_rate_limit_bytes_sec | true / 1MB / 32MB / 8MB/s |
 
 ## 7. 变更文件
 
-- 新增：`internal/hep/`（hep.go, hepserver.go, hep_test.go）、`deploy/hep/kamailio-siptrace.inc`；
+- 新增：`internal/hep/`（hep.go、hepserver.go、rtcp.go、hep_test.go）、
+  `deploy/hep/kamailio-siptrace.inc`；
 - 修改：`api/ingest.proto` + 重新生成 pb、`internal/server/grpc.go`（packets 落环/限速）、
-  `internal/server/runtime.go`（闭包 evidence 管理）、`internal/config/config.go`（hep/evidence/agent 包字段）、
+  `internal/server/runtime.go`（evidence 管理闭包 + 流表 last-writer-wins 语义）、
+  `internal/rtp/`（流表来源标记）、`internal/config/config.go`（hep/evidence/agent 包字段）、
   `internal/agent/agent.go`（pendingPackets/令牌桶/copy）、`internal/agent/grpc_sink.go`（双队列 quiescing）、
-  `internal/metrics/`、`internal/web/`（证据页路由 + admin 权限内）、
-  `deploy/docker/docker-compose.lab.yml`（注释 agent-kamailio）、`deploy/docker/watch-agents.sh`（名单去 kamailio）、
-  `deploy/docker/config/`（server.yaml + 5 份 agent yaml 增字段）、docs（05 部署、06 拓扑根因、新增 07 HEP 与证据）、verify.sh。
+  `internal/metrics/`、`internal/web/`（证据页路由 + 单通话导出，admin 权限内），
+  `deploy/docker/docker-compose.lab.yml`（注释 agent-kamailio、agent-rtpengine）、
+  `deploy/docker/watch-agents.sh`（名单去 kamailio、rtpengine）、
+  `deploy/docker/config/`（server.yaml + 4 份 agent yaml 增字段）、docs（05 部署、06 拓扑根因、
+  新增 07 HEP 与证据）、verify.sh。
 
 ## 8. 测试与验收
 
-- 单测：HEP3 解码全 TLV/畸形/截断、映射与租户校验、令牌桶边界、包批 copy 语义
-  （改写原缓冲断言批内容不变）、proto round-trip、LRU 关环、目录穿越防护、config 校验。
+- 单测：HEP3 解码全 TLV/畸形/截断、SIP/RTCP 两类 ProtoType 分流、RTCP SR/RR/XR 解析
+  （含坏包）、映射与租户校验、流表 last-writer-wins（同键双源不叠加）、令牌桶边界、
+  包批 copy 语义（改写原缓冲断言批内容不变）、proto round-trip、LRU 关环、
+  目录穿越防护、单通话导出（时间窗过滤 + 头注入转义）、config 校验。
 - 实验室端到端：
-  1. 基线通话经 HEP 反映到列表/详情（hop=kamailio）；
-  2. F1-F7 全量复跑，kamailio 观测点结论与 M4~M7 记录逐条等价
-     （消息/时序/R-HOP-02 组件段等）；
-  3. 6→5 sidecar，watchdog 正常；9103 指标消失；
-  4. 证据页下载含 F1 时段的分片，Wireshark 可读；
-  5. 限流演练：agent 限速调极低 → rate_limited 升起、SIP 结论不受影响、
+  1. 基线通话经 HEP 反映到列表/详情（hop=kamailio 的消息、时序与 M4~M7 agent 观测等价）；
+  2. F1-F7 全量复跑，期望值按 §3.4 改写：
+     - 信令类结论（F2 ACK 缺失/F3 488/F5 503/F7 404）逐条等价——全部来自 kamailio
+       HEP 观测点；
+     - F1/F6（媒体断流/NAT 老化）：R-MEDIA-01/02/07 由 rtpengine RTCP 统计触发；
+       R-HOP-02 链路定位改由 ua-b 侧 agent 包级观测承担；结论段预期
+       「rtpengine→ua-b」不变（流表四元组+拓扑归属未变）；
+  3. 6→4 sidecar，watchdog 正常；9103/9105 指标消失；
+  4. 证据页：下载含 F1 时段分片 Wireshark 可读；单通话导出按钮产出含该通话
+     SIP+RTP 的 pcap，Wireshark 过滤 sip || rtp 后完整可读；
+  5. RTCP-HEP 防双计：切换窗口前后同流包数总量守恒（不叠加）；
+  6. 限流演练：agent 限速调极低 → rate_limited 升起、SIP 结论不受影响、
      本地环仍可取证。
-- 回归：go vet、go test -race ./...；web/dist 不需重建（无新前端依赖）。
+- 回归：go vet、go test -race ./...；web/dist 不需重建（证据页/导出走既有 admin 后端
+  路由模式，无新前端依赖；若详情页加导出按钮则属于最小改动）。
 
 ## 9. 风险与缓解
 
 | 风险 | 缓解 |
 |---|---|
 | siptrace duplicate 放大 kamailio CPU | 实验室流量极小；生产启用前压测；只用 duplicate 不开 DB 模式 |
-| HEP 与 agent 同组件双开双计 | 实验室只切一处；文档明令二选一；server 按 (call_id, ts, src_ip) 去重兜底切换窗口 |
+| HEP 与 agent 同组件双开双计（信令/媒体同理） | 实验室每组件只切一处；文档明令二选一；信令按 (call_id, ts, src_ip) 去重兜底 |
+| RTCP 覆盖 agent 统计丢真值（last-writer-wins 语义） | 单组件二选一是部署纪律；流表带来源标记可观测切换点；单源时退化普通覆盖无行为差异 |
+| RTCP 无 call_id，流归属靠四元组 | 与 agent 侧流表同键空间，拓扑归属按 IP→组件照常工作；NAT 场景以 natsim 段已验证口径不变 |
 | 包上送拖垮生产网络/内存 | 双闸门 + 上界扎死的 32MB 队列 + packets_enabled 一键关 |
 | 服务端磁盘占满（C 盘红线教训） | 2GB/agent 轮转封顶 + max_open_rings + retention 扫 pcap 兜底 + 证据页 size 可视 |
+| 单通话导出扫全分片太慢/太占 IO | 分片 2GB 扫一遍为上界；先按时间窗快速跳过（pcap 包头/ts 顺序性），生产如过慢再加分片索引（backlog） |
 | HEP3 无鉴权 UDP 9060 暴露 | 实验室 172.20/21 内网；生产文档明示防火墙限制；auth TLV 明确不做 |
 | 老 server 收到 packets 字段 | protobuf 未知字段忽略，不报错不落盘；双向兼容成立 |
 
+**Homer 生态功能评估裁决（2026-12-23）**：纳入——单通话 pcap 导出（§5.2）、
+RTCP-HEP（§3.4）；生产增强 backlog——HEP 鉴权 TLV、HEP over TCP/TLS、
+XR MOS 落库、分片合并导出、分片索引；明确不做——LOG/DNS/WebRTC over HEP、
+Homer 自身存储与前端（ClickHouse/homer-app，与现有管线重复）。
+
 ## 10. 验收定义（M8 完成口径）
 
-HEP 与抓包两条采集路并存、同一诊断管线；agent 包级证据全部汇到服务端统一保存且受双闸门
-保护；实验室 kamailio 完成 HEP 切换且 F1-F7 结论等价；证据页可下载可读。
+HEP 与抓包两条采集路并存、同一诊断管线；信令 HEP（kamailio）与媒体 RTCP-HEP
+（rtpengine）实验室落地且 F1-F7 按 §8 改写后逐条通过；agent 包级证据全部汇到服务端
+统一保存且受双闸门保护；证据页可下载分片与单通话 pcap 且可读。
