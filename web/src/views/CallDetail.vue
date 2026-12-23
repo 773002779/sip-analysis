@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { analyzeCall, callDetail } from '../api'
 import CallTopology from '../components/CallTopology.vue'
+import LadderChart from '../components/LadderChart.vue'
 import RawModal from '../components/RawModal.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
 import { deriveTopo } from '../topoModel.js'
@@ -10,9 +11,18 @@ const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
-const sigOpen = ref(true) // 「信令拓扑」展开/收起（标题栏点击切换）
-const mediaOpen = ref(true) // 「媒体路径」展开/收起
+const sigOpen = ref(false) // 「信令拓扑（组件图）」折叠项：ladder 已是主视图，默认收起
+const mediaOpen = ref(false) // 「媒体路径（组件图）」同理
+const ladderOpen = ref(true) // 「信令梯形图」主视图默认展开
+const ladderDensity = ref('full') // ladder 行密度：full（带 Δt）/ compact
 const modalRow = ref(null) // 时序表弹框中的报文行；null 表示关闭
+
+// ladder 点击消息 → 复用时序表的 RawModal 展示原文。
+function pickLadder({ kind, e }) {
+  if (kind !== 'sig') return
+  const row = seq.value.find((m) => m.raw && m.raw === e.raw && m.rel === e.relMs)
+  if (row) modalRow.value = row
+}
 
 async function load() { data.value = await callDetail(props.id) }
 onMounted(load)
@@ -133,10 +143,29 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
       <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
     </div>
 
-    <!-- 拓扑分图：信令与媒体各一张，共用节点布局，上下对齐 -->
+    <!-- 信令梯形图（Homer 风格重做，M8）：组件泳道 + 时间行，信令实线/媒体点线；
+         点击消息弹原文，△t 逐行标注。旧的两张拓扑图降级为折叠项（默认收起）。 -->
+    <div class="card">
+      <h3 class="card-toggle" :aria-expanded="ladderOpen" @click="ladderOpen = !ladderOpen">
+        <span>信令梯形图</span>
+        <span class="toggle-hint">{{ ladderOpen ? '收起 ▾' : '展开 ▸' }}</span>
+      </h3>
+      <div v-if="ladderOpen">
+        <div v-if="seq.length" class="ladder-toolbar">
+          <label><input type="radio" value="full" v-model="ladderDensity" /> 完整</label>
+          <label><input type="radio" value="compact" v-model="ladderDensity" /> 紧凑</label>
+          <span class="meta">实线=信令 · 虚线=媒体 · 点击消息看原文</span>
+        </div>
+        <LadderChart v-if="seq.length" :topo="data.topology" :msgs="data.msgs || []"
+          :streams="data.streams || []" :compact="ladderDensity === 'compact'" @pick="pickLadder" />
+        <p v-else class="empty">无信令观测</p>
+      </div>
+    </div>
+
+    <!-- 拓扑分图（旧视图，降级保留）：信令与媒体各一张，共用节点布局 -->
     <div class="card">
       <h3 class="card-toggle" :aria-expanded="sigOpen" @click="sigOpen = !sigOpen">
-        <span>信令拓扑</span>
+        <span>信令拓扑（组件图）</span>
         <span class="toggle-hint">{{ sigOpen ? '收起 ▾' : '展开 ▸' }}</span>
       </h3>
       <div v-if="sigOpen">
@@ -148,7 +177,7 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
 
     <div class="card">
       <h3 class="card-toggle" :aria-expanded="mediaOpen" @click="mediaOpen = !mediaOpen">
-        <span>媒体路径</span>
+        <span>媒体路径（组件图）</span>
         <span class="toggle-hint">{{ mediaOpen ? '收起 ▾' : '展开 ▸' }}</span>
       </h3>
       <div v-if="mediaOpen">
