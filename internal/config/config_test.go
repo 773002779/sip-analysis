@@ -469,3 +469,86 @@ func TestDeployAgentConfigsValid(t *testing.T) {
 		})
 	}
 }
+
+// ---- M8：agent 包上送 / hep / evidence 配置 ----
+
+func TestAgentPacketDefaultsAndDisable(t *testing.T) {
+	cfg, err := LoadAgent(writeTemp(t, "agent_id: kam1\nserver_addr: s:1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ArePacketsEnabled() {
+		t.Fatal("packets_enabled 缺省应为 true")
+	}
+	if cfg.PacketBatchBytes != 1<<20 || cfg.PacketsQueueBytes != 32<<20 || cfg.PacketsRateLimitByteSec != 8<<20 {
+		t.Fatalf("包上送默认值=%+v", cfg)
+	}
+	cfg, err = LoadStandalone(writeTemp(t, "agent_id: local\npackets_enabled: false\npacket_batch_bytes: 262144\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ArePacketsEnabled() {
+		t.Fatal("packets_enabled: false 应生效")
+	}
+	if cfg.PacketBatchBytes != 262144 {
+		t.Fatalf("packet_batch_bytes 覆盖失败：%d", cfg.PacketBatchBytes)
+	}
+}
+
+func TestAgentPacketNegativeRejected(t *testing.T) {
+	if _, err := LoadAgent(writeTemp(t, "agent_id: a\nserver_addr: s:1\npacket_batch_bytes: -1\n")); err == nil {
+		t.Fatal("负数 packet_batch_bytes 应报错")
+	}
+}
+
+func TestHEPConfigDefaultsAndValidation(t *testing.T) {
+	// 未启用：零配置合法，且不填默认监听地址。
+	cfg, err := LoadServer(writeTemp(t, "db: d.db\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HEP.Enabled {
+		t.Fatal("hep 默认应关闭")
+	}
+	// 启用：默认地址 + 限速默认值；capture-id 映射保留。
+	enabled := `db: d.db
+hep:
+  enabled: true
+  capture_ids:
+    "1": {agent_id: kamailio, project: default, env: default}
+`
+	cfg, err = LoadServer(writeTemp(t, enabled))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HEP.ListenAddr != ":9060" || cfg.HEP.MaxMsgsPerSec != 500 {
+		t.Fatalf("hep 默认值=%+v", cfg.HEP)
+	}
+	m, ok := cfg.HEP.CaptureIDs["1"]
+	if !ok || m.AgentID != "kamailio" || m.Project != "default" || m.Env != "default" {
+		t.Fatalf("capture-id 映射=%+v", cfg.HEP.CaptureIDs)
+	}
+	// 启用但无 capture_ids：拒绝。
+	if _, err := LoadServer(writeTemp(t, "db: d.db\nhep:\n  enabled: true\n")); err == nil {
+		t.Fatal("hep.enabled 无 capture_ids 应报错")
+	}
+	// capture-id 三元组非法：拒绝。
+	bad := "db: d.db\nhep:\n  enabled: true\n  capture_ids:\n    \"1\": {agent_id: \"\", project: default, env: default}\n"
+	if _, err := LoadServer(writeTemp(t, bad)); err == nil {
+		t.Fatal("capture-id 空 agent_id 应报错")
+	}
+}
+
+func TestEvidenceConfigDefaults(t *testing.T) {
+	cfg, err := LoadServer(writeTemp(t, "db: d.db\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Evidence.RingBytes != 2<<30 || cfg.Evidence.IngestRateLimitByteSec != 32<<20 ||
+		cfg.Evidence.MaxOpenRings != 16 || cfg.Evidence.Dir == "" {
+		t.Fatalf("evidence 默认值=%+v", cfg.Evidence)
+	}
+	if _, err := LoadServer(writeTemp(t, "db: d.db\nevidence:\n  ring_bytes: -5\n")); err == nil {
+		t.Fatal("负数 ring_bytes 应报错")
+	}
+}

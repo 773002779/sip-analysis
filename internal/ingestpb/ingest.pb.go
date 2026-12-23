@@ -30,6 +30,7 @@ type Batch struct {
 	Streams       []*StreamDelta         `protobuf:"bytes,5,rep,name=streams,proto3" json:"streams,omitempty"`
 	Project       string                 `protobuf:"bytes,6,opt,name=project,proto3" json:"project,omitempty"` // 项目（租户）
 	Env           string                 `protobuf:"bytes,7,opt,name=env,proto3" json:"env,omitempty"`         // 环境（一套集群）
+	Packets       []*PacketRecord        `protobuf:"bytes,8,rep,name=packets,proto3" json:"packets,omitempty"` // 原始包上送（M8）：server 侧统一落证据环
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -113,6 +114,75 @@ func (x *Batch) GetEnv() string {
 	return ""
 }
 
+func (x *Batch) GetPackets() []*PacketRecord {
+	if x != nil {
+		return x.Packets
+	}
+	return nil
+}
+
+// PacketRecord 是一个原始以太网帧：agent 抓到即 copy，与本地证据环同源。
+// 上送尽力而为：agent 出口与 server 入口各有一道令牌桶限流，丢包以本地环兜底。
+type PacketRecord struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TsUs          int64                  `protobuf:"varint,1,opt,name=ts_us,json=tsUs,proto3" json:"ts_us,omitempty"`          // 抓包时间 unix 微秒
+	OrigLen       uint32                 `protobuf:"varint,2,opt,name=orig_len,json=origLen,proto3" json:"orig_len,omitempty"` // 原始帧长（pcap incl_len 语义）
+	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`                       // 完整帧字节（含以太网头）
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PacketRecord) Reset() {
+	*x = PacketRecord{}
+	mi := &file_ingest_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PacketRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PacketRecord) ProtoMessage() {}
+
+func (x *PacketRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_ingest_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PacketRecord.ProtoReflect.Descriptor instead.
+func (*PacketRecord) Descriptor() ([]byte, []int) {
+	return file_ingest_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *PacketRecord) GetTsUs() int64 {
+	if x != nil {
+		return x.TsUs
+	}
+	return 0
+}
+
+func (x *PacketRecord) GetOrigLen() uint32 {
+	if x != nil {
+		return x.OrigLen
+	}
+	return 0
+}
+
+func (x *PacketRecord) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 type SipRecord struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CallId        string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
@@ -130,7 +200,7 @@ type SipRecord struct {
 
 func (x *SipRecord) Reset() {
 	*x = SipRecord{}
-	mi := &file_ingest_proto_msgTypes[1]
+	mi := &file_ingest_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -142,7 +212,7 @@ func (x *SipRecord) String() string {
 func (*SipRecord) ProtoMessage() {}
 
 func (x *SipRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ingest_proto_msgTypes[1]
+	mi := &file_ingest_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -155,7 +225,7 @@ func (x *SipRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SipRecord.ProtoReflect.Descriptor instead.
 func (*SipRecord) Descriptor() ([]byte, []int) {
-	return file_ingest_proto_rawDescGZIP(), []int{1}
+	return file_ingest_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *SipRecord) GetCallId() string {
@@ -241,7 +311,7 @@ type StreamDelta struct {
 
 func (x *StreamDelta) Reset() {
 	*x = StreamDelta{}
-	mi := &file_ingest_proto_msgTypes[2]
+	mi := &file_ingest_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -253,7 +323,7 @@ func (x *StreamDelta) String() string {
 func (*StreamDelta) ProtoMessage() {}
 
 func (x *StreamDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_ingest_proto_msgTypes[2]
+	mi := &file_ingest_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -266,7 +336,7 @@ func (x *StreamDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamDelta.ProtoReflect.Descriptor instead.
 func (*StreamDelta) Descriptor() ([]byte, []int) {
-	return file_ingest_proto_rawDescGZIP(), []int{2}
+	return file_ingest_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *StreamDelta) GetSrcIp() string {
@@ -362,7 +432,7 @@ type Ack struct {
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_ingest_proto_msgTypes[3]
+	mi := &file_ingest_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -374,7 +444,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_ingest_proto_msgTypes[3]
+	mi := &file_ingest_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -387,7 +457,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_ingest_proto_rawDescGZIP(), []int{3}
+	return file_ingest_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Ack) GetAccepted() int64 {
@@ -401,7 +471,7 @@ var File_ingest_proto protoreflect.FileDescriptor
 
 const file_ingest_proto_rawDesc = "" +
 	"\n" +
-	"\fingest.proto\x12\x12siptrace.ingest.v1\"\xec\x01\n" +
+	"\fingest.proto\x12\x12siptrace.ingest.v1\"\xa8\x02\n" +
 	"\x05Batch\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x1c\n" +
@@ -410,7 +480,12 @@ const file_ingest_proto_rawDesc = "" +
 	"\x03sip\x18\x04 \x03(\v2\x1d.siptrace.ingest.v1.SipRecordR\x03sip\x129\n" +
 	"\astreams\x18\x05 \x03(\v2\x1f.siptrace.ingest.v1.StreamDeltaR\astreams\x12\x18\n" +
 	"\aproject\x18\x06 \x01(\tR\aproject\x12\x10\n" +
-	"\x03env\x18\a \x01(\tR\x03env\"\xe3\x01\n" +
+	"\x03env\x18\a \x01(\tR\x03env\x12:\n" +
+	"\apackets\x18\b \x03(\v2 .siptrace.ingest.v1.PacketRecordR\apackets\"R\n" +
+	"\fPacketRecord\x12\x13\n" +
+	"\x05ts_us\x18\x01 \x01(\x03R\x04tsUs\x12\x19\n" +
+	"\borig_len\x18\x02 \x01(\rR\aorigLen\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\xe3\x01\n" +
 	"\tSipRecord\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x13\n" +
 	"\x05ts_ms\x18\x02 \x01(\x03R\x04tsMs\x12\x16\n" +
@@ -454,23 +529,25 @@ func file_ingest_proto_rawDescGZIP() []byte {
 	return file_ingest_proto_rawDescData
 }
 
-var file_ingest_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_ingest_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_ingest_proto_goTypes = []any{
-	(*Batch)(nil),       // 0: siptrace.ingest.v1.Batch
-	(*SipRecord)(nil),   // 1: siptrace.ingest.v1.SipRecord
-	(*StreamDelta)(nil), // 2: siptrace.ingest.v1.StreamDelta
-	(*Ack)(nil),         // 3: siptrace.ingest.v1.Ack
+	(*Batch)(nil),        // 0: siptrace.ingest.v1.Batch
+	(*PacketRecord)(nil), // 1: siptrace.ingest.v1.PacketRecord
+	(*SipRecord)(nil),    // 2: siptrace.ingest.v1.SipRecord
+	(*StreamDelta)(nil),  // 3: siptrace.ingest.v1.StreamDelta
+	(*Ack)(nil),          // 4: siptrace.ingest.v1.Ack
 }
 var file_ingest_proto_depIdxs = []int32{
-	1, // 0: siptrace.ingest.v1.Batch.sip:type_name -> siptrace.ingest.v1.SipRecord
-	2, // 1: siptrace.ingest.v1.Batch.streams:type_name -> siptrace.ingest.v1.StreamDelta
-	0, // 2: siptrace.ingest.v1.Ingest.Send:input_type -> siptrace.ingest.v1.Batch
-	3, // 3: siptrace.ingest.v1.Ingest.Send:output_type -> siptrace.ingest.v1.Ack
-	3, // [3:4] is the sub-list for method output_type
-	2, // [2:3] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2, // 0: siptrace.ingest.v1.Batch.sip:type_name -> siptrace.ingest.v1.SipRecord
+	3, // 1: siptrace.ingest.v1.Batch.streams:type_name -> siptrace.ingest.v1.StreamDelta
+	1, // 2: siptrace.ingest.v1.Batch.packets:type_name -> siptrace.ingest.v1.PacketRecord
+	0, // 3: siptrace.ingest.v1.Ingest.Send:input_type -> siptrace.ingest.v1.Batch
+	4, // 4: siptrace.ingest.v1.Ingest.Send:output_type -> siptrace.ingest.v1.Ack
+	4, // [4:5] is the sub-list for method output_type
+	3, // [3:4] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_ingest_proto_init() }
@@ -484,7 +561,7 @@ func file_ingest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ingest_proto_rawDesc), len(file_ingest_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

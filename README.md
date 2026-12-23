@@ -15,6 +15,11 @@ RTP/RTCP 媒体统计 → 规则诊断 → Web 上屏。面向 kamailio / FreeSW
 另有回放入口 `siptrace replay -pcap <文件>`：沿用 M2 单机流水线，是规则与入库的回归锚
 （replay/legacy 行的 hop 为空字符串 `""`，详情 API 的 `hops` 对这类行为 `[]`）。
 
+M8 起采集支持双路并行：原生 HEP 的组件（kamailio 信令 / rtpengine RTCP）直接
+外发 server 的 HEP3 入口（`internal/hep`，UDP 9060），不部署 agent；必须抓包的
+组件保留 agent，并把原始包实时上送服务端统一证据（双闸门限流，本地环兜底）。
+单组件二选一防双计，详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)。
+
 ## 集群拓扑
 
 ```
@@ -116,6 +121,10 @@ server 先停维护协程、优雅停止 gRPC（drain 在途 RPC），再 `Final
 | `batch_ms` | `200` | 信令攒批上报周期（毫秒） |
 | `queue_size` | `4096` | 上报有界队列长度；满则丢批并计数，不阻塞抓包 |
 | `stream_interval_sec` | `5` | RTP 流增量上报周期（秒） |
+| `packets_enabled` | `true` | M8 原始包上送开关（false 零开销） |
+| `packet_batch_bytes` | `1048576` | 单包批字节阈值 |
+| `packets_queue_bytes` | `33554432` | 包队列字节上界（满即丢批计数） |
+| `packets_rate_limit_bytes_sec` | `8388608` | agent 出口令牌桶（第一道闸门） |
 
 ### server
 
@@ -134,6 +143,18 @@ server 另有两个 M4 结构段（详见 [docs/06](docs/06-siptrace-topology-ro
 `topology.components[]`（组件清单，`name/role/ips`；role ∈ endpoint|sip-proxy|b2bua|media-relay|nat|other）
 ——把观测 IP/hop 归属到组件，产出拓扑图与组件段结论；role 参与 R-HOP-02 媒体
 比较门控与 R-NAT-01 中继白名单。未登记 IP 以 IP 为节点（role=unknown）。
+
+M8 新增两段（详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)）：
+
+`hep.*`：HEP3 采集入口（`enabled/listen_addr :9060/max_msgs_per_sec 500/
+capture_ids`——capture-id → `{agent_id, project, env}` 归属映射）。kamailio
+信令（ProtoType=1）与 rtpengine RTCP 统计（ProtoType=5）共用入口；RTCP 与
+agent 统计的防双计由流表 last-writer-wins 语义保证。缺省关闭。
+
+`evidence.*`：服务端统一证据（`dir/ring_bytes 2GB/ingest_rate_limit_bytes_sec
+32MB/s/max_open_rings 16`）。配置了 `dir` 才落盘 agent 上送的原始包
+（`<dir>/<project>/<env>/<agent>/ring-{0,1}.pcap`），管理台「证据」枚举/
+下载分片、按 Call-ID 导出单通话 pcap。缺省不配置 = 不落盘、包字段被忽略。
 
 | `ai.*` 键 | 默认 | 说明 |
 |---|---|---|
@@ -225,6 +246,10 @@ Vue 3 前端内嵌在二进制中，`web/dist` 与源码同步由 CI 校验。
 | `siptrace_agent_batches_total` | counter | agent 已入队批次总数 |
 | `siptrace_agent_dropped_batches_total` | counter | agent 队列满丢弃批次总数 |
 | `siptrace_agent_send_errors_total` | counter | agent 上报失败（重试耗尽）总数 |
+| `siptrace_hep_dgram_total{result}` | counter | HEP3 报文处理结果（ok/malformed/unknown_cid/non_sip/rtcp_ok/rtcp_bad/rate_limited） |
+| `siptrace_agent_packets_total{result}` | counter | agent 包上送结果（ok/rate_limited/queue_full） |
+| `siptrace_evidence_written_bytes_total{project,env,agent}` | counter | 服务端证据环写入字节累计 |
+| `siptrace_evidence_rate_limited_total{agent}` | counter | server 收包限流丢弃字节 |
 
 ## 规则与诊断（19 条）
 
@@ -423,4 +448,11 @@ grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u 
   分析（因果链/故障段/下一步）、OpenAI 兼容 AI 深度诊断（覆盖度评估触发，本地
   mock 验证链路）、知识库 + 人工反馈闭环 + 自定义规则（`custom_rules` 运行时
   加载）。详见 [docs/06](docs/06-siptrace-topology-rootcause-ai.md)。
-- 后续：server 话务指标聚合与拓扑页、性能压测与样本库回归、真实 LLM 端点接入。
+- M7（完成）：多项目/环境租户、管理台九标签、运行时参数热生效、版本化诊断
+  Skill、公开页收敛。详见 [docs/07](docs/07-siptrace-multi-tenant-admin-skill.md)。
+- M8（代码完成，实验室落地待跑）：server HEP3 双采集入口（kamailio 信令 +
+  rtpengine RTCP，流表 last-writer-wins 防双计）、agent 原始包上送（双闸门
+  限流 + 独立包通道）、服务端统一证据（分片落盘 + 管理台证据页 + 单通话
+  pcap 导出）。详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)。
+- 后续：server 话务指标聚合与拓扑页、性能压测与样本库回归、真实 LLM 端点接入、
+  M8 实验室 F1–F7 复跑与证据页验收。

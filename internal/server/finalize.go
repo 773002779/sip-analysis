@@ -6,6 +6,7 @@ import (
 	"log"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"siptrace/internal/analysis"
@@ -356,12 +357,26 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView) error {
 	have := map[string]bool{}
 	var legs []media.LegRow
+	var winLo, winHi time.Time // 本通话的活跃时间窗，pending 判定用
 	for _, v := range views {
 		have[v.hop] = true
 		legs = append(legs, v.ruleLegs...)
+		if v.call != nil && !v.call.StartedAt.IsZero() {
+			winLo = v.call.StartedAt
+			if !v.call.EndedAt.IsZero() {
+				winHi = v.call.EndedAt
+			}
+		}
 	}
 	if len(legs) == 0 {
 		return nil
+	}
+	// 中继流“待到齐”窗口：通话开始前 B2BUA 窗口到收尾后 2 分钟（覆盖 RTCP
+	// 上报周期 + flush 延迟 + 收尾竞态）。
+	pendingWindowLo := winLo.UnixMilli() - r.cfg.B2BUAWindowMs - 5000
+	pendingWindowHi := winHi.UnixMilli() + 120_000
+	if pendingWindowHi < pendingWindowLo {
+		pendingWindowHi = pendingWindowLo + 60_000
 	}
 	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil {
@@ -380,12 +395,31 @@ func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView)
 		if err != nil {
 			return err
 		}
-		var rows []store.StreamRow
+		rows := []store.StreamRow{}
+		relayPending := false
 		for _, s := range stats {
-			if s.Packets <= 0 || !touchesLegs(s, legs) {
+			if s.Packets <= 0 {
 				continue
 			}
-			rows = append(rows, toStreamRow(callID, a.AgentID, s))
+			if touchesLegs(s, legs) || touchesLegsRelaxed(s, legs) {
+				rows = append(rows, toStreamRow(callID, a.AgentID, s))
+			}
+		}
+		// RTCP 上报周期（rtpengine 数秒一报，最后一包常在 BYE 之后才到）+
+		// 攒批 flush 与 idle 收尾存在秒级竞态：matched=0 且该 hop 近期活跃
+		// （last_ts 在通话窗内或更晚）时，按固定延迟重试一次收尾——幂等。
+		maxLast := int64(0)
+		for _, s := range stats {
+			if s.LastTs > maxLast {
+				maxLast = s.LastTs
+			}
+		}
+		if len(rows) == 0 && maxLast >= pendingWindowLo {
+			relayPending = true
+		}
+		log.Printf("relay view: call=%s hop=%s stats=%d matched=%d pending=%v", callID, a.AgentID, len(stats), len(rows), relayPending)
+		if relayPending {
+			r.markDirtyAt(callID, time.Now().Add(relayRetryDelay))
 		}
 		if len(rows) > 0 {
 			views = append(views, hopView{hop: a.AgentID, dbStreams: rows})
@@ -400,6 +434,59 @@ func touchesLegs(s rtp.StreamStats, legs []media.LegRow) bool {
 	for _, l := range legs {
 		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
 			if ep != "" && (src == ep || dst == ep) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// touchesLegsRelaxed 是中继 hop 的宽容匹配：IP 相等且端口差 ≤2（rtpengine
+// RTCP 报告端口的奇偶错位）。只用于 appendRelayViews 的展示行，不参与规则。
+func touchesLegsRelaxed(s rtp.StreamStats, legs []media.LegRow) bool {
+	for _, l := range legs {
+		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
+			host, portStr, ok := strings.Cut(ep, ":")
+			if !ok || host != s.SrcIP && host != s.DstIP {
+				continue
+			}
+			port, perr := strconv.Atoi(portStr)
+			if perr != nil {
+				continue
+			}
+			if abs(s.SrcPort-port) <= 2 || abs(s.DstPort-port) <= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+// relayRetryDelay 是中继流（RTCP-HEP）与收尾竞态的重试间隔：把通话重新标记
+// 脏，延迟后 Sweep 重跑收尾（ReplaceStreams/ReplaceLegs/规则全部幂等）。
+const relayRetryDelay = 20 * time.Second
+
+// markDirtyAt 把通话重新放入脏表（延迟重试收尾用）。now 即“最早可重收尾
+// 时刻”——Sweep 只对空闲超过 idle_timeout 的通话收尾，这里把 lastActive
+// 推到未来时刻实现延迟。
+func (r *Runtime) markDirtyAt(callID string, at time.Time) {
+	r.mu.Lock()
+	r.lastActive[callID] = at
+	r.mu.Unlock()
+}
+
+// sameHost 判断 IP 是否与任一腿端点的主机部分相同（中继流窗口判定用）。
+func sameHost(ip string, legs []media.LegRow) bool {
+	for _, l := range legs {
+		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
+			if host, _, ok := strings.Cut(ep, ":"); ok && host == ip {
 				return true
 			}
 		}

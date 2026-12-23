@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/gopacket"
+
 	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
 	"siptrace/internal/store"
@@ -20,6 +22,8 @@ func NewGRPC(rt *Runtime) ingestpb.IngestServer { return &grpcService{rt: rt} }
 
 // Send 校验 agent_id/project/env、按需登记 agent 主机名，并把批次转换为
 // store 行后交给 Runtime.Ingest（同步写 SQLite；M3 规模下可接受）。
+// M8：Batch.packets 在 SIP/流落库之外写入服务端证据环（未配置 evidence 段
+// 时忽略）；包的上送尽力而为，限流丢弃不影响本批信令与流统计的 Ack。
 func (g *grpcService) Send(ctx context.Context, b *ingestpb.Batch) (*ingestpb.Ack, error) {
 	if err := config.ValidateAgentID(b.GetAgentId()); err != nil {
 		return nil, err
@@ -38,8 +42,19 @@ func (g *grpcService) Send(ctx context.Context, b *ingestpb.Batch) (*ingestpb.Ac
 	if err := g.rt.Ingest(b.GetAgentId(), b.GetProject(), b.GetEnv(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now()); err != nil {
 		return nil, err
 	}
+	// 包落服务端证据环：每 agent 一对分片轮转，写入失败/限流不影响 Ack
+	//（包上送尽力而为，本地环是唯一可靠副本）。
+	if ev := g.rt.Evidence(); ev != nil && len(b.GetPackets()) > 0 {
+		now := time.Now()
+		for _, p := range b.GetPackets() {
+			ts := time.UnixMicro(p.GetTsUs())
+			ev.WritePacket(b.GetProject(), b.GetEnv(), b.GetAgentId(),
+				gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(p.GetData()), Length: int(p.GetOrigLen())},
+				p.GetData(), now)
+		}
+	}
 	// 与 proto 注释一致：按收到的记录数计（去重/畸形行丢弃不影响计数）。
-	return &ingestpb.Ack{Accepted: int64(len(b.GetSip()) + len(b.GetStreams()))}, nil
+	return &ingestpb.Ack{Accepted: int64(len(b.GetSip()) + len(b.GetStreams()) + len(b.GetPackets()))}, nil
 }
 
 // sipRecordsToRows 把 pb 信令记录转换为 store 行。Hop 不在此填写，

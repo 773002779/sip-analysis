@@ -17,6 +17,15 @@ message Batch {
   repeated StreamDelta streams = 5;
   string project = 6;    // 项目（租户）
   string env = 7;        // 环境（一套集群）
+  repeated PacketRecord packets = 8;  // 原始包上送（M8）：server 侧统一落证据环
+}
+
+// PacketRecord 是一个原始以太网帧：agent 抓到即 copy，与本地证据环同源。
+// 上送尽力而为：agent 出口与 server 入口各有一道令牌桶限流，丢包以本地环兜底。
+message PacketRecord {
+  int64 ts_us = 1;     // 抓包时间 unix 微秒
+  uint32 orig_len = 2; // 原始帧长（pcap incl_len 语义）
+  bytes data = 3;      // 完整帧字节（含以太网头）
 }
 
 message SipRecord {

@@ -31,6 +31,7 @@ import (
 	"siptrace/internal/capture"
 	"siptrace/internal/config"
 	"siptrace/internal/dialog"
+	"siptrace/internal/hep"
 	"siptrace/internal/ingestpb"
 	"siptrace/internal/pcapring"
 	"siptrace/internal/pipeline"
@@ -293,12 +294,24 @@ func runServer(cfg config.ServerConfig) error {
 	rt.SetAIQueue(aiq)
 	go aiq.Run(ctx)
 
+	// M8 HEP3 采集入口：启用时监听 UDP（capture-id → 租户映射），
+	// SIP/RTCP 转同形批次进 Runtime.Ingest（流增量带 hep 来源标记）。
+	var hepSrv *hep.Server
+	if cfg.HEP.Enabled {
+		hepSrv = hep.NewServer(cfg.HEP, rt.IngestHEP)
+		if err := hepSrv.Start(ctx); err != nil {
+			return fmt.Errorf("启动 HEP 入口失败: %w", err)
+		}
+		fmt.Printf("HEP 入口：UDP %s（capture-id %d 个，限速 %d/s）\n",
+			cfg.HEP.ListenAddr, len(cfg.HEP.CaptureIDs), cfg.HEP.MaxMsgsPerSec)
+	}
+
 	// 管理台保存保留天数 → 非阻塞通知维护协程立即按项目清理（规格 §6.3）。
 	retentionNotify := make(chan struct{}, 1)
 
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
-		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, web.Options{
+		opts := web.Options{
 			Components:     cfg.Topology.Components,
 			Inventories:    rt.InventoryProvider(),
 			Admin:          adminSvc,
@@ -314,7 +327,12 @@ func runServer(cfg config.ServerConfig) error {
 				default:
 				}
 			},
-		})}
+		}
+		// M8 证据页：配置了 evidence.dir 才注入（管理台枚举/下载/单通话导出）。
+		if ev := rt.Evidence(); ev != nil {
+			opts.Evidence = &web.EvidenceSource{Manager: ev}
+		}
+		httpSrv = &http.Server{Addr: cfg.WebAddr, Handler: web.New(st, opts)}
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Printf("Web 服务退出: %v", err)
@@ -334,7 +352,11 @@ func runServer(cfg config.ServerConfig) error {
 	<-ctx.Done()
 	stopMaint()
 	stopGRPC(gs)
+	if hepSrv != nil {
+		hepSrv.Wait() // ctx 已取消：冲残留批后退出
+	}
 	ferr := rt.FinalizeAll(time.Now())
+	rt.CloseEvidence() // 关闭全部证据环（Windows 下打开的句柄会阻止轮转清理）
 	shutdownHTTP(httpSrv, "Web")
 	return ferr
 }
@@ -535,6 +557,12 @@ func runMaintenance(ctx context.Context, rt *server.Runtime, st *store.Store, sc
 		}
 		if err := st.DeleteExpiredSessions(time.Now().UnixMilli()); err != nil {
 			log.Printf("清理过期会话失败: %v", err)
+		}
+		// M8 证据目录兜底：轮转是 pcap 的主保留机制，这里只清空壳目录。
+		if ev := rt.Evidence(); ev != nil {
+			if n := ev.PurgeEmptyAgents(); n > 0 {
+				log.Printf("证据目录清理：移除 %d 个空 agent 目录", n)
+			}
 		}
 	}
 	purge() // 启动即清理一次，与 ticker 行为一致

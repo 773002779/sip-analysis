@@ -135,6 +135,13 @@ var migrateM6 = []string{
 	`ALTER TABLE signaling_msgs ADD COLUMN dst_port INTEGER`,
 }
 
+// migrateM8 是流来源标记列（幂等）：rtp_hop_streams.src 标记该行统计来源
+// （StreamSrcAgent / StreamSrcHEP），last-writer-wins 聚合语义按它判定；
+// 旧行为空，读侧 COALESCE(src,'') 兜底归 agent。
+var migrateM8 = []string{
+	`ALTER TABLE rtp_hop_streams ADD COLUMN src TEXT NOT NULL DEFAULT ''`,
+}
+
 const schemaM4SQL = `
 CREATE TABLE IF NOT EXISTS ai_jobs (
     call_id    TEXT PRIMARY KEY,

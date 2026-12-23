@@ -66,7 +66,16 @@ type AgentConfig struct {
 	BatchMs           int    `yaml:"batch_ms"`
 	QueueSize         int    `yaml:"queue_size"`
 	StreamIntervalSec int    `yaml:"stream_interval_sec"`
+
+	// M8 原始包上送：包批与 SIP/流批分队列（内存上界扎死），双闸门限流。
+	PacketsEnabled          *bool  `yaml:"packets_enabled"`           // 默认 true；false 时零开销
+	PacketBatchBytes        int64  `yaml:"packet_batch_bytes"`        // 单包批字节阈值，默认 1MB
+	PacketsQueueBytes       int64  `yaml:"packets_queue_bytes"`       // 包队列字节上界，默认 32MB
+	PacketsRateLimitByteSec int64  `yaml:"packets_rate_limit_bytes_sec"` // agent 出口令牌桶，默认 8MB/s
 }
+
+// PacketsEnabled 默认开启：包上送是 M8 的主路径，配置缺省即生效。
+func (c AgentConfig) ArePacketsEnabled() bool { return c.PacketsEnabled == nil || *c.PacketsEnabled }
 
 // Component 是拓扑清单里的一个组件（kamailio/FS/rtpengine/终端/…）。
 // Name 与 agent_id/hop 同名时，诊断结论可以直接落到该组件上。
@@ -124,6 +133,37 @@ type AdminConfig struct {
 
 const defaultSessionHours = 12
 
+// HEPConfig 是 server 的 HEP3 采集入口配置（M8）：UDP 监听 + capture-id 租户映射。
+// Enabled 为 false（默认）时整个入口不启动。
+type HEPConfig struct {
+	Enabled       bool                     `yaml:"enabled"`
+	ListenAddr    string                   `yaml:"listen_addr"`    // UDP 地址，默认 :9060
+	MaxMsgsPerSec int                      `yaml:"max_msgs_per_sec"` // 全局令牌桶；≤0 用默认
+	CaptureIDs    map[string]HEPCaptureID  `yaml:"capture_ids"`
+}
+
+// HEPCaptureID 是一个 capture-id 的归属三元组：上报者身份（agent_id，即 hop）
+// 与租户。kamailio HEP 信令与 rtpengine RTCP 统计各占一个 id，单组件二选一防双计。
+type HEPCaptureID struct {
+	AgentID string `yaml:"agent_id"`
+	Project string `yaml:"project"`
+	Env     string `yaml:"env"`
+}
+
+const (
+	defaultHEPAddr       = ":9060"
+	defaultHEPMsgsPerSec = 500
+)
+
+// EvidenceConfig 是 server 侧统一证据配置（M8）：agent 上送的原始包落
+// <dir>/<project>/<env>/<agent>/ring-{0,1}.pcap。零值（未配置段）= 不落盘。
+type EvidenceConfig struct {
+	Dir                    string `yaml:"dir"`                        // 默认 /var/lib/siptrace/pcap
+	RingBytes              int64  `yaml:"ring_bytes"`                 // 每环封顶，默认 2GB
+	IngestRateLimitByteSec int64  `yaml:"ingest_rate_limit_bytes_sec"` // 每 agent 收包令牌桶，默认 32MB/s
+	MaxOpenRings           int    `yaml:"max_open_rings"`             // 活跃环 fd 上限（LRU 关闭），默认 16
+}
+
 // ServerConfig 是 server 角色配置。
 type ServerConfig struct {
 	ListenAddr     string         `yaml:"listen_addr"`
@@ -136,6 +176,8 @@ type ServerConfig struct {
 	Topology       TopologyConfig `yaml:"topology"`
 	AI             AIConfig       `yaml:"ai"`
 	Admin          AdminConfig    `yaml:"admin"`
+	HEP            HEPConfig      `yaml:"hep"`
+	Evidence       EvidenceConfig `yaml:"evidence"`
 }
 
 // AIEnabled 返回 AI 根因分析是否启用：未配置时默认关闭。
@@ -207,6 +249,10 @@ func validateAgentValues(c AgentConfig) error {
 	if c.BatchMs <= 0 || c.QueueSize <= 0 || c.StreamIntervalSec <= 0 || c.RingBytes <= 0 {
 		return fmt.Errorf("取值非法：batch_ms/queue_size/stream_interval_sec/ring_bytes 必须为正数")
 	}
+	// M8 包上送字段：显式配置了才校验（默认值由 setAgentDefaults 填充为正数）。
+	if c.PacketBatchBytes < 0 || c.PacketsQueueBytes < 0 || c.PacketsRateLimitByteSec < 0 {
+		return fmt.Errorf("取值非法：packet_batch_bytes/packets_queue_bytes/packets_rate_limit_bytes_sec 不能为负数")
+	}
 	return nil
 }
 
@@ -235,7 +281,54 @@ func LoadServer(path string) (ServerConfig, error) {
 	if err := validateAdmin(c.Admin); err != nil {
 		return c, err
 	}
+	if err := validateHEP(c.HEP); err != nil {
+		return c, err
+	}
+	if err := validateEvidence(c.Evidence); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// validateHEP 校验 HEP 入口配置：启用时监听地址与 capture-id 映射必须齐备，
+// 每个 capture-id 的三元组走与 agent_id/project/env 相同的校验。
+func validateHEP(h HEPConfig) error {
+	if !h.Enabled {
+		return nil
+	}
+	if h.ListenAddr == "" {
+		return errors.New("hep.enabled 时 hep.listen_addr 不能为空")
+	}
+	if h.MaxMsgsPerSec < 0 {
+		return errors.New("hep.max_msgs_per_sec 不能为负数")
+	}
+	if len(h.CaptureIDs) == 0 {
+		return errors.New("hep.enabled 时 hep.capture_ids 不能为空（至少映射一个 capture-id）")
+	}
+	for cid, m := range h.CaptureIDs {
+		if cid == "" {
+			return errors.New("hep.capture_ids 存在空 capture-id 键")
+		}
+		if err := ValidateAgentID(m.AgentID); err != nil {
+			return fmt.Errorf("hep.capture_ids[%s].agent_id: %w", cid, err)
+		}
+		if err := ValidateTenantName("project", m.Project); err != nil {
+			return fmt.Errorf("hep.capture_ids[%s].project: %w", cid, err)
+		}
+		if err := ValidateTenantName("env", m.Env); err != nil {
+			return fmt.Errorf("hep.capture_ids[%s].env: %w", cid, err)
+		}
+	}
+	return nil
+}
+
+// validateEvidence 校验证据落盘配置：零值（未配置段）= 不落盘，允许；
+// 显式给出任何字段时其余取默认值，负数拒绝。
+func validateEvidence(e EvidenceConfig) error {
+	if e.RingBytes < 0 || e.IngestRateLimitByteSec < 0 || e.MaxOpenRings < 0 {
+		return fmt.Errorf("取值非法：evidence.ring_bytes/ingest_rate_limit_bytes_sec/max_open_rings 不能为负数")
+	}
+	return nil
 }
 
 // validateAdmin 校验会话时长与主密钥格式。master_key 允许为空（未用 AI Key
@@ -372,6 +465,16 @@ func setAgentDefaults(c *AgentConfig) {
 	if c.StreamIntervalSec == 0 {
 		c.StreamIntervalSec = 5
 	}
+	// M8 包上送默认值：启用（默认）、1MB 批、32MB 队列上界、8MB/s 出口限速。
+	if c.PacketBatchBytes == 0 {
+		c.PacketBatchBytes = 1 << 20
+	}
+	if c.PacketsQueueBytes == 0 {
+		c.PacketsQueueBytes = 32 << 20
+	}
+	if c.PacketsRateLimitByteSec == 0 {
+		c.PacketsRateLimitByteSec = 8 << 20
+	}
 	if c.Host == "" {
 		if h, err := os.Hostname(); err == nil {
 			c.Host = h
@@ -406,5 +509,25 @@ func setServerDefaults(c *ServerConfig) {
 	}
 	if c.AI.Trigger == "" {
 		c.AI.Trigger = "uncovered"
+	}
+	if c.HEP.Enabled {
+		if c.HEP.ListenAddr == "" {
+			c.HEP.ListenAddr = defaultHEPAddr
+		}
+		if c.HEP.MaxMsgsPerSec == 0 {
+			c.HEP.MaxMsgsPerSec = defaultHEPMsgsPerSec
+		}
+	}
+	if c.Evidence.Dir == "" {
+		c.Evidence.Dir = "/var/lib/siptrace/pcap"
+	}
+	if c.Evidence.RingBytes == 0 {
+		c.Evidence.RingBytes = 2 << 30
+	}
+	if c.Evidence.IngestRateLimitByteSec == 0 {
+		c.Evidence.IngestRateLimitByteSec = 32 << 20
+	}
+	if c.Evidence.MaxOpenRings == 0 {
+		c.Evidence.MaxOpenRings = 16
 	}
 }

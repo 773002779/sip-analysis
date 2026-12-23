@@ -66,11 +66,41 @@ var (
 		},
 		[]string{"status"},
 	)
+	// ---- M8：HEP 入口 / 包上送 / 服务端证据 ----
+	hepDgramTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "siptrace_hep_dgram_total",
+			Help: "HEP3 UDP 报文处理结果（result: ok|malformed|unknown_cid|non_sip|rtcp_ok|rtcp_bad|rate_limited）",
+		},
+		[]string{"result"},
+	)
+	agentPacketsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "siptrace_agent_packets_total",
+			Help: "agent 原始包上送结果（result: ok|rate_limited|queue_full）",
+		},
+		[]string{"result"},
+	)
+	evidenceWrittenBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "siptrace_evidence_written_bytes_total",
+			Help: "服务端证据环写入字节累计（project,env,agent）",
+		},
+		[]string{"project", "env", "agent"},
+	)
+	evidenceRateLimited = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "siptrace_evidence_rate_limited_total",
+			Help: "server 侧每 agent 收包限流丢弃字节数（agent）",
+		},
+		[]string{"agent"},
+	)
 )
 
 func init() {
 	prometheus.MustRegister(packetsTotal, ruleHitsTotal, activeStreams, flushBatchSize,
-		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors, aiRequests)
+		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors, aiRequests,
+		hepDgramTotal, agentPacketsTotal, evidenceWrittenBytes, evidenceRateLimited)
 }
 
 // IncAIRequests 递增 siptrace_ai_requests_total{status}（ok|error）。
@@ -116,4 +146,24 @@ func IncAgentDroppedBatches() {
 // IncAgentSendErrors 递增 agent 上报失败（重试耗尽）总数。
 func IncAgentSendErrors() {
 	agentSendErrors.Inc()
+}
+
+// IncHEPDgram 递增 siptrace_hep_dgram_total{result}。
+func IncHEPDgram(result string) {
+	hepDgramTotal.WithLabelValues(result).Inc()
+}
+
+// IncAgentPackets 递增 siptrace_agent_packets_total{result}（ok|rate_limited|queue_full）。
+func IncAgentPackets(result string) {
+	agentPacketsTotal.WithLabelValues(result).Inc()
+}
+
+// AddEvidenceWritten 累加服务端证据环写入字节（project,env,agent 维度）。
+func AddEvidenceWritten(project, env, agent string, n int) {
+	evidenceWrittenBytes.WithLabelValues(project, env, agent).Add(float64(n))
+}
+
+// AddEvidenceRateLimited 累加 server 侧某 agent 被限流丢弃的字节数。
+func AddEvidenceRateLimited(agent string, n int) {
+	evidenceRateLimited.WithLabelValues(agent).Add(float64(n))
 }

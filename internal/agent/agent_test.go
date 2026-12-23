@@ -101,7 +101,7 @@ func TestRunSendsSIPAndStreams(t *testing.T) {
 	defer ring.Close()
 	sink := &fakeSink{}
 	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", Project: "demo", Env: "lab",
-		BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+		BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	batchesBefore := counterValue(t, "siptrace_agent_batches_total")
 	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestRunSanitizesNonUTF8SIP(t *testing.T) {
 	}
 	defer ring.Close()
 	sink := &fakeSink{}
-	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", Host: "h", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestRunSendsStreamDeltas(t *testing.T) {
 	}
 	defer ring.Close()
 	sink := &fakeSink{}
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	if err := Run(context.Background(), cfg, h, ring, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestRunSendsMultiPacketStreamDelta(t *testing.T) {
 	}
 	defer ring.Close()
 	sink := &fakeSink{}
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	if err := Run(context.Background(), cfg, src, ring, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestRunFlushesOnCancel(t *testing.T) {
 	sink := &fakeSink{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // 立即取消：读循环顶部检查点应直接收尾返回
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	if err := Run(ctx, cfg, &blockingSource{}, ring, sink); err != nil {
 		t.Fatalf("取消应干净返回，got %v", err)
 	}
@@ -391,7 +391,7 @@ func TestShutdownSendUsesLiveContext(t *testing.T) {
 	src := &eofCancelSource{data: data, ci: ci, cancel: cancel}
 	sink := &ctxErrSink{}
 	// BatchMs 取大值，确保只有收尾时的一批，避免 ticker 提前发批。
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 1000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 1000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	if err := Run(ctx, cfg, src, ring, sink); err != nil {
 		t.Fatalf("EOF 收尾应返回 nil，got %v", err)
 	}
@@ -414,7 +414,7 @@ func TestShutdownSendUsesLiveContext(t *testing.T) {
 // TestRunValidatesConfig 验证 BatchMs/QueueSize/StreamIntervalSec 非正数时
 // 在启动前返回中文错误，避免 time.NewTicker 崩溃或无缓冲队列静默丢弃。
 func TestRunValidatesConfig(t *testing.T) {
-	base := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1}
+	base := config.AgentConfig{AgentID: "kam1", BatchMs: 10, QueueSize: 8, StreamIntervalSec: 1, PacketsEnabled: boolPtr(false)}
 	cases := []struct {
 		name string
 		cfg  config.AgentConfig
@@ -513,7 +513,7 @@ func TestRunDropsWhenQueueFull(t *testing.T) {
 	release := make(chan struct{})
 	slow := &blockingSink{release: release}
 	// QueueSize=1：1 个在途 + 1 个缓冲槽，其余批次必被丢弃。
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 1, QueueSize: 1, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 1, QueueSize: 1, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 
 	droppedBefore := counterValue(t, "siptrace_agent_dropped_batches_total")
 
@@ -626,7 +626,7 @@ func TestRunFlushesOnSIPThreshold(t *testing.T) {
 
 	src := &holdAfterSource{inner: openPCAP(t, pcapPath), at: 100, hold: hold}
 	sink := &signalSink{ch: make(chan *ingestpb.Batch, 8)}
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 60000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 60000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 
 	done := make(chan error, 1)
 	go func() { done <- Run(context.Background(), cfg, src, nil, sink) }()
@@ -694,7 +694,7 @@ func TestRunPropagatesReadError(t *testing.T) {
 	src := &errAfterSource{pkts: pkts, cis: cis, err: sentinel}
 	sink := &fakeSink{}
 	// BatchMs 取大值：只允许收尾批，读错误路径负责 flush。
-	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 60000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20}
+	cfg := config.AgentConfig{AgentID: "kam1", BatchMs: 60000, QueueSize: 8, StreamIntervalSec: 60, RingDir: dir, RingBytes: 1 << 20, PacketsEnabled: boolPtr(false)}
 	err := Run(context.Background(), cfg, src, nil, sink)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("读错误应原样返回，got %v", err)
@@ -713,3 +713,6 @@ func TestRunPropagatesReadError(t *testing.T) {
 		t.Fatalf("读错误收尾应只发 1 批，got %d", n)
 	}
 }
+
+// boolPtr 是 config.AgentConfig.PacketsEnabled 的取址助手（测试禁用包上送）。
+func boolPtr(b bool) *bool { return &b }

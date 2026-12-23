@@ -22,6 +22,7 @@ type Runtime struct {
 	cfg config.ServerConfig
 	inv *topology.InventoryProvider
 	aiq *AIQueue // AI 异步队列（cmd 层装配后注入，可为 nil）
+	ev  *EvidenceManager // 服务端统一证据（M8；未配置时 nil）
 
 	mu         sync.Mutex
 	lastActive map[string]time.Time
@@ -31,17 +32,33 @@ type Runtime struct {
 // NewRuntime 构造 Runtime；脏表与 agent 表为空。组件清单经
 // InventoryProvider 按 (project, env) 解析：env_configs 有覆盖用覆盖，
 // 否则回落 server.yaml 的全局清单；读库失败同样回落（IP 节点不阻断收尾）。
+// M8：evidence.dir 非空时启用服务端证据环（agent 包上送落盘）。
 func NewRuntime(st *store.Store, cfg config.ServerConfig) *Runtime {
 	inv := topology.NewInventoryProvider(func(project, env string) ([]config.Component, bool, error) {
 		ec, ok, err := st.GetEnvConfig(project, env)
 		return ec.Components, ok, err
 	}, cfg.Topology.Components)
+	var ev *EvidenceManager
+	if cfg.Evidence.Dir != "" {
+		ev = NewEvidenceManager(cfg.Evidence)
+	}
 	return &Runtime{
 		st:         st,
 		cfg:        cfg,
 		inv:        inv,
+		ev:         ev,
 		lastActive: map[string]time.Time{},
 		agents:     map[string]time.Time{},
+	}
+}
+
+// Evidence 返回证据管理器（未配置证据段时 nil）。gRPC Send 与 cmd 收尾用。
+func (r *Runtime) Evidence() *EvidenceManager { return r.ev }
+
+// CloseEvidence 关闭全部证据环（停机收尾；未启用时 no-op）。
+func (r *Runtime) CloseEvidence() {
+	if r.ev != nil {
+		r.ev.Close()
 	}
 }
 
@@ -158,4 +175,23 @@ func (l *LocalSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
 		}
 	}
 	return l.rt.Ingest(b.GetAgentId(), b.GetProject(), b.GetEnv(), sipRecordsToRows(b.GetSip()), deltasToRows(b.GetStreams()), time.Now())
+}
+
+// HEPIngestFunc 返回 HEP 入口的落库出口：与 gRPC Send 的 Ingest 路径相同
+//（校验/登记/写库），但流增量带 StreamSrcHEP 来源标记——RTCP 统计与 agent
+// 包级统计同键冲突时由 store 的 last-writer-wins 语义防双计。
+func (r *Runtime) HEPIngestFunc() hepIngestFunc {
+	return r.IngestHEP
+}
+
+// hepIngestFunc 是 hep 包侧的类型别名（避免导入循环：hep → server 反向引用
+// 通过 cmd 层装配完成，server 侧只暴露函数签名）。
+type hepIngestFunc = func(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error
+
+// IngestHEP 是 HEP 批次的落库入口：与 Ingest 相同，但 deltas 标记为 hep 来源。
+func (r *Runtime) IngestHEP(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
+	for i := range deltas {
+		deltas[i].Src = store.StreamSrcHEP
+	}
+	return r.Ingest(agentID, project, env, sip, deltas, now)
 }

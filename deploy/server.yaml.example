@@ -12,3 +12,24 @@ b2bua_window_ms: 2000
 admin:
   session_hours: 12
   master_key: ""
+
+# M8 HEP3 采集入口（可选）：接收 kamailio siptrace / rtpengine Homer 的
+# HEP3/UDP 上报，SIP 转信令、RTCP 转媒体统计，与抓包 agent 汇到同一管线。
+# 单组件二选一（同一组件不要既跑 agent 又开 HEP，防双计）。
+# hep:
+#   enabled: true
+#   listen_addr: :9060            # UDP
+#   max_msgs_per_sec: 500         # 全局限流，超出丢弃并计数
+#   capture_ids:                  # capture-id → 归属（agent_id 即 hop）
+#     "1": {agent_id: kamailio, project: default, env: default}
+#     "2": {agent_id: rtpengine, project: default, env: default}
+
+# M8 服务端统一证据（可选）：agent 上送的原始包按
+#   <dir>/<project>/<env>/<agent>/ring-{0,1}.pcap
+# 落盘（每 agent 一对分片轮转封顶）。缺省（不配置段）= 不落盘，
+# Batch.packets 被忽略，兼容旧 agent。
+# evidence:
+#   dir: /var/lib/siptrace/evidence
+#   ring_bytes: 2147483648                # 每环封顶（默认 2GB）
+#   ingest_rate_limit_bytes_sec: 33554432 # 每 agent 收包限速（默认 32MB/s）
+#   max_open_rings: 16                    # 活跃环 fd 上限（LRU 关闭）

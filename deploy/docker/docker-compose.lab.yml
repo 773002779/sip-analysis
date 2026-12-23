@@ -54,11 +54,13 @@ services:
     network_mode: "container:${UA_A_CONTAINER:-siplab-ua-a-1}"
     command: ["agent", "-config", "/etc/siptrace/agents/ua-a.yaml"]
 
-  agent-kamailio:
-    <<: *agent
-    container_name: siptrace-agent-kamailio
-    network_mode: "container:${KAMAILIO_CONTAINER:-siplab-kamailio-1}"
-    command: ["agent", "-config", "/etc/siptrace/agents/kamailio.yaml"]
+  # M8：kamailio 已切 HEP 信令采集（siptrace.so duplicate → server :9060），
+  # sidecar 停用。回滚 = 取消本块注释并在 watch-agents.sh 的 AGENTS 加回。
+  # agent-kamailio:
+  #   <<: *agent
+  #   container_name: siptrace-agent-kamailio
+  #   network_mode: "container:${KAMAILIO_CONTAINER:-siplab-kamailio-1}"
+  #   command: ["agent", "-config", "/etc/siptrace/agents/kamailio.yaml"]
 
   agent-freeswitch:
     <<: *agent
@@ -66,11 +68,13 @@ services:
     network_mode: "container:${FREESWITCH_CONTAINER:-siplab-freeswitch-1}"
     command: ["agent", "-config", "/etc/siptrace/agents/freeswitch.yaml"]
 
-  agent-rtpengine:
-    <<: *agent
-    container_name: siptrace-agent-rtpengine
-    network_mode: "container:${RTPENGINE_CONTAINER:-siplab-rtpengine-1}"
-    command: ["agent", "-config", "/etc/siptrace/agents/rtpengine.yaml"]
+  # M8：rtpengine 已切 RTCP-HEP 媒体统计（--homer 172.20.0.1:9060 --homer-id 2，
+  # 见 deploy/hep/rtpengine-homer.txt），sidecar 停用（rtpengine 不发 SIP）。
+  # agent-rtpengine:
+  #   <<: *agent
+  #   container_name: siptrace-agent-rtpengine
+  #   network_mode: "container:${RTPENGINE_CONTAINER:-siplab-rtpengine-1}"
+  #   command: ["agent", "-config", "/etc/siptrace/agents/rtpengine.yaml"]
 
   agent-natsim:
     <<: *agent

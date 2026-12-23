@@ -162,6 +162,15 @@ func Open(path string) (*Store, error) {
 	if err := migrateM73(db); err != nil {
 		return nil, fmt.Errorf("建表M7.3: %w", err)
 	}
+	// M8：rtp_hop_streams 加 src 来源标记列（last-writer-wins 防双计）。
+	for _, m := range migrateM8 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M8: %w", err)
+		}
+	}
 	return &Store{db: db}, nil
 }
 
@@ -940,7 +949,17 @@ func (s *Store) listFindings(callID string) ([]FindingRow, error) {
 	return out, rows.Err()
 }
 
+// 流来源标记（M8 last-writer-wins）：同一五元组流可能同时有 agent 包级统计
+// 与 HEP RTCP 统计两个来源，单组件二选一切换窗口内两者并存。StreamSrcAgent
+// 是 agent 包级统计（默认、旧行为），StreamSrcHEP 是 RTCP-HEP 统计。
+const (
+	StreamSrcAgent = "agent"
+	StreamSrcHEP   = "hep"
+)
+
 // HopStreamRow 是 agent 上报的跳级 RTP 增量（server 侧累加）。
+// Src 是来源标记：HEP 批次填 StreamSrcHEP；agent 批次填 StreamSrcAgent
+// 或空（空按 agent 处理，兼容 M8 之前的调用方）。
 type HopStreamRow struct {
 	SrcIP, DstIP     string
 	SrcPort, DstPort int
@@ -950,6 +969,7 @@ type HopStreamRow struct {
 	MaxJitter        float64
 	AvgJitter        float64
 	FirstTs, LastTs  int64
+	Src              string
 }
 
 // AgentRow 是已登记 agent 的元信息（含所属租户）。
@@ -960,9 +980,15 @@ type AgentRow struct {
 }
 
 // UpsertHopStreams 按 (project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc)
-// 累加：不同租户的同名 hop 各自聚合，互不覆盖。
-// 包/丢包/乱序相加，max_jitter 取最大，avg_jitter 按包数加权平均，
-// first_ts 取最早非零，last_ts 取最大。
+// 聚合：不同租户的同名 hop 各自聚合，互不覆盖。
+//
+// 聚合语义分两种（M8 last-writer-wins）：
+//   - 同来源增量（与已存行 src 相同）：累加——包/丢包/乱序相加，max_jitter
+//     取最大，avg_jitter 按包数加权平均，first_ts 取最早非零，last_ts 取最大；
+//   - 异来源覆盖（src 不同，如切换窗口内 agent 统计被 RTCP 统计替换）：
+//     整体替换该键的累计值——RTCP 报的是周期性累计值而非增量，叠加必双计。
+//     切换窗口内旧的 agent 增量被 RTCP 增量覆盖，最终值正确；单一来源时
+//     退化为普通累加，与 M8 之前行为一致。
 func (s *Store) UpsertHopStreams(project, env, hop string, rows []HopStreamRow) error {
 	if len(rows) == 0 {
 		return nil
@@ -972,26 +998,38 @@ func (s *Store) UpsertHopStreams(project, env, hop string, rows []HopStreamRow) 
 		return err
 	}
 	defer tx.Rollback()
-	const q = `INSERT INTO rtp_hop_streams(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	const q = `INSERT INTO rtp_hop_streams(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts,src)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
- packets=packets+excluded.packets,
- lost=lost+excluded.lost,
- reordered=reordered+excluded.reordered,
- max_jitter=MAX(max_jitter,excluded.max_jitter),
- avg_jitter=CASE WHEN packets+excluded.packets>0
-   THEN (avg_jitter*packets+excluded.avg_jitter*excluded.packets)/(packets+excluded.packets)
+ packets=CASE WHEN rtp_hop_streams.src=excluded.src
+   THEN rtp_hop_streams.packets+excluded.packets ELSE excluded.packets END,
+ lost=CASE WHEN rtp_hop_streams.src=excluded.src
+   THEN rtp_hop_streams.lost+excluded.lost ELSE excluded.lost END,
+ reordered=CASE WHEN rtp_hop_streams.src=excluded.src
+   THEN rtp_hop_streams.reordered+excluded.reordered ELSE excluded.reordered END,
+ max_jitter=CASE WHEN rtp_hop_streams.src=excluded.src
+   THEN MAX(rtp_hop_streams.max_jitter,excluded.max_jitter) ELSE excluded.max_jitter END,
+ avg_jitter=CASE WHEN rtp_hop_streams.src<>excluded.src THEN excluded.avg_jitter
+   WHEN rtp_hop_streams.packets+excluded.packets>0
+     THEN (rtp_hop_streams.avg_jitter*rtp_hop_streams.packets+excluded.avg_jitter*excluded.packets)/(rtp_hop_streams.packets+excluded.packets)
    ELSE excluded.avg_jitter END,
- first_ts=CASE WHEN first_ts=0 OR (excluded.first_ts>0 AND excluded.first_ts<first_ts) THEN excluded.first_ts ELSE first_ts END,
- last_ts=MAX(last_ts,excluded.last_ts)`
+ first_ts=CASE WHEN rtp_hop_streams.src<>excluded.src THEN excluded.first_ts
+   WHEN rtp_hop_streams.first_ts=0 OR (excluded.first_ts>0 AND excluded.first_ts<rtp_hop_streams.first_ts)
+     THEN excluded.first_ts ELSE rtp_hop_streams.first_ts END,
+ last_ts=MAX(rtp_hop_streams.last_ts,excluded.last_ts),
+ src=excluded.src`
 	stmt, err := tx.Prepare(q)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range rows {
+		src := r.Src
+		if src == "" {
+			src = StreamSrcAgent
+		}
 		if _, err := stmt.Exec(project, env, hop, r.SrcIP, r.SrcPort, r.DstIP, r.DstPort, r.SSRC,
-			r.Packets, r.Lost, r.Reordered, r.MaxJitter, r.AvgJitter, r.FirstTs, r.LastTs); err != nil {
+			r.Packets, r.Lost, r.Reordered, r.MaxJitter, r.AvgJitter, r.FirstTs, r.LastTs, src); err != nil {
 			return err
 		}
 	}
@@ -1000,7 +1038,7 @@ ON CONFLICT(project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc) DO UPDATE SET
 
 // ListHopStreams 返回某租户下某 hop 的全部跳级 RTP 聚合（确定性排序）。
 func (s *Store) ListHopStreams(project, env, hop string) ([]HopStreamRow, error) {
-	rows, err := s.db.Query("SELECT src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts FROM rtp_hop_streams WHERE project=? AND env=? AND hop=? ORDER BY src_ip,src_port,dst_ip,dst_port,ssrc", project, env, hop)
+	rows, err := s.db.Query("SELECT src_ip,src_port,dst_ip,dst_port,ssrc,packets,lost,reordered,max_jitter,avg_jitter,first_ts,last_ts,COALESCE(src,'') FROM rtp_hop_streams WHERE project=? AND env=? AND hop=? ORDER BY src_ip,src_port,dst_ip,dst_port,ssrc", project, env, hop)
 	if err != nil {
 		return nil, err
 	}
@@ -1009,7 +1047,7 @@ func (s *Store) ListHopStreams(project, env, hop string) ([]HopStreamRow, error)
 	for rows.Next() {
 		var r HopStreamRow
 		if err := rows.Scan(&r.SrcIP, &r.SrcPort, &r.DstIP, &r.DstPort, &r.SSRC, &r.Packets, &r.Lost,
-			&r.Reordered, &r.MaxJitter, &r.AvgJitter, &r.FirstTs, &r.LastTs); err != nil {
+			&r.Reordered, &r.MaxJitter, &r.AvgJitter, &r.FirstTs, &r.LastTs, &r.Src); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

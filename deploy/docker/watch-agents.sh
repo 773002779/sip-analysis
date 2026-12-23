@@ -12,7 +12,9 @@
 # systemd 部署见 deploy/systemd/siptrace-agent-sidecars.service。
 set -u
 
-AGENTS=(ua-a kamailio freeswitch rtpengine natsim ua-b)
+# M8：kamailio（HEP 信令）与 rtpengine（RTCP-HEP）已切 HEP 采集，sidecar 停用（6→4）；
+# 回滚 = 在 AGENTS 里加回这两个名字并取消 compose 中的注释。
+AGENTS=(ua-a freeswitch natsim ua-b)
 INTERVAL=${WATCH_INTERVAL:-5}
 COMPOSE_FILE=${SIPTRACE_COMPOSE_FILE:-}
 

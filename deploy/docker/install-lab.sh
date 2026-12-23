@@ -37,7 +37,7 @@ cp -f "$ROOT"/deploy/docker/config/agents/*.yaml "$CONF_DIR/agents/"
 echo "== 构建镜像 $IMAGE（构建阶段用 host 网络）"
 docker build --network host -f "$ROOT/deploy/docker/Dockerfile" -t "$IMAGE" "$ROOT"
 
-echo "== 启动 siptrace compose（server + 6 sidecar agents + mockai）"
+echo "== 启动 siptrace compose（server + 4 sidecar agents + mockai；M8 起 kamailio/rtpengine 走 HEP）"
 SIPTRACE_IMAGE="$IMAGE" \
 SIPTRACE_DATA_DIR="$DATA_DIR" \
 SIPTRACE_CONFIG_DIR="$CONF_DIR" \
@@ -52,16 +52,16 @@ for i in $(seq 1 30); do
 done
 curl -fsS http://127.0.0.1:8080/api/health && echo
 
-echo "== 等待 agents 就绪（iface=eth0）"
+echo "== 等待 agents 就绪（iface=eth0；M8 起 kamailio/rtpengine 无 sidecar）"
 sleep 3
-for c in siptrace-agent-ua-a siptrace-agent-kamailio siptrace-agent-freeswitch \
-         siptrace-agent-rtpengine siptrace-agent-natsim siptrace-agent-ua-b; do
+for c in siptrace-agent-ua-a siptrace-agent-freeswitch \
+         siptrace-agent-natsim siptrace-agent-ua-b; do
     echo "-- $c: $(docker logs --tail 1 "$c" 2>&1 || true)"
 done
 
-echo "== 指标可达性（组件 IP × 端口，在宿主访问）"
-for pair in "172.20.0.101 9101" "172.20.0.10 9103" "172.20.0.20 9104" \
-            "172.20.0.30 9105" "172.20.0.50 9106" "172.21.0.3 9102"; do
+echo "== 指标可达性（组件 IP × 端口，在宿主访问；9103/9105 已随 HEP 切换停止存在）"
+for pair in "172.20.0.101 9101" "172.20.0.20 9104" \
+            "172.20.0.50 9106" "172.21.0.3 9102"; do
     set -- $pair
     if curl -fsS --max-time 2 "http://$1:$2/metrics" >/dev/null 2>&1; then
         echo "  OK  $1:$2/metrics"
@@ -80,7 +80,10 @@ cat <<'TIP'
 
 Web:   http://127.0.0.1:8080/（Windows 经 SSH 隧道：ssh -L 18080:127.0.0.1:8080 root@192.168.21.142）
 gRPC:  127.0.0.1:9090（agents 经组件网段网关 172.20.0.1 / 172.21.0.1 上报）
-指标:  server http://127.0.0.1:8080/metrics；各 agent http://<组件IP>:910x/metrics
+HEP:   UDP 9060（kamailio 信令 cid=1 / rtpengine RTCP cid=2；Homer 指标
+       siptrace_hep_dgram_total 可在 server /metrics 观察）
+指标:  server http://127.0.0.1:8080/metrics；4 个 agent http://<组件IP>:910x/metrics
+证据:  管理台「证据」枚举/下载分片、按通话导出 pcap（admin 登录后可见）
 sidecar 监督：fault.sh 重建 kamailio/FS 后，跑 deploy/docker/watch-agents.sh（或装
              deploy/systemd/siptrace-agent-sidecars.service）自动重挂 agent。
 TIP

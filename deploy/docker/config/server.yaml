@@ -41,3 +41,22 @@ ai:
   max_tokens: 1200
   temperature: 0
   trigger: uncovered
+
+# M8 HEP3 采集入口：kamailio（信令，capture-id 1）与 rtpengine（RTCP，
+# capture-id 2）原生 HEP 外发到本入口，与 4 个 sidecar agent 并存。
+# 单组件二选一（kamailio/rtpengine 的 sidecar 已在 compose 中停用）。
+hep:
+  enabled: true
+  listen_addr: :9060
+  max_msgs_per_sec: 500
+  capture_ids:
+    "1": {agent_id: kamailio, project: default, env: default}
+    "2": {agent_id: rtpengine, project: default, env: default}
+
+# M8 服务端统一证据：4 个 sidecar agent 的原始包上送落盘（每 agent 一对
+# 分片轮转封顶 2GB）。证据页在管理台枚举/下载/按通话导出。
+evidence:
+  dir: /var/lib/siptrace/evidence
+  ring_bytes: 2147483648
+  ingest_rate_limit_bytes_sec: 33554432
+  max_open_rings: 16

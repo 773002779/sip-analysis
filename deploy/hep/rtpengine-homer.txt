@@ -1,0 +1,11 @@
+# rtpengine RTCP-HEP 出口（M8）——实验室切换备忘。
+# rtpengine 的 Homer 出口在容器启动参数（siplab compose command 行），不在 cfg：
+#   在 docker-compose.lab.yml 的 rtpengine 服务 command 追加：
+#     --homer 172.20.0.1:9060 --homer-protocol udp --homer-id 2
+#   后 docker compose up -d --force-recreate rtpengine。
+# 同时停用其 sidecar agent（rtpengine 不发 SIP，agent 信令计数本就近零）：
+#   docker compose -f deploy/docker/docker-compose.lab.yml stop siptrace-agent-rtpengine
+# 回滚 = 去掉 --homer* 参数重建 + 取消 agent 注释。
+# 服务器侧 hep.capture_ids["2"] 映射 agent_id=rtpengine；
+# RTCP 统计与 agent 包级统计的防双计由流表 last-writer-wins 语义保证
+#（单组件二选一是部署纪律，切换窗口内的旧 agent 增量被 RTCP 覆盖）。

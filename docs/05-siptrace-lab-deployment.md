@@ -447,6 +447,25 @@ docker logs siptrace-server | grep 初始密码   # 取首启超管密码（仅�
 R-MEDIA-03、手动 analyze 后 `AIJSON` 带 `skill_version=2`（管理台保存的
 Skill 真实生效）——详见 [docs/07 §8](07-siptrace-multi-tenant-admin-skill.md)。
 
+### 9.2.2 M8 落地验收（2026-12-24，同机）
+
+M8（HEP 双采集 + agent 包上送 + 服务端统一证据）在同机落地验收，采集模型
+切换为 **6→4 sidecar**（kamailio 走 HEP 信令、rtpengine 走 RTCP-HEP）：
+
+- **部署差异**：`install-lab.sh` 只起 4 个 sidecar；kamailio.cfg 追加
+  siptrace HEP 块（见 `deploy/hep/kamailio-siptrace.inc`，**cfg 是 COPY 进
+  镜像的，改完必须 `docker compose build kamailio`**）；rtpengine compose
+  command 加 `--homer 172.20.0.1:9060 --homer-id 2` 后 recreate。
+- **实测结果**：基线通话双腿 hop 链含 kamailio（HEP 观测）、RTCP-HEP 解析
+  入 hop 流表（`src='hep'`）、F1 复跑 R-MEDIA-03 结论段 `rtpengine→ua-b`
+  不变、证据页枚举/分片下载/单通话 pcap 导出（66 包）/限流演练全部通过。
+  完整核对表与一例遗留（rtpengine 中继展示行时序竞态）见
+  [docs/08 §5](08-siptrace-m8-hep-evidence.md)。
+- **kamailio 接线五坑**：`trace_on=1` 必须显式、`hep_mode_on=1` 必须、
+  `sip_trace("d")` 单参数形式是错的（用 0 参 `sip_trace()`）、镜像 COPY 的
+  cfg 要重建、loadmodule 必须在调用之前——逐条见 docs/08 §1.1。
+- 管理 admin 密码为验收临时值（`m8-accept-2026`），**请立即改回强密码**。
+
 
 ## 10. 复现与清理
 

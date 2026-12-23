@@ -9,3 +9,11 @@ ring_bytes: 2147483648
 batch_ms: 200
 queue_size: 4096
 stream_interval_sec: 5
+
+# M8 原始包上送：抓到的包除写本地证据环外，实时上送服务端统一保存。
+# 双闸门限流（agent 出口 + server 收包），上送尽力而为，本地环是限流
+# 丢包的唯一可靠副本。缺省即启用；packets_enabled: false 一键关闭。
+# packets_enabled: true
+# packet_batch_bytes: 1048576            # 单包批字节阈值（默认 1MB）
+# packets_queue_bytes: 33554432          # 包队列字节上界（默认 32MB，满即丢批）
+# packets_rate_limit_bytes_sec: 8388608  # 出口令牌桶（默认 8MB/s）

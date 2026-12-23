@@ -37,6 +37,8 @@ type Options struct {
 	// 非 nil 时对公开的 analyze 接口按 IP 限流。
 	AIEnabledFor   func(project string) bool
 	AnalyzeLimiter *AnalyzeLimiter
+	// Evidence 非 nil 时注册管理台「证据」路由（M8：枚举/分片下载/单通话导出）。
+	Evidence *EvidenceSource
 }
 
 // New 构建 HTTP 服务（M2: 叠加 /metrics；M4: 详情拓扑/根因/AI）。
@@ -105,6 +107,10 @@ func New(st *store.Store, opts ...Options) http.Handler {
 			mux.HandleFunc("PUT /api/admin/skill/enabled", adminAuth(o.Admin, handleAdminSkillEnabled(o.Skills, o.Admin)))
 			mux.HandleFunc("POST /api/admin/skill/builtin", adminAuth(o.Admin, handleAdminSkillBuiltin(o.Skills, o.Admin)))
 		}
+		// 证据页（M8）：枚举分片 / 下载分片 / 单通话 pcap 导出（admin 会话内）。
+		mux.HandleFunc("GET /api/admin/evidence", adminAuth(o.Admin, handleAdminEvidence(o.Evidence, st)))
+		mux.HandleFunc("GET /api/admin/evidence/file", adminAuth(o.Admin, handleAdminEvidenceFile(o.Evidence)))
+		mux.HandleFunc("GET /api/admin/evidence/call", adminAuth(o.Admin, handleAdminEvidenceCall(o.Evidence, st)))
 	}
 	sub, _ := fs.Sub(webassets.DistFS, "dist")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))

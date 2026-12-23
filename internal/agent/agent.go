@@ -47,6 +47,12 @@ var _ Sink = (*GRPCSink)(nil)
 // 每个包先写证据环（失败不阻断），SIP 消息立即入待发缓冲（满 100 条即发），
 // RTP 喂流表；待发缓冲每 BatchMs 发一批，流表每 StreamIntervalSec Drain 上报。
 // 发送走有界队列，队列满即丢弃并计数，绝不阻塞抓包。
+//
+// M8 原始包上送：每个包（写本地环之后、分类之前）copy 进 pendingPackets，
+// 攒满 PacketBatchBytes 或 200ms 经独立的包批通道上送——与 SIP/流批分离，
+// 内存上界扎死（PacketsQueueBytes），满即丢整批计数；出口令牌桶限速，超限
+// 的包只留在本地环（本地环是限流丢包的唯一可靠副本）。packets_enabled=false
+// 时整个包路径零开销。
 func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSource, ring *pcapring.Ring, sink Sink) error {
 	if cfg.AgentID == "" {
 		return errors.New("agent_id 为空")
@@ -54,28 +60,53 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 	if cfg.BatchMs <= 0 || cfg.StreamIntervalSec <= 0 || cfg.QueueSize <= 0 {
 		return errors.New("取值非法：batch_ms/stream_interval_sec/queue_size 必须为正数")
 	}
+	// 包字段允许零值直入（测试/编程调用不经 config.LoadAgent 的默认值填充），
+	// Run 内统一填充与 setAgentDefaults 相同的默认。
+	if cfg.PacketBatchBytes <= 0 {
+		cfg.PacketBatchBytes = 1 << 20
+	}
+	if cfg.PacketsQueueBytes <= 0 {
+		cfg.PacketsQueueBytes = 32 << 20
+	}
+	if cfg.PacketsRateLimitByteSec <= 0 {
+		cfg.PacketsRateLimitByteSec = 8 << 20
+	}
 	tbl := rtp.NewTable()
 	queue := make(chan *ingestpb.Batch, cfg.QueueSize)
+	// 包批通道：容量 = 队列字节上界 / 批阈值（+1 收尾余量），满即丢整批。
+	pktQueueCap := int(cfg.PacketsQueueBytes/cfg.PacketBatchBytes) + 1
+	pktQueue := make(chan *ingestpb.Batch, pktQueueCap)
+	var pktBucket *byteBucket
+	if cfg.ArePacketsEnabled() {
+		pktBucket = newByteBucket(cfg.PacketsRateLimitByteSec, time.Now())
+	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		// 单批上报失败只计数并丢弃该批，不终止抓包/后续批次。
 		// 每批都用脱离取消的 ctx：收尾时父 ctx 已取消，仍要把最后一批送达；
-		// 同时保留 5s 上限，挂死的发送不会无限阻塞。
+		// 同时保留 5s 上限，挂死的发送不会无限阻塞停机。
 		for b := range queue {
 			metrics.SetAgentQueueDepth(len(queue))
-			bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
-			err := sink.Ingest(bctx, b)
-			cancel()
-			if err != nil {
-				metrics.IncAgentSendErrors()
-				log.Printf("agent 上报失败（已丢弃该批 %d 条）: %v", len(b.Sip)+len(b.Streams), err)
-			}
+			sendBatch(ctx, sink, b, len(b.Sip)+len(b.Streams))
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// 包批独立发送循环：与 SIP/流批互不阻塞——1MB 级包批的失败重试
+		// 不能连累信令送达（信令与诊断结论永不受包通道影响）。
+		for b := range pktQueue {
+			sendBatch(ctx, sink, b, len(b.Packets))
 		}
 	}()
 
 	var pending []*ingestpb.SipRecord
+	var pendingPackets []*ingestpb.PacketRecord
+	pendingPacketBytes := 0
+	packetTicker := time.NewTicker(200 * time.Millisecond)
+	defer packetTicker.Stop()
 	// enqueue 把当前待发 SIP 与新流增量打包入队；无内容时直接返回。
 	// 非阻塞入队：队列满则丢弃该批并计数，抓包线程继续。
 	enqueue := func(streams []*ingestpb.StreamDelta) {
@@ -97,6 +128,46 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		}
 		metrics.SetAgentQueueDepth(len(queue))
 	}
+	// enqueuePackets 把当前包批入独立通道；闸门两道：出口令牌桶在入批时
+	// 按字节扣，超限的包不入批（本地环保留）；通道满丢整批并计数。
+	enqueuePackets := func() {
+		if len(pendingPackets) == 0 {
+			return
+		}
+		b := &ingestpb.Batch{
+			AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
+			Project: toValidUTF8(cfg.Project), Env: toValidUTF8(cfg.Env),
+			SentAtMs: time.Now().UnixMilli(), Packets: pendingPackets,
+		}
+		pendingPackets = nil
+		pendingPacketBytes = 0
+		select {
+		case pktQueue <- b:
+			metrics.IncAgentPackets("ok")
+		default:
+			metrics.IncAgentPackets("queue_full")
+			log.Printf("agent 包队列已满（上界 %d 字节），丢弃一包批（%d 包）", cfg.PacketsQueueBytes, len(b.Packets))
+		}
+	}
+	// addPacket 把一个包追加进包批：copy（gopacket NoCopy 缓冲会复用，不拷
+	// 必踩脏内存）→ 令牌桶按帧长扣（不足丢包计数，本地环保留）→ 攒满阈值即发。
+	addPacket := func(data []byte, tsUs int64, origLen uint32) {
+		if !cfg.ArePacketsEnabled() {
+			return
+		}
+		now := time.Now()
+		if !pktBucket.take(len(data), now) {
+			metrics.IncAgentPackets("rate_limited")
+			return
+		}
+		d := make([]byte, len(data))
+		copy(d, data)
+		pendingPackets = append(pendingPackets, &ingestpb.PacketRecord{TsUs: tsUs, OrigLen: origLen, Data: d})
+		pendingPacketBytes += len(data)
+		if int64(pendingPacketBytes) >= cfg.PacketBatchBytes {
+			enqueuePackets()
+		}
+	}
 	// drainStreams 取走并清空流表，转成 StreamDelta 随当前待发 SIP 一起上报。
 	drainStreams := func() {
 		stats := tbl.Drain()
@@ -112,12 +183,15 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		}
 		enqueue(ds)
 	}
-	// shutdown 统一收尾：Drain 流表并连同残留 SIP 发最后一批，关闭队列后
-	// 等发送 goroutine 退出。等待有 5s 上限，超时返回错误由调用方记录；
+	// shutdown 统一收尾：Drain 流表并连同残留 SIP、残留包批发最后一批，关闭
+	// 队列后等发送 goroutine 退出。等待有上限，超时返回错误由调用方记录；
 	// 正常收尾返回 nil。
 	shutdown := func() error {
 		drainStreams()
+		enqueue(nil)
+		enqueuePackets()
 		close(queue)
+		close(pktQueue)
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
@@ -147,6 +221,8 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			enqueue(nil) // 定时把全部待发 SIP 发一批
 		case <-streamTicker.C:
 			drainStreams()
+		case <-packetTicker.C:
+			enqueuePackets() // 200ms 包批定时冲刷
 		default:
 		}
 
@@ -168,6 +244,8 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 				// 证据环写失败不阻断采集：解析与上报继续。
 			}
 		}
+		// 包上送：写本地环之后、分类之前。copy 在 addPacket 内做。
+		addPacket(data, ci.Timestamp.UnixMicro(), uint32(ci.Length))
 		pkt := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.NoCopy)
 		udpLayer := pkt.Layer(layers.LayerTypeUDP)
 		if udpLayer == nil {
@@ -199,6 +277,19 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		if len(pending) >= sipBatchFlush {
 			enqueue(nil) // 满 100 条立即发一批，不等 ticker
 		}
+	}
+}
+
+// sendBatch 上送一个批次：失败计数并丢弃，不终止抓包/后续批次。
+// 每批都用脱离取消的 ctx：收尾时父 ctx 已取消，仍要把最后一批送达；
+// 同时保留 5s 上限，挂死的发送不会无限阻塞停机。
+func sendBatch(ctx context.Context, sink Sink, b *ingestpb.Batch, n int) {
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	err := sink.Ingest(bctx, b)
+	cancel()
+	if err != nil {
+		metrics.IncAgentSendErrors()
+		log.Printf("agent 上报失败（已丢弃该批 %d 条）: %v", n, err)
 	}
 }
 
