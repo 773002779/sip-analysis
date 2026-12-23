@@ -147,9 +147,10 @@ server 另有两个 M4 结构段（详见 [docs/06](docs/06-siptrace-topology-ro
 M8 新增两段（详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)）：
 
 `hep.*`：HEP3 采集入口（`enabled/listen_addr :9060/max_msgs_per_sec 500/
-capture_ids`——capture-id → `{agent_id, project, env}` 归属映射）。kamailio
-信令（ProtoType=1）与 rtpengine RTCP 统计（ProtoType=5）共用入口；RTCP 与
-agent 统计的防双计由流表 last-writer-wins 语义保证。缺省关闭。
+capture_ids`——capture-id → `{agent_id, project, env}` 归属映射，**HEP 上报
+按项目区分就靠这张静态映射**，每集群×环境一个 id，见 docs/08 §1.2a）。
+kamailio 信令（ProtoType=1）与 rtpengine RTCP 统计（ProtoType=5）共用入口；
+RTCP 与 agent 统计的防双计由流表 last-writer-wins 语义保证。缺省关闭。
 
 `evidence.*`：服务端统一证据（`dir/ring_bytes 2GB/ingest_rate_limit_bytes_sec
 32MB/s/max_open_rings 16`）。配置了 `dir` 才落盘 agent 上送的原始包
@@ -450,9 +451,12 @@ grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u 
   加载）。详见 [docs/06](docs/06-siptrace-topology-rootcause-ai.md)。
 - M7（完成）：多项目/环境租户、管理台九标签、运行时参数热生效、版本化诊断
   Skill、公开页收敛。详见 [docs/07](docs/07-siptrace-multi-tenant-admin-skill.md)。
-- M8（代码完成，实验室落地待跑）：server HEP3 双采集入口（kamailio 信令 +
-  rtpengine RTCP，流表 last-writer-wins 防双计）、agent 原始包上送（双闸门
-  限流 + 独立包通道）、服务端统一证据（分片落盘 + 管理台证据页 + 单通话
-  pcap 导出）。详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)。
+- M8（完成，2026-12-24 实验室 192.168.21.144 落地验收）：server HEP3 双采集
+  入口（kamailio 信令 + rtpengine RTCP；双 chunk 布局兼容、JSON/RTCP 双路径
+  解析、流表 last-writer-wins 防双计）、agent 原始包上送（双闸门限流 + 独立
+  包通道）、服务端统一证据（分片落盘 + 管理台证据页 + 单通话 pcap 导出）；
+  采集模型 6→4 sidecar。HEP 按项目区分走 `capture_ids` 静态映射（§1.2a）。
+  遗留：rtpengine 中继展示行时序竞态（M8.1）。
+  详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)。
 - 后续：server 话务指标聚合与拓扑页、性能压测与样本库回归、真实 LLM 端点接入、
-  M8 实验室 F1–F7 复跑与证据页验收。
+  M8.1 中继展示行时序修正与 F2–F7 信令场景补测。

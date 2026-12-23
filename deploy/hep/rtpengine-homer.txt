@@ -9,3 +9,5 @@
 # 服务器侧 hep.capture_ids["2"] 映射 agent_id=rtpengine；
 # RTCP 统计与 agent 包级统计的防双计由流表 last-writer-wins 语义保证
 #（单组件二选一是部署纪律，切换窗口内的旧 agent 增量被 RTCP 覆盖）。
+# 多租户：--homer-id 即 server 侧 hep.capture_ids 的键（每集群×环境独立分配，
+# 见 docs/08 §1.2a）。实验室样例 --homer-id 2 = default/default 的 rtpengine。

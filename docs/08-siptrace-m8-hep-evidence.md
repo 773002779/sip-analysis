@@ -63,6 +63,41 @@ hep:
 - 攒批与 agent 同口径：满 100 条或 200ms；**每租户独立缓冲**，多 capture-id
   异租户共用一个监听口时互不混淆。
 
+#### 1.2a HEP 上报如何按项目区分（多租户部署指引）
+
+HEP 协议本身没有租户概念，siptrace 模块只带一个 `hep_capture_id` 整数——
+**项目/环境的区分完全靠 server 侧 `hep.capture_ids` 的静态映射**：
+
+1. **每个（集群×环境）分配独立的 capture-id**。例如两套环境共用一个 server：
+
+   ```yaml
+   hep:
+     capture_ids:
+       "101": {agent_id: kamailio, project: projA, env: prod}
+       "102": {agent_id: rtpengine, project: projA, env: prod}
+       "201": {agent_id: kamailio, project: projB, env: prod}
+       "202": {agent_id: rtpengine, project: projB, env: prod}
+   ```
+
+   生产集群 A 的 kamailio 配 `hep_capture_id=101`，集群 B 配 `201`；
+   同一 server 的 UDP :9060 按 capture-id 把每包归属到
+   `(project, env, agent_id=hop)`——落库、hop 链、诊断、知识库、自定义规则
+   全部按租户隔离，与 agent 上报同一语义。
+
+2. **一个 capture-id 只属于一个租户**：`hep_capture_id` 在组件侧只有一个值，
+   该组件发出的全部 HEP 报文都归属这个映射。同一组件要换租户 = 改组件侧
+   capture-id + server 侧映射，两处同步改。
+
+3. **不同租户的 agent_id 可以同名**（如两个环境都叫 kamailio）——归属是
+   `(project, env, agent_id)` 三元组，互不覆盖；与 M7 的 agent 租户规则一致。
+
+4. **与 sidecar agent 混布时**：同一 server 既收 agent gRPC（批次自带
+   project/env 字段）又收 HEP（靠 capture_ids 映射），两条路落同一套租户
+   校验与隔离逻辑；单组件二选一的防双计纪律不变。
+
+5. **防串扰兜底**：映射外/未配置的 capture-id 直接丢弃并计
+   `siptrace_hep_dgram_total{result="unknown_cid"}`，不会落进任何租户。
+
 ### 1.3 RTCP-HEP（rtpengine 媒体统计）
 
 #### 1.3a rtpengine 的 payload 实际是 JSON（实测修正）
