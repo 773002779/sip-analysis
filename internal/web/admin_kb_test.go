@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"siptrace/internal/config"
+	"siptrace/internal/rules"
+	"siptrace/internal/store"
 )
 
 func TestAdminKBCRUDAndScope(t *testing.T) {
@@ -148,3 +150,99 @@ func TestPublicKBRetired(t *testing.T) {
 		t.Fatalf("公开知识库接口应已下线（404），实际 %d", resp.StatusCode)
 	}
 }
+
+// TestAdminKBGlobalScope M9 全局两层（管理台）：__global__ 仅超管可读、
+// 写操作 400；publish 复制到目标项目。
+func TestAdminKBGlobalScope(t *testing.T) {
+	srv, st, _, pw := newAdminTestEnv(t, config.ServerConfig{})
+	super := superLogin(t, srv, pw)
+	pm := newProjectAdmin(t, srv, super, "pm", "demo")
+	entry := map[string]any{"fingerprint": "R-MEDIA-03@natsim→ua-b", "rootCause": "NAT 会话过期"}
+	// 全局写入（创建/更新/删除）400 只读。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb?project=__global__", super, entry, true); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("全局创建应 400: %d", resp.StatusCode)
+	}
+	// 超管创建全局条目走 store（发布测试的来源）。
+	id, err := st.InsertKB(store.KBEntry{Project: store.GlobalProject,
+		Fingerprint: entry["fingerprint"].(string), RootCause: "全局根因", CreatedAt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 全局读：超管 200，项目管理员 404。
+	if resp, _ := doJSON(t, srv, "GET", "/api/admin/kb?project=__global__", super, nil, false); resp.StatusCode != 200 {
+		t.Fatalf("超管读全局应 200: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "GET", "/api/admin/kb?project=__global__", pm, nil, false); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("项目管理员读全局应 404: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "PUT", "/api/admin/kb/"+fmtInt(id)+"?project=__global__", super, entry, true); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("全局更新应 400: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "DELETE", "/api/admin/kb/"+fmtInt(id)+"?project=__global__", super, nil, true); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("全局删除应 400: %d", resp.StatusCode)
+	}
+	// 发布到项目 demo：目标没有同指纹 → 新建。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb/"+fmtInt(id)+"/publish", super,
+		map[string]string{"project": "demo"}, true); resp.StatusCode != 200 {
+		t.Fatalf("发布应 200")
+	}
+	kb, _ := st.KBByFingerprint("demo", entry["fingerprint"].(string))
+	if len(kb) != 1 || kb[0].RootCause != "全局根因" {
+		t.Fatalf("发布应复制到 demo: %+v", kb)
+	}
+	// 项目管理员不能发布（requireSuper：越权 404）。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb/"+fmtInt(id)+"/publish", pm,
+		map[string]string{"project": "demo"}, true); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("项目管理员发布应 404: %d", resp.StatusCode)
+	}
+}
+
+// TestAdminRulesGlobalScopeAndPublish M9 规则两层（管理台）：全局只读 400、
+// publish 重新取号、同触发键冲突 409。
+func TestAdminRulesGlobalScopeAndPublish(t *testing.T) {
+	srv, st, _, pw := newAdminTestEnv(t, config.ServerConfig{})
+	super := superLogin(t, srv, pw)
+	rule := map[string]any{"title": "全局规则", "severity": "important", "confidence": 0.9,
+		"problem": true, "ruleIds": []string{"R-X"}, "segment": "", "sipCode": "",
+		"text": "t", "cause": "c", "enabled": true}
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/rules?project=__global__", super, rule, true); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("全局建规则应 400: %d", resp.StatusCode)
+	}
+	// store 直写全局 + demo 各一条同触发键规则。
+	gl := rules.CustomRule{Project: store.GlobalProject, ID: "C-0001", Title: "全局规则",
+		Severity: rules.SeverityImportant, Confidence: 0.9, Problem: true,
+		RuleIDs: []string{"R-X"}, Text: "t", Cause: "c", Enabled: true, CreatedAt: 1}
+	if err := st.SaveCustomRule(gl); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCustomRule(rules.CustomRule{Project: "demo", ID: "C-0001", Title: "项目规则",
+		Severity: rules.SeverityImportant, Confidence: 0.9, Problem: true,
+		RuleIDs: []string{"R-X"}, Text: "t2", Cause: "c", Enabled: true, CreatedAt: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := doJSON(t, srv, "GET", "/api/admin/rules?project=__global__", super, nil, false); resp.StatusCode != 200 {
+		t.Fatalf("超管读全局规则应 200: %d", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, srv, "PUT", "/api/admin/rules/C-0001?project=__global__", super, rule, true); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("全局改规则应 400: %d", resp.StatusCode)
+	}
+	// 发布同触发键 → 409。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/rules/C-0001/publish", super,
+		map[string]string{"project": "demo"}, true); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("同触发键发布应 409: %d", resp.StatusCode)
+	}
+	// 发布独有键 → 200 且目标重新取号。
+	gl2 := gl
+	gl2.ID = "C-0002"
+	gl2.RuleIDs = []string{"R-Y"}
+	if err := st.SaveCustomRule(gl2); err != nil {
+		t.Fatal(err)
+	}
+	resp, out := doJSON(t, srv, "POST", "/api/admin/rules/C-0002/publish", super,
+		map[string]string{"project": "demo"}, true)
+	if resp.StatusCode != 200 || out["id"] != "C-0002" {
+		t.Fatalf("发布应 200 且取号 C-0002: %d %v", resp.StatusCode, out)
+	}
+}
+
+func fmtInt(n int64) string { return strconv.FormatInt(n, 10) }

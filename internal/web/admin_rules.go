@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"siptrace/internal/auth"
+	"siptrace/internal/config"
 	"siptrace/internal/rules"
 	"siptrace/internal/store"
 )
@@ -40,10 +41,11 @@ func (b ruleBody) toRule(project, id string, createdAt int64) rules.CustomRule {
 	}
 }
 
-// handleAdminListRules 自定义规则列表（管理台），只查当前管理员可管理的项目。
+// handleAdminListRules 自定义规则列表（管理台），只查当前管理员可管理的项目；
+// project=__global__（仅超管）读全局默认规则。
 func handleAdminListRules(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		project, ok := resolveProject(w, r, r.URL.Query().Get("project"), true)
+		project, ok := resolveKBProject(w, r, r.URL.Query().Get("project"))
 		if !ok {
 			return
 		}
@@ -61,10 +63,14 @@ func handleAdminListRules(st *store.Store) http.HandlerFunc {
 }
 
 // handleAdminCreateRule 新建自定义规则：ID 在项目内自增，收尾引擎下次评估即生效。
+// 全局默认规则只读（400）。
 func handleAdminCreateRule(st *store.Store, svc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		project, ok := resolveProject(w, r, r.URL.Query().Get("project"), true)
+		project, ok := resolveKBProject(w, r, r.URL.Query().Get("project"))
 		if !ok {
+			return
+		}
+		if rejectGlobalWrite(w, project) {
 			return
 		}
 		body := newRuleBody()
@@ -90,10 +96,14 @@ func handleAdminCreateRule(st *store.Store, svc *auth.Service) http.HandlerFunc 
 }
 
 // handleAdminUpdateRule 整份编辑自定义规则；规则不属于当前项目 → 404。
+// 全局默认规则只读（400）。
 func handleAdminUpdateRule(st *store.Store, svc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		project, ok := resolveProject(w, r, r.URL.Query().Get("project"), true)
+		project, ok := resolveKBProject(w, r, r.URL.Query().Get("project"))
 		if !ok {
+			return
+		}
+		if rejectGlobalWrite(w, project) {
 			return
 		}
 		id := r.PathValue("id")
@@ -126,10 +136,14 @@ func handleAdminUpdateRule(st *store.Store, svc *auth.Service) http.HandlerFunc 
 }
 
 // handleAdminSetRuleEnabled 启停自定义规则；规则不属于当前项目 → 404。
+// 全局默认规则只读（400）。
 func handleAdminSetRuleEnabled(st *store.Store, svc *auth.Service, enabled bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		project, ok := resolveProject(w, r, r.URL.Query().Get("project"), true)
+		project, ok := resolveKBProject(w, r, r.URL.Query().Get("project"))
 		if !ok {
+			return
+		}
+		if rejectGlobalWrite(w, project) {
 			return
 		}
 		id := r.PathValue("id")
@@ -153,10 +167,14 @@ func handleAdminSetRuleEnabled(st *store.Store, svc *auth.Service, enabled bool)
 }
 
 // handleAdminDeleteRule 删除自定义规则；规则不属于当前项目 → 404。
+// 全局默认规则只读（400）。
 func handleAdminDeleteRule(st *store.Store, svc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		project, ok := resolveProject(w, r, r.URL.Query().Get("project"), true)
+		project, ok := resolveKBProject(w, r, r.URL.Query().Get("project"))
 		if !ok {
+			return
+		}
+		if rejectGlobalWrite(w, project) {
 			return
 		}
 		id := r.PathValue("id")
@@ -174,5 +192,92 @@ func handleAdminDeleteRule(st *store.Store, svc *auth.Service) http.HandlerFunc 
 		}
 		svc.Audit(adminOf(r), project, "rule.delete", id, "{}", clientIP(r), time.Now())
 		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+// handleAdminPublishRule 把一条自定义规则发布（复制）到指定项目：超管把全局
+// 默认或某项目的规则复制成目标项目的自定义规则（ID 在目标项目内重新取号，
+// 内容整份复制）。目标项目已有同触发键规则时返回 409（显式处理冲突，
+// 不做静默覆盖——规则影响诊断结论，覆盖必须可见）。
+func handleAdminPublishRule(st *store.Store, svc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := requireSuper(w, r); !ok {
+			return
+		}
+		id := r.PathValue("id")
+		var body struct {
+			Project string `json:"project"`
+		}
+		if !decodeAdminBody(w, r, &body) {
+			return
+		}
+		target := strings.TrimSpace(body.Project)
+		if err := config.ValidateProjectName(target); err != nil {
+			adminErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if target == store.GlobalProject {
+			adminErr(w, http.StatusBadRequest, "目标不能是全局默认")
+			return
+		}
+		// 来源规则允许来自任意作用域（ID 是项目内编号，跨项目可能重名）：
+		// 依次在目标与全局作用域查找。
+		src, ok, err := st.GetCustomRule(target, id)
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "查询规则失败")
+			return
+		}
+		if !ok {
+			src, ok, err = st.GetCustomRule(store.GlobalProject, id)
+			if err != nil {
+				adminErr(w, http.StatusInternalServerError, "查询规则失败")
+				return
+			}
+		}
+		if !ok {
+			// 最后按 title 在全局与所有项目间兜底查一次（发布入口从列表行发起，
+			// 携带的 id 一定存在于某个作用域；这里防御直接构造请求的调用）。
+			var found bool
+			var ferr error
+			src, found, ferr = st.FindCustomRuleByID(id)
+			if ferr != nil {
+				adminErr(w, http.StatusInternalServerError, "查询规则失败")
+				return
+			}
+			if !found {
+				adminErr(w, http.StatusNotFound, "not_found")
+				return
+			}
+		}
+		now := time.Now()
+		rule := src
+		rule.Project = target
+		rule.ID = ""     // 目标项目内重新取号
+		rule.CreatedAt = now.UnixMilli()
+		if err := rules.ValidateCustomRule(rule); err != nil {
+			adminErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// 同触发键冲突检查（项目内启用中的规则）。
+		existing, err := st.ActiveCustomRules(target)
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "查询目标项目规则失败")
+			return
+		}
+		for _, e := range existing {
+			if e.RuleIDsKey() == rule.RuleIDsKey() {
+				adminErr(w, http.StatusConflict, "目标项目已有同触发键的规则（"+e.ID+"）；请先修改或停用它")
+				return
+			}
+		}
+		newID, err := st.CreateCustomRule(rule)
+		if err != nil {
+			log.Printf("管理台发布规则失败: %v", err)
+			adminErr(w, http.StatusInternalServerError, "写入目标项目规则失败")
+			return
+		}
+		svc.Audit(adminOf(r), target, "rule.publish", newID,
+			auditDetail(map[string]any{"from": src.Project, "srcID": src.ID, "title": rule.Title}), clientIP(r), now)
+		adminJSON(w, http.StatusOK, map[string]any{"ok": true, "id": newID})
 	}
 }

@@ -35,7 +35,7 @@ func resolveProject(w http.ResponseWriter, r *http.Request, project string, requ
 		return "", false
 	}
 	if project != "" {
-		if err := config.ValidateTenantName("project", project); err != nil {
+		if err := config.ValidateProjectName(project); err != nil {
 			adminErr(w, http.StatusBadRequest, err.Error())
 			return "", false
 		}

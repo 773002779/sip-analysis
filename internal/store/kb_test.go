@@ -231,3 +231,119 @@ func TestAIJobSymptomRoundTrip(t *testing.T) {
 		t.Fatalf("出队异常: id=%q symptom=%q ok=%v err=%v", id, symptom, ok, err)
 	}
 }
+
+// TestKBGlobalFallback M9 全局两层：项目命中优先，未命中回落 __global__；
+// 全局条目只读语义由 Web 层保证，这里钉住存储回落。
+func TestKBGlobalFallback(t *testing.T) {
+	st := openTestStore(t)
+	fp := "R-MEDIA-03@natsim→ua-b"
+	gl := KBEntry{Project: GlobalProject, Fingerprint: fp, RootCause: "全局已知根因", CreatedAt: 1}
+	if _, err := st.InsertKB(gl); err != nil {
+		t.Fatal(err)
+	}
+	// 项目未命中 → 回落全局。
+	hits, err := st.KBByFingerprintEffective("demo", fp)
+	if err != nil || len(hits) != 1 || hits[0].Project != GlobalProject {
+		t.Fatalf("应回落全局条目: %v %v", hits, err)
+	}
+	// 项目命中 → 不再回落（也看不到全局条目）。
+	if _, err := st.InsertKB(KBEntry{Project: "demo", Fingerprint: fp, RootCause: "项目根因", CreatedAt: 2}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err = st.KBByFingerprintEffective("demo", fp)
+	if err != nil || len(hits) != 1 || hits[0].Project != "demo" {
+		t.Fatalf("项目命中应优先且独占: %v %v", hits, err)
+	}
+	// 其它项目仍回落全局。
+	hits, _ = st.KBByFingerprintEffective("other", fp)
+	if len(hits) != 1 || hits[0].Project != GlobalProject {
+		t.Fatalf("其它项目应回落全局: %v", hits)
+	}
+}
+
+// TestCustomRulesGlobalShadowing M9 规则两层：全局启用规则并入项目评估集，
+// 同触发键（rule_ids|segment|sip_code）项目规则遮蔽全局规则。
+func TestCustomRulesGlobalShadowing(t *testing.T) {
+	st := openTestStore(t)
+	mk := func(project, id string, ruleIDs []string, segment string) rules.CustomRule {
+		return rules.CustomRule{Project: project, ID: id, Title: "T-" + id, Severity: rules.SeverityImportant,
+			Confidence: 0.9, Problem: true, RuleIDs: ruleIDs, Segment: segment,
+			Text: "t", Cause: "c", Enabled: true, CreatedAt: 9}
+	}
+	// 全局两条：G1 与项目同键、G2 独有。
+	if err := st.SaveCustomRule(mk(GlobalProject, "C-0001", []string{"R-X"}, "a→b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCustomRule(mk(GlobalProject, "C-0002", []string{"R-Y"}, "")); err != nil {
+		t.Fatal(err)
+	}
+	// 项目一条：与 G1 同键（覆盖）。
+	if err := st.SaveCustomRule(mk("demo", "C-0001", []string{"R-X"}, "a→b")); err != nil {
+		t.Fatal(err)
+	}
+	eff, err := st.ActiveCustomRulesEffective("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eff) != 2 {
+		t.Fatalf("应 2 条（项目 C-0001 + 全局 C-0002），得 %d: %+v", len(eff), eff)
+	}
+	if eff[0].Project != "demo" || eff[0].ID != "C-0001" {
+		t.Fatalf("项目规则应在前: %+v", eff[0])
+	}
+	if eff[1].Project != GlobalProject || eff[1].ID != "C-0002" {
+		t.Fatalf("全局独有规则应并入: %+v", eff[1])
+	}
+	// 空项目（default）也回落全局。
+	eff, err = st.ActiveCustomRulesEffective("default")
+	if err != nil || len(eff) != 2 {
+		t.Fatalf("default 项目应吃全局 2 条: %d %v", len(eff), err)
+	}
+	// RuleIDsKey：触发键稳定（乱序 rule_ids 归一）。
+	a := mk("p1", "C-0001", []string{"R-B", "R-A"}, "s1")
+	b := mk("p2", "C-0001", []string{"R-A", "R-B"}, "s1")
+	if a.RuleIDsKey() != b.RuleIDsKey() {
+		t.Fatalf("同键规则应相等: %q vs %q", a.RuleIDsKey(), b.RuleIDsKey())
+	}
+}
+
+// TestFindCustomRuleByID 跨作用域按 ID 查规则：全局优先。
+func TestFindCustomRuleByID(t *testing.T) {
+	st := openTestStore(t)
+	mk := func(project, id string) rules.CustomRule {
+		return rules.CustomRule{Project: project, ID: id, Title: "T", Severity: rules.SeverityImportant,
+			Confidence: 0.9, Problem: true, RuleIDs: []string{"R-X"}, Text: "t", Enabled: true, CreatedAt: 9}
+	}
+	if err := st.SaveCustomRule(mk("zeta", "C-0001")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCustomRule(mk(GlobalProject, "C-0001")); err != nil {
+		t.Fatal(err)
+	}
+	r, ok, err := st.FindCustomRuleByID("C-0001")
+	if err != nil || !ok {
+		t.Fatalf("应找到: %v %v", ok, err)
+	}
+	if r.Project != GlobalProject {
+		t.Fatalf("全局应优先: %+v", r)
+	}
+	if _, ok, _ := st.FindCustomRuleByID("C-9999"); ok {
+		t.Fatal("不存在的 ID 不应找到")
+	}
+}
+
+// TestGetKBAny 跨作用域读案例（发布用）。
+func TestGetKBAny(t *testing.T) {
+	st := openTestStore(t)
+	id, err := st.InsertKB(KBEntry{Project: "demo", Fingerprint: "fp1", RootCause: "r", CreatedAt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, ok, err := st.GetKBAny(id)
+	if err != nil || !ok || e.Project != "demo" {
+		t.Fatalf("跨作用域读取失败: %v %v %v", e, ok, err)
+	}
+	if _, ok, _ := st.GetKBAny(9999); ok {
+		t.Fatal("不存在的案例不应找到")
+	}
+}

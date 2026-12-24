@@ -89,6 +89,16 @@ export const adminApi = {
   putEnvComponents: (project, env, components) => request('PUT', envBase(project, env), { components }),
   deleteEnvComponents: (project, env) => request('DELETE', envBase(project, env)),
 
+  // 组件自动登记（M9）：采集点列表（含 agent/HEP 来源）与候选组件。
+  envAgents: (project, env) =>
+    request('GET', `/api/admin/envs/${enc(project)}/${enc(env)}/agents`),
+  candidates: (project, env, status) =>
+    request('GET', `/api/admin/envs/${enc(project)}/${enc(env)}/candidates` + qs({ status })),
+  confirmCandidate: (project, env, ip, name, role) =>
+    request('POST', `/api/admin/envs/${enc(project)}/${enc(env)}/candidates/confirm`, { ip, name, role }),
+  ignoreCandidate: (project, env, ip) =>
+    request('POST', `/api/admin/envs/${enc(project)}/${enc(env)}/candidates/ignore` + qs({ ip }), {}),
+
   admins: () => request('GET', '/api/admin/admins'),
   createAdmin: (username, project, password) =>
     request('POST', '/api/admin/admins', { username, project, password }),
@@ -106,6 +116,7 @@ export const adminApi = {
   createKB: (project, entry) => request('POST', '/api/admin/kb' + qs({ project }), entry),
   updateKB: (project, id, entry) => request('PUT', `/api/admin/kb/${id}` + qs({ project }), entry),
   deleteKB: (project, id) => request('DELETE', `/api/admin/kb/${id}` + qs({ project })),
+  publishKB: (id, project) => request('POST', `/api/admin/kb/${id}/publish`, { project }),
 
   rules: (project) => request('GET', '/api/admin/rules' + qs({ project })),
   createRule: (project, rule) => request('POST', '/api/admin/rules' + qs({ project }), rule),
@@ -114,6 +125,7 @@ export const adminApi = {
   setRuleEnabled: (project, id, enabled) =>
     request('POST', `/api/admin/rules/${enc(id)}/${enabled ? 'enable' : 'disable'}` + qs({ project }), {}),
   deleteRule: (project, id) => request('DELETE', `/api/admin/rules/${enc(id)}` + qs({ project })),
+  publishRule: (id, project) => request('POST', `/api/admin/rules/${enc(id)}/publish`, { project }),
 
   // 诊断 Skill：scope 为 'global' 或 'project:<项目名>'。
   skill: (scope) => request('GET', '/api/admin/skill' + qs({ scope })),

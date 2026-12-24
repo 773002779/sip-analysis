@@ -33,6 +33,17 @@ func resolveSkillScope(w http.ResponseWriter, r *http.Request, scope string) (st
 	return scope, true
 }
 
+// rejectGlobalSkillWrite 全局作用域只读（M9）：保存/回滚/启停/恢复内置全部
+// 拒绝，返回 400 并说明改法（在项目作用域建覆盖）。全局内容由
+// skill.Bootstrap 维护（内置手册升级），不经管理台改写。
+func rejectGlobalSkillWrite(w http.ResponseWriter, scope string) bool {
+	if scope == skill.ScopeGlobal {
+		adminErr(w, http.StatusBadRequest, "全局 Skill 只读：请在项目作用域创建覆盖（scope=project:<项目>）")
+		return true
+	}
+	return false
+}
+
 // auditSkill 写 Skill 变更审计：项目取作用域所属项目（全局为空），内容不进审计。
 func auditSkill(r *http.Request, svc *auth.Service, scope, action, detail string) {
 	project, _ := skill.ParseScope(scope)
@@ -132,6 +143,9 @@ func handleAdminSaveSkill(svc *skill.Service, authSvc *auth.Service) http.Handle
 		if !ok {
 			return
 		}
+		if rejectGlobalSkillWrite(w, scope) {
+			return
+		}
 		v, err := svc.Save(scope, body.Content, strings.TrimSpace(body.Note), adminUsername(r), time.Now().UnixMilli())
 		if err != nil {
 			adminErr(w, http.StatusBadRequest, err.Error())
@@ -154,6 +168,9 @@ func handleAdminRestoreSkill(svc *skill.Service, authSvc *auth.Service) http.Han
 		}
 		scope, ok := resolveSkillScope(w, r, body.Scope)
 		if !ok {
+			return
+		}
+		if rejectGlobalSkillWrite(w, scope) {
 			return
 		}
 		v, err := svc.Restore(scope, version, adminUsername(r), time.Now().UnixMilli())
@@ -181,6 +198,9 @@ func handleAdminSkillEnabled(svc *skill.Service, authSvc *auth.Service) http.Han
 		if !ok {
 			return
 		}
+		if rejectGlobalSkillWrite(w, scope) {
+			return
+		}
 		if err := svc.SetEnabled(scope, body.Enabled, adminUsername(r), time.Now().UnixMilli()); err != nil {
 			adminErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -206,6 +226,9 @@ func handleAdminSkillBuiltin(svc *skill.Service, authSvc *auth.Service) http.Han
 		}
 		scope, ok := resolveSkillScope(w, r, body.Scope)
 		if !ok {
+			return
+		}
+		if rejectGlobalSkillWrite(w, scope) {
 			return
 		}
 		v, err := svc.ResetBuiltin(scope, adminUsername(r), time.Now().UnixMilli())

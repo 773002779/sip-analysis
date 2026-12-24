@@ -1,0 +1,140 @@
+# 09 · M9：管理台运营优化——全局两层、组件自动登记、sngrep 时间流拓扑
+
+M9 是验收后收集的 7 项体验/功能优化，围绕三条主线：
+
+1. **全局两层配置**：知识库 / 自定义规则 / 诊断 Skill 分「全局默认（只读）」与
+   「项目自定义」两层，诊断回落（项目 → 全局），项目同触发键规则遮蔽全局；
+2. **组件自动登记**：上报数据里的未登记 IP 自动成为候选组件（含采集来源
+   agent/HEP 标注），管理台确认后并入组件清单，拓扑不再出现无来由的 unknown；
+3. **信令拓扑重做**：修复梯形图空白（echarts 6 `api.coord` 兼容问题），升级为
+   sngrep 风格「时间流」主视图，媒体带按 B2BUA 腿（A腿/B腿）分组标注。
+
+## 1. 管理台大模型 Key（无代码改动，配置解锁）
+
+Key 录入功能 M7.2 已完整实现（管理台 → 项目参数 → 模型 Key）。它被禁用是因为
+server.yaml 未配置 `admin.master_key`——**主密钥不是模型 Key 本身**，是用于加密
+模型 Key 的 AES-256 密钥：
+
+- 模型 Key 密文存 SQLite `settings` 表（`enc:v1:` 前缀，AES-256-GCM），
+  响应只回「是否已录入 + 末 4 位掩码」，明文不进日志/审计/响应；
+- 主密钥只放 server.yaml（64 位 hex 或 32 字节 base64），生成：
+  `openssl rand -hex 32`；
+- 配置后立即生效：`admin:` 段加 `master_key`，重启 server，管理台 Key 输入框
+  解锁 → 录入 → 掩码回显 → 运行时下一个 AI 任务即用新 Key（无需重启）。
+
+## 2. 知识库 / 规则 / Skill 全局两层
+
+### 2.1 语义
+
+| 层 | 作用域 | 读写 | 诊断时行为 |
+|---|---|---|---|
+| 全局默认 | `__global__`（KB/规则）/ `global`（Skill） | 只读（仅超管可见；写操作 400） | 项目未命中时回落 |
+| 项目自定义 | 各项目 | 项目管理员管理自己的；超管任意 | 优先于全局 |
+
+- **知识库**：指纹匹配 `项目 → __global__` 两级回落
+  （`store.KBByFingerprintEffective`）；命中计数（BumpKBHits）只累计到项目层，
+  全局条目只读。
+- **自定义规则**：评估集 = 项目启用规则 + 全局启用规则中未被「同触发键」
+  遮蔽者（触发键 = rule_ids 排序 + segment + sip_code，
+  `rules.CustomRule.RuleIDsKey` / `store.ActiveCustomRulesEffective`）。
+  项目同键规则**覆盖**（而非叠加）全局规则。
+- **Skill**：`skill.Effective` 的 project → global 回落不变；全局改为只读
+  （服务端四个写接口对 `scope=global` 一律 400；内容由 `skill.Bootstrap`
+  随内置手册维护），项目覆盖整体替换全局（原语义）。
+
+### 2.2 管理台
+
+- 知识库 / 规则页作用域下拉增加「全局默认（只读）」；全局条目隐藏编辑/删除，
+  提供：
+  - **复制为项目自定义**：预填新建表单（落到当前选中的项目）；
+  - **发布到项目**（仅超管）：`POST /api/admin/kb/{id}/publish`
+    / `POST /api/admin/rules/{id}/publish`，一次复制到目标项目。KB 按指纹
+    定位（目标已有同指纹条目则更新）；规则在目标项目重新取号（C-%04d），
+    目标已有同触发键规则 → 409 显式冲突（规则影响诊断结论，不做静默覆盖）。
+- Skill 页全局作用域隐藏编辑/保存/回滚/启停，显示只读提示。
+- 项目名保留字：`__global__` 不能被项目占用（`config.ValidateProjectName`，
+  项目创建/更新/参数接口统一拒绝）。
+
+## 3. 组件自动登记与采集来源
+
+### 3.1 采集来源标注（agents.source）
+
+- `agents` 表新增 `source` 列（M9 迁移，幂等，旧行默认 'agent'）：
+  - gRPC sidecar 上报（`UpsertAgent` / `TouchAgent`）→ `agent`；
+  - HEP capture-id 直报（`UpsertAgentHEP` / `TouchAgentSrc(hep)`）→ `hep`；
+- 已有行来源不降级：同一 agent_id 先后经两条路上报保留首次登记值；
+  管理台可手工修正（后续可加接口，当前 DB 层 `SetAgentSource` 就绪）。
+- 管理台「环境组件」页新增**采集点列表**：agent_id、主机、采集方式徽章
+  （HEP 直报 / agent 抓包）、最近上报、在线状态（2 分钟口径同概览）。
+
+### 3.2 未登记 IP 候选（component_candidates）
+
+- 上报路径（`Runtime.registerCandidates`）把本批信令/流中**未命中组件清单**
+  的 IP upsert 进 `component_candidates(project, env, ip)`：
+  含首次/最近观测时间、观测采集点（agent_id）与采集来源；尽力而为，
+  失败只记日志不影响落库；
+- 已被管理员**忽略**的 IP 不再复活（`status='ignored'` 不被上报覆盖）；
+- 管理台「环境组件」页新增候选表：
+  - **确认**：填组件名 + 角色 → 并入该 (project, env) 的 `env_configs`
+    组件清单（无覆盖时以全局清单为底复制一份）→ 删候选 → 失效清单缓存
+    （`InventoryProvider.Invalidate`），后续拓扑/诊断立即识别；
+  - **忽略**：标记后不再提醒。
+- API：`GET /api/admin/envs/{p}/{e}/agents`、
+  `GET /api/admin/envs/{p}/{e}/candidates`、
+  `POST /api/admin/envs/{p}/{e}/candidates/confirm`、
+  `POST /api/admin/envs/{p}/{e}/candidates/ignore`。
+
+### 3.3 对拓扑 unknown 的改善
+
+未登记 IP 在拓扑里仍以 IP 自成节点（role=unknown，图不丢流量），但现在会
+**自动出现在候选列表**——确认一次即永久归属组件，unknown 从「无解」变成
+「一次确认」。
+
+## 4. 通话列表去 AI 按钮
+
+列表页删除「AI 诊断」按钮与内联诊断表单（AI 状态列保留展示）；诊断入口统一
+收敛到通话详情页「根因与诊断」面板（症状驱动再诊断语义不变）。
+
+## 5. 信令拓扑：sngrep 时间流 + A/B 腿
+
+### 5.1 空白根因与修复
+
+`be337e9` 上线的梯形图从未在浏览器验证过。根因：**echarts 6 的 custom series
+在 `coordinateSystem: 'none'` 下 `api.coord` 不是函数**——renderItem 第一行
+`api.coord([x, y])` 即抛错，整图空白（本地可复现：SSR 渲染同配置抛
+`TypeError: api.coord is not a function or its return value is not iterable`）。
+修复：LadderChart.vue 的 renderItem 全部改为像素直绘（ladderModel 产出的即
+画布坐标，本就无需坐标换算）。
+
+### 5.2 sngrep 式时间流（详情页主视图）
+
+- 详情页「信令拓扑（时间流）」成为唯一拓扑主视图：组件泳道列（首次出现定序）
+  + 消息自上而下按时间排布 + Δt 标注 + 方法/状态 Homer 色卡 + 媒体点线带；
+- 旧的两张组件弧线图（CallTopology/topoModel.js）整体移除。
+
+### 5.3 A/B 腿标注
+
+- B2BUA 组通话（`group.members` ≥ 2，按通话起始时间升序）时：
+  第一条腿 = A 腿、第二条 = B 腿；媒体带前置 `[A腿]`/`[B腿]` 徽标并按腿
+  着色（A 绿 `#0e9f6e`、B 紫 `#7c3aed`；丢包仍红优先）；
+- 单通话 / 无法判定 CallID 归属时不标（行为与 M8 一致）；
+- 判定依据：streams 行自带 `CallID`（组内成员的 CallID），前端
+  `ladderModel.legOf(callID, members)` 纯函数可单测。
+
+## 6. 配置与迁移汇总
+
+| 项 | 内容 | 默认 |
+|---|---|---|
+| 迁移 | `agents.source` 加列；`component_candidates` 建表 | 幂等，旧行 source='agent' |
+| server.yaml | `admin.master_key`（主密钥，解锁 AI Key 录入） | 空 = Key 功能禁用（原行为） |
+| 保留名 | 项目名 `__global__` | 创建/更新拒绝 |
+| API | KB/rules publish ×2；env agents/candidates ×4 | admin 会话内 |
+
+## 7. 测试覆盖
+
+- store：KB 全局回落（项目优先/独占/其它项目回落）、规则两层遮蔽
+  （同键覆盖、独有并入、default 回落、触发键归一）、跨作用域查找
+  （GetKBAny/FindCustomRuleByID 全局优先）、agents 来源登记/刷新不降级/
+  手工修正、候选登记/幂等刷新/忽略不复活/确认删除/租户隔离；
+- web：Skill 全局只读 400（四写接口）+ 项目作用域不受影响 + 审计不含内容；
+- 前端：ladderModel 腿归属/腿徽标着色/无组不标（29 项 node 测试全绿）。

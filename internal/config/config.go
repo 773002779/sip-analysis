@@ -50,6 +50,16 @@ func validateName(kind, v string) error {
 	return nil
 }
 
+// ValidateProjectName 在租户名校验之上禁止全局保留名 __global__：它是
+// 知识库/自定义规则全局默认条目的保留作用域（store.GlobalProject），
+// 用户项目不得占用，否则诊断回落会把全局条目误归到这个项目。
+func ValidateProjectName(v string) error {
+	if v == "__global__" {
+		return errors.New("项目名 __global__ 为全局默认保留名，不能使用")
+	}
+	return validateName("project", v)
+}
+
 // AgentConfig 是 agent 角色配置。
 type AgentConfig struct {
 	AgentID           string `yaml:"agent_id"`

@@ -1,19 +1,15 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { analyzeCall, callDetail } from '../api'
-import CallTopology from '../components/CallTopology.vue'
 import LadderChart from '../components/LadderChart.vue'
 import RawModal from '../components/RawModal.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
-import { deriveTopo } from '../topoModel.js'
 
 const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
-const sigOpen = ref(false) // 「信令拓扑（组件图）」折叠项：ladder 已是主视图，默认收起
-const mediaOpen = ref(false) // 「媒体路径（组件图）」同理
-const ladderOpen = ref(true) // 「信令梯形图」主视图默认展开
+const ladderOpen = ref(true) // 「信令拓扑（时间流）」主视图默认展开
 const ladderDensity = ref('full') // ladder 行密度：full（带 Δt）/ compact
 const modalRow = ref(null) // 时序表弹框中的报文行；null 表示关闭
 
@@ -27,10 +23,15 @@ function pickLadder({ kind, e }) {
 async function load() { data.value = await callDetail(props.id) }
 onMounted(load)
 
-// 两张拓扑图（信令/媒体）共用同一份 topology/streams 数据；这里先推导一次，
-// 只用于各自的空态判断（对应连线为空即无观测），画图由 CallTopology 自己完成。
-const derived = computed(() => (data.value ? deriveTopo(data.value.topology, data.value.streams || []) : null))
-const hasTopo = computed(() => !!derived.value && derived.value.nodes.length > 0)
+// B2BUA 组信息传给 ladder：members 按起始时间升序（A 腿先建立）——媒体带
+// 的 A腿/B腿 徽标按这个顺序判定（M9）。单通话（无组）传 null。
+const groupInfo = computed(() => {
+  const g = data.value?.group
+  if (!g || !g.members || g.members.length < 2) return null
+  const byStart = new Map((g.calls || []).map((c) => [c.CallID, c.StartedAt || 0]))
+  const members = [...g.members].sort((a, b) => (byStart.get(a) || 0) - (byStart.get(b) || 0))
+  return { groupId: g.groupId, members }
+})
 
 async function runAnalyze(symptom = '') {
   try {
@@ -143,47 +144,23 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
       <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
     </div>
 
-    <!-- 信令梯形图（Homer 风格重做，M8）：组件泳道 + 时间行，信令实线/媒体点线；
-         点击消息弹原文，△t 逐行标注。旧的两张拓扑图降级为折叠项（默认收起）。 -->
+    <!-- 信令拓扑（时间流，sngrep 风格，M9）：组件泳道 + 消息自上而下按时间排布，
+         信令实线/媒体点线；B2BUA 组媒体带带 A腿/B腿 徽标；点击消息弹原文。 -->
     <div class="card">
       <h3 class="card-toggle" :aria-expanded="ladderOpen" @click="ladderOpen = !ladderOpen">
-        <span>信令梯形图</span>
+        <span>信令拓扑（时间流）<span class="meta" style="margin-left:8px;font-weight:400">sngrep 风格：上→下为时间先后</span></span>
         <span class="toggle-hint">{{ ladderOpen ? '收起 ▾' : '展开 ▸' }}</span>
       </h3>
       <div v-if="ladderOpen">
         <div v-if="seq.length" class="ladder-toolbar">
           <label><input type="radio" value="full" v-model="ladderDensity" /> 完整</label>
           <label><input type="radio" value="compact" v-model="ladderDensity" /> 紧凑</label>
-          <span class="meta">实线=信令 · 虚线=媒体 · 点击消息看原文</span>
+          <span class="meta">实线=信令 · 虚线=媒体 · [A腿]/[B腿]=B2BUA 两侧 · 点击消息看原文</span>
         </div>
         <LadderChart v-if="seq.length" :topo="data.topology" :msgs="data.msgs || []"
-          :streams="data.streams || []" :compact="ladderDensity === 'compact'" @pick="pickLadder" />
+          :streams="data.streams || []" :group="groupInfo" :compact="ladderDensity === 'compact'"
+          @pick="pickLadder" />
         <p v-else class="empty">无信令观测</p>
-      </div>
-    </div>
-
-    <!-- 拓扑分图（旧视图，降级保留）：信令与媒体各一张，共用节点布局 -->
-    <div class="card">
-      <h3 class="card-toggle" :aria-expanded="sigOpen" @click="sigOpen = !sigOpen">
-        <span>信令拓扑（组件图）</span>
-        <span class="toggle-hint">{{ sigOpen ? '收起 ▾' : '展开 ▸' }}</span>
-      </h3>
-      <div v-if="sigOpen">
-        <CallTopology v-if="hasTopo && derived.signaling.length" :topo="data.topology"
-          :streams="data.streams || []" mode="signaling" />
-        <p v-else class="empty">无信令拓扑观测</p>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3 class="card-toggle" :aria-expanded="mediaOpen" @click="mediaOpen = !mediaOpen">
-        <span>媒体路径（组件图）</span>
-        <span class="toggle-hint">{{ mediaOpen ? '收起 ▾' : '展开 ▸' }}</span>
-      </h3>
-      <div v-if="mediaOpen">
-        <CallTopology v-if="hasTopo && derived.media.length" :topo="data.topology"
-          :streams="data.streams || []" mode="media" />
-        <p v-else class="empty">无媒体路径观测</p>
       </div>
     </div>
 

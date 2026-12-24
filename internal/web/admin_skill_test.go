@@ -85,47 +85,37 @@ func TestSkillSuperLifecycle(t *testing.T) {
 	if out["source"] != "global" || eff["version"] != float64(1) || eff["content"] != skill.BuiltinDefault {
 		t.Fatalf("初始有效 Skill 应为内置 v1: %v", out)
 	}
+	// M9 全局只读：保存/回滚/恢复内置/启停全部 400，全局保持内置 v1。
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{"PUT", "/api/admin/skill", map[string]string{"scope": "global", "content": "改过的手册"}},
+		{"POST", "/api/admin/skill/versions/1/restore", map[string]string{"scope": "global"}},
+		{"POST", "/api/admin/skill/builtin", map[string]string{"scope": "global"}},
+		{"PUT", "/api/admin/skill/enabled", map[string]any{"scope": "global", "enabled": false}},
+	} {
+		if resp, _ := doJSON(t, srv, tc.method, tc.path, super, tc.body, true); resp.StatusCode != 400 {
+			t.Fatalf("全局 %s %s 应 400 只读: %d %v", tc.method, tc.path, resp.StatusCode, tc.body)
+		}
+	}
+	if out := get("global"); out["source"] != "global" {
+		t.Fatalf("全局只读后仍应是 global 来源: %v", out)
+	}
+	// 项目作用域写操作不受影响：保存 → 项目版本生效（回落语义在 Effective）。
 	resp, out := doJSON(t, srv, "PUT", "/api/admin/skill", super,
-		map[string]string{"scope": "global", "content": "改过的手册"}, true)
-	if resp.StatusCode != 200 || out["version"] != float64(2) {
-		t.Fatalf("保存应为 v2: %d %v", resp.StatusCode, out)
+		map[string]string{"scope": "project:demo", "content": "项目手册"}, true)
+	if resp.StatusCode != 200 || out["version"] != float64(1) {
+		t.Fatalf("项目保存应为 v1: %d %v", resp.StatusCode, out)
 	}
-	resp, out = doJSON(t, srv, "POST", "/api/admin/skill/versions/1/restore", super,
-		map[string]string{"scope": "global"}, true)
-	if resp.StatusCode != 200 || out["version"] != float64(3) {
-		t.Fatalf("回滚应为 v3: %d %v", resp.StatusCode, out)
-	}
-	resp, out = doJSON(t, srv, "POST", "/api/admin/skill/builtin", super,
-		map[string]string{"scope": "global"}, true)
-	if resp.StatusCode != 200 || out["version"] != float64(4) {
-		t.Fatalf("恢复内置应为 v4: %d %v", resp.StatusCode, out)
-	}
-	resp, out = doJSON(t, srv, "GET", "/api/admin/skill/versions?scope=global", super, nil, false)
-	if resp.StatusCode != 200 || len(out["versions"].([]any)) != 4 {
-		t.Fatalf("版本历史应有 4 个: %d %v", resp.StatusCode, out)
-	}
-	if resp, _ := doJSON(t, srv, "PUT", "/api/admin/skill/enabled", super,
-		map[string]any{"scope": "global", "enabled": false}, true); resp.StatusCode != 200 {
-		t.Fatalf("停用失败: %d", resp.StatusCode)
-	}
-	if out := get("global"); out["source"] != "none" || out["effective"] != nil {
-		t.Fatalf("全局停用后应无 Skill: %v", out)
-	}
-	// 审计记录每个写操作，且不含 Skill 内容。
+	// 审计不含 Skill 内容。
 	rows, err := st.ListAudit("", 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actions := map[string]bool{}
 	for _, r := range rows {
-		actions[r.Action] = true
-		if strings.Contains(r.Detail, "改过的手册") {
+		if strings.Contains(r.Detail, "改过的手册") || strings.Contains(r.Detail, "项目手册") {
 			t.Fatalf("审计不得包含 Skill 内容: %+v", r)
-		}
-	}
-	for _, a := range []string{"skill.save", "skill.restore", "skill.builtin", "skill.disable"} {
-		if !actions[a] {
-			t.Fatalf("缺少审计 %s: %v", a, actions)
 		}
 	}
 }

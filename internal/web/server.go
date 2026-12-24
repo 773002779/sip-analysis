@@ -82,23 +82,31 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminGetEnvComponents(st, o.ServerConfig.Topology.Components)))
 		mux.HandleFunc("PUT /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminPutEnvComponents(st, o.Admin, o.Inventories)))
 		mux.HandleFunc("DELETE /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminDeleteEnvComponents(st, o.Admin, o.Inventories)))
+		// 组件自动登记（M9）：采集点列表（含 agent/HEP 来源）、候选组件列表/确认/忽略。
+		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/agents", adminAuth(o.Admin, handleAdminGetEnvAgents(st)))
+		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/candidates", adminAuth(o.Admin, handleAdminListCandidates(st)))
+		mux.HandleFunc("POST /api/admin/envs/{project}/{env}/candidates/confirm", adminAuth(o.Admin, handleAdminConfirmCandidate(st, o.Admin, o.Inventories, o.ServerConfig.Topology.Components)))
+		mux.HandleFunc("POST /api/admin/envs/{project}/{env}/candidates/ignore", adminAuth(o.Admin, handleAdminIgnoreCandidate(st, o.Admin)))
 		// 管理台：概览、项目增改、通话检索与反馈（项目隔离：越权 404）。
 		mux.HandleFunc("GET /api/admin/overview", adminAuth(o.Admin, handleAdminOverview(st, o.Admin, o.ServerConfig)))
 		mux.HandleFunc("POST /api/admin/projects", adminAuth(o.Admin, handleAdminCreateProject(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/projects/{name}", adminAuth(o.Admin, handleAdminUpdateProject(st, o.Admin)))
 		mux.HandleFunc("GET /api/admin/calls", adminAuth(o.Admin, handleAdminListCalls(st)))
 		mux.HandleFunc("POST /api/admin/calls/{callID}/feedback", adminAuth(o.Admin, handleAdminFeedback(st, o.Admin)))
-		// 知识库与自定义规则管理（项目隔离：越权 404）。
+		// 知识库与自定义规则管理（项目隔离：越权 404；全局默认 __global__ 仅超管
+		// 可读、只读）。publish：超管把一条条目复制到指定项目（全局两层 M9）。
 		mux.HandleFunc("GET /api/admin/kb", adminAuth(o.Admin, handleAdminListKB(st)))
 		mux.HandleFunc("POST /api/admin/kb", adminAuth(o.Admin, handleAdminCreateKB(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/kb/{id}", adminAuth(o.Admin, handleAdminUpdateKB(st, o.Admin)))
 		mux.HandleFunc("DELETE /api/admin/kb/{id}", adminAuth(o.Admin, handleAdminDeleteKB(st, o.Admin)))
+		mux.HandleFunc("POST /api/admin/kb/{id}/publish", adminAuth(o.Admin, handleAdminPublishKB(st, o.Admin)))
 		mux.HandleFunc("GET /api/admin/rules", adminAuth(o.Admin, handleAdminListRules(st)))
 		mux.HandleFunc("POST /api/admin/rules", adminAuth(o.Admin, handleAdminCreateRule(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/rules/{id}", adminAuth(o.Admin, handleAdminUpdateRule(st, o.Admin)))
 		mux.HandleFunc("POST /api/admin/rules/{id}/enable", adminAuth(o.Admin, handleAdminSetRuleEnabled(st, o.Admin, true)))
 		mux.HandleFunc("POST /api/admin/rules/{id}/disable", adminAuth(o.Admin, handleAdminSetRuleEnabled(st, o.Admin, false)))
 		mux.HandleFunc("DELETE /api/admin/rules/{id}", adminAuth(o.Admin, handleAdminDeleteRule(st, o.Admin)))
+		mux.HandleFunc("POST /api/admin/rules/{id}/publish", adminAuth(o.Admin, handleAdminPublishRule(st, o.Admin)))
 		if o.Skills != nil {
 			mux.HandleFunc("GET /api/admin/skill", adminAuth(o.Admin, handleAdminGetSkill(o.Skills, st)))
 			mux.HandleFunc("GET /api/admin/skill/versions", adminAuth(o.Admin, handleAdminSkillVersions(o.Skills)))

@@ -297,12 +297,12 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 	return q.st.SetAIJobStatus(callID, "done", "", now)
 }
 
-// evalCustomRules 加载该通话项目启用中的自定义规则（知识库反馈「写入规则」
-// 生成，按项目隔离）并在收尾时评估：组件段由 analysis.SegmentOf 计算
-// （规则包不依赖分析包），最终响应码取通话最后非 1xx 响应。inv 是该
-// 通话租户的组件清单。
+// evalCustomRules 加载该项目生效的自定义规则（知识库反馈「写入规则」
+// 生成；M9 两层：项目启用规则 + 全局默认中未被项目同键遮蔽的规则）并在
+// 收尾时评估：组件段由 analysis.SegmentOf 计算（规则包不依赖分析包），
+// 最终响应码取通话最后非 1xx 响应。inv 是该通话租户的组件清单。
 func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding, inv *topology.Inventory, project string) []rules.Finding {
-	rs, err := r.st.ActiveCustomRules(project)
+	rs, err := r.st.ActiveCustomRulesEffective(project)
 	if err != nil {
 		log.Printf("加载自定义规则失败: %v", err)
 		return nil

@@ -1,6 +1,8 @@
 <script setup>
-// RulesTab：自定义规则管理——项目选择 → 表格 → 新建/编辑（validateRuleForm
-// 拦截无条件规则）→ 启停/删除确认。
+// RulesTab：自定义规则管理（M9 全局两层）——作用域（全局默认 / 项目）切换；
+// 全局条目只读（可「复制为项目自定义」预填新建表单，超管可「发布到项目」）；
+// 项目条目全功能 CRUD。诊断回落：项目启用规则 + 全局默认中未被同触发键
+// 遮蔽的规则；同键项目规则覆盖全局。
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import { fmtTime, rulePayload, ruleToForm, validateRuleForm } from '../../adminModel'
@@ -10,12 +12,16 @@ const props = defineProps({
 })
 
 const isSuper = computed(() => props.me.role === 'super')
+const GLOBAL = '__global__' // 全局默认作用域（与服务端 store.GlobalProject 一致）
 const project = ref(isSuper.value ? '' : (props.me.project || ''))
 const projectOptions = ref([])
 
 const rules = ref([])
 const loading = ref(false)
 const error = ref('')
+const msg = ref('')
+
+const isGlobal = computed(() => project.value === GLOBAL)
 
 const editing = ref(null)   // null=关闭；{id: string|null}
 const form = ref(ruleToForm(null))
@@ -40,6 +46,7 @@ async function load() {
   }
   loading.value = true
   error.value = ''
+  msg.value = ''
   try {
     const out = await adminApi.rules(project.value)
     rules.value = Array.isArray(out.rules) ? out.rules : []
@@ -53,6 +60,13 @@ async function load() {
 function startCreate() {
   editing.value = { id: null }
   form.value = ruleToForm(null)
+  formErrs.value = {}
+}
+
+// 从现有条目预填新建表单（全局只读条目的「复制为项目自定义」）。
+function startCopy(r) {
+  editing.value = { id: null }
+  form.value = ruleToForm(r)
   formErrs.value = {}
 }
 
@@ -109,6 +123,21 @@ async function remove(r) {
   }
 }
 
+// 发布到项目：超管把当前条目复制到指定项目（目标项目重新取号；同触发键
+// 冲突时服务端 409 并提示）。
+async function publish(r) {
+  const target = window.prompt('发布（复制）到项目（项目英文标识）：')
+  if (!target) return
+  error.value = ''
+  msg.value = ''
+  try {
+    const out = await adminApi.publishRule(r.id, target.trim())
+    msg.value = `已发布规则 ${r.id} 到项目 ${target.trim()}（新 ID ${out.id}）`
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.message : `发布失败：${e.message}`
+  }
+}
+
 watch(project, load)
 onMounted(async () => {
   await loadProjects()
@@ -122,8 +151,9 @@ onMounted(async () => {
 
     <div class="filters">
       <div v-if="isSuper" class="field">
-        <label>项目</label>
-        <select v-model="project" style="min-width:200px">
+        <label>作用范围</label>
+        <select v-model="project" style="min-width:220px">
+          <option :value="GLOBAL">全局默认（只读，项目未覆盖时生效）</option>
           <option v-for="p in projectOptions" :key="p.name" :value="p.name">{{ p.displayName || p.name }}（{{ p.name }}）</option>
         </select>
       </div>
@@ -132,13 +162,15 @@ onMounted(async () => {
         <input type="text" :value="project" disabled style="min-width:160px" />
       </div>
       <div class="actions">
-        <button class="btn btn-primary btn-sm" @click="startCreate" :disabled="!project">新增规则</button>
+        <button v-if="!isGlobal" class="btn btn-primary btn-sm" @click="startCreate" :disabled="!project">新增规则</button>
       </div>
     </div>
+    <p v-if="isGlobal" class="note">全局默认规则只读：所有项目的诊断都会评估这里启用中的规则（项目内同触发键规则会覆盖）。修改请在具体项目下「复制为项目自定义」。</p>
     <p v-if="error" class="note">{{ error }}</p>
+    <p v-else-if="msg" class="banner">{{ msg }}</p>
 
     <div v-if="editing" class="card" style="margin-bottom:12px">
-      <h3>{{ editing.id == null ? '新增自定义规则' : `编辑规则 ${editing.id}` }}</h3>
+      <h3>{{ editing.id == null ? (form.title ? '复制为项目自定义' : '新增自定义规则') : `编辑规则 ${editing.id}` }}</h3>
       <div class="kb-grid">
         <div class="field">
           <label>标题（必填）</label>
@@ -198,7 +230,7 @@ onMounted(async () => {
       <thead>
         <tr>
           <th>ID</th><th>标题</th><th>级别</th><th>置信度</th><th>组件段</th>
-          <th>响应码</th><th>状态</th><th>创建时间</th><th style="width:190px">操作</th>
+          <th>响应码</th><th>状态</th><th>创建时间</th><th style="width:230px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -214,9 +246,15 @@ onMounted(async () => {
           </td>
           <td class="mono">{{ fmtTime(r.createdAt) }}</td>
           <td>
-            <button class="btn btn-ghost btn-sm" @click="startEdit(r)">编辑</button>
-            <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="toggle(r)">{{ r.enabled ? '停用' : '启用' }}</button>
-            <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="remove(r)">删除</button>
+            <template v-if="isGlobal">
+              <button class="btn btn-ghost btn-sm" @click="startCopy(r)">复制为项目自定义</button>
+              <button v-if="isSuper" class="btn btn-ghost btn-sm" style="margin-left:4px" @click="publish(r)">发布到项目</button>
+            </template>
+            <template v-else>
+              <button class="btn btn-ghost btn-sm" @click="startEdit(r)">编辑</button>
+              <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="toggle(r)">{{ r.enabled ? '停用' : '启用' }}</button>
+              <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="remove(r)">删除</button>
+            </template>
           </td>
         </tr>
       </tbody>

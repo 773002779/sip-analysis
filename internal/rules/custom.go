@@ -3,6 +3,7 @@ package rules
 import (
 	"errors"
 	"regexp"
+	"sort"
 	"strings"
 
 	"siptrace/internal/sip"
@@ -26,6 +27,14 @@ type CustomRule struct {
 	Cause      string   `json:"cause"`      // 根因（人工确认）
 	Enabled    bool     `json:"enabled"`
 	CreatedAt  int64    `json:"createdAt"`
+}
+
+// RuleIDsKey 返回规则的触发键（rule_ids 排序拼接 + segment + sip_code）：
+// 全局/项目两层同键时项目规则遮蔽全局规则（M9 覆盖语义的判定依据）。
+func (r CustomRule) RuleIDsKey() string {
+	ids := append([]string(nil), r.RuleIDs...)
+	sort.Strings(ids)
+	return strings.Join(ids, ",") + "|" + r.Segment + "|" + r.SIPCode
 }
 
 // EvaluateCustom 评估自定义规则：findings/segments 一一对应（segments 由

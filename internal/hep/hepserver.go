@@ -180,8 +180,10 @@ func (s *Server) handleSIP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
 		Method:    toValidUTF8(msg.Method),
 		Status:    toValidUTF8(msg.Status),
 		IsRequest: msg.IsRequest,
-		SrcIp:     pkt.SrcEndpoint(),
-		DstIp:     pkt.DstEndpoint(),
+		// 端点存裸 IP（与 agent 抓包路径同一口径）：组件清单按 IP 匹配，
+		// "ip:port" 会让 HEP 观测永远落 unknown（M9 修复）。
+		SrcIp:     bareIP(pkt.SrcIP.String()),
+		DstIp:     bareIP(pkt.DstIP.String()),
 		DstPort:   int32(pkt.DstPort),
 		Raw:       toValidUTF8(msg.Raw),
 	}
@@ -204,7 +206,6 @@ func (s *Server) handleSIP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
 // handleRTCP 把 ProtoType=5 的 payload 转成 StreamDelta 入对应租户的批缓冲。
 // RTCP 无 call_id：归属完全按 capture-id（agent_id 即 hop）+ 四元组 + SSRC。
 // 统计是周期性累计值，防双计交给 store 的 last-writer-wins。
-//
 // payload 两种来源（实测 rtpengine 10.5.3 的 Homer 出口是 JSON-over-HEP，
 // 不是标准 RTCP 复合包）：
 //   - rtpengine JSON：{"sender_information":{"packets":...,"octets":...},
@@ -229,7 +230,8 @@ func (s *Server) handleRTCP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
 		// 方向：报告块描述的是 sender 收到的（RR 语义）或 sender 发出的
 		// （SR 语义）。rtpengine 以自身 SSRC 发 SR——按「SR=src→dst、
 		// RR=dst→src」取方向，让流表四元组与 agent 观测的发送方向一致。
-		srcIP, dstIP, sp, dp := pkt.SrcEndpoint(), pkt.DstEndpoint(), pkt.SrcPort, pkt.DstPort
+		// 流表 IP 存裸 IP（与 agent 路径同口径，M9）。
+		srcIP, dstIP, sp, dp := bareIP(pkt.SrcIP.String()), bareIP(pkt.DstIP.String()), pkt.SrcPort, pkt.DstPort
 		if !rep.HasSenderInfo {
 			srcIP, dstIP, sp, dp = dstIP, srcIP, dp, sp
 		}
@@ -364,3 +366,16 @@ func (s *Server) logLimited(now time.Time) {
 // toValidUTF8 与 agent 同口径：HEP 打破「wire 生产侧是 agent」的前提，
 // server 入口对一切载荷字符串做 UTF-8 规整。
 func toValidUTF8(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
+// bareIP 把 "ip:port" 端点折回裸 IP（组件清单/候选表按 IP 匹配）；已经是
+// 裸 IP（无端口部分）原样返回。IPv6 字面量含多个冒号：用 net.SplitHostPort
+// 解析，失败视为已是裸 IP。
+func bareIP(ep string) string {
+	if ep == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(ep); err == nil && host != "" {
+		return host
+	}
+	return ep
+}

@@ -296,3 +296,18 @@ func TestParseRTCPJSON(t *testing.T) {
 		t.Fatalf("binary path regression: %+v", rep2)
 	}
 }
+
+// TestBareIP M9：端点 "ip:port" 折回裸 IP（组件清单按 IP 匹配）；
+// 裸 IP 原样；IPv6 与空串。
+func TestBareIP(t *testing.T) {
+	for in, want := range map[string]string{
+		"172.20.0.10:5060": "172.20.0.10",
+		"172.20.0.10":      "172.20.0.10",
+		"[fd00::1]:5060":   "fd00::1",
+		"":                 "",
+	} {
+		if got := bareIP(in); got != want {
+			t.Fatalf("bareIP(%q)=%q, want %q", in, got, want)
+		}
+	}
+}

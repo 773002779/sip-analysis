@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildLadder, deriveColumns, methodColor, statusColor, msgColor, dtText } from '../src/ladderModel.js'
+import { buildLadder, deriveColumns, methodColor, statusColor, msgColor, dtText, legOf, legColor, LEG_A, LEG_B } from '../src/ladderModel.js'
 
 // 实验室 A→kamailio→FS→natsim→B 链路（与 topoModel.test.js 同一套口径）。
 function labFixtures() {
@@ -121,4 +121,46 @@ test('dtText：毫秒与秒格式', () => {
   assert.equal(dtText(12), '+12ms')
   assert.equal(dtText(1500), '+1.5s')
   assert.equal(dtText(null), '+0ms')
+})
+
+test('legOf：组内按起始时间序标 A/B 腿，非组通话/未知 CallID 不标', () => {
+  const members = ['call-a', 'call-b'] // 已按起始时间升序
+  assert.equal(legOf('call-a', members), LEG_A)
+  assert.equal(legOf('call-b', members), LEG_B)
+  assert.equal(legOf('call-x', members), null)
+  assert.equal(legOf('call-a', null), null)       // 非组通话
+  assert.equal(legOf('call-a', ['call-a']), null) // 单成员不成组
+  assert.equal(legOf('', members), null)
+  // 腿色：A 绿 B 紫；null 无色
+  assert.ok(legColor(LEG_A) && legColor(LEG_B) && !legColor(null))
+})
+
+test('buildLadder：B2BUA 组媒体带带腿徽标并按腿着色', () => {
+  const f = labFixtures()
+  // 两条流分属两腿：第一条（丢包）B 腿，第二条 A 腿。
+  f.streams[0].CallID = 'call-b'
+  f.streams[1].CallID = 'call-a'
+  f.streams[2].CallID = 'call-b'
+  const m = buildLadder(f.topo, f.msgs, f.streams,
+    { group: { groupId: 'call-a', members: ['call-a', 'call-b'] } })
+  const byStream = (s) => m.mediaBands.find((b) => b.stream === s)
+  const bLeg = byStream(f.streams[0])
+  const aLeg = byStream(f.streams[1])
+  assert.equal(bLeg.leg, LEG_B)
+  assert.equal(aLeg.leg, LEG_A)
+  assert.ok(bLeg.label.startsWith('B腿 '))
+  assert.ok(aLeg.label.startsWith('A腿 '))
+  // B 腿流丢包 → 仍红色（异常优先）；A 腿正常 → 腿紫色。
+  assert.equal(bLeg.color, '#d92d20')
+  assert.equal(aLeg.color, legColor(LEG_A))
+})
+
+test('buildLadder：无组时媒体带无腿徽标（行为与 M8 一致）', () => {
+  const f = labFixtures()
+  f.streams.forEach((s) => { s.CallID = 'c1' })
+  const m = buildLadder(f.topo, f.msgs, f.streams)
+  for (const b of m.mediaBands) {
+    assert.equal(b.leg, null)
+    assert.ok(!b.label.includes('腿'))
+  }
 })

@@ -2,18 +2,21 @@
 // 可直接用 Node 内置测试跑（web/test/ladderModel.test.js）；LadderChart.vue
 // 只负责把模型喂给 ECharts custom series。
 //
-// 设计对标 Homer 7 ladder（调研见 docs/superpowers/specs/2026-12-22-…-design.md），
-// 但媒体不与信令互插、列用组件（topology.order）而非 ip:port、ECharts 自绘可缩放：
+// 设计对标 sngrep ladder / Homer 7 ladder：组件泳道列 + 消息自上而下按时间
+// 排布（M9 时间流主视图），媒体不与信令互插、聚合为「泳道带」行；
+// ECharts 自绘可缩放。
 //   列（x 轴）    ：topology.order 组件列，消息里出现过但不在 order 的 IP 追加成列；
-//   行（y 轴）    ：信令消息按时间逐行；媒体流聚合为「泳道带」行（avoid 逐包冲散信令）；
-//   线型语义      ：实线=信令、点线=媒体（Homer 同款）；同列自环用弧线；
+//   行（y 轴）    ：信令消息按时间逐行；媒体流聚合为「泳道带」行（避免逐包冲散信令）；
+//   线型语义      ：实线=信令、点线=媒体；同列自环用弧线；
 //   颜色语义      ：INVITE 蓝、2xx/BYE 绿、3xx 紫、4xx 橙红、5xx 红、1xx 黑；
-//   行标注        ：方法/状态 + Δt（与前一条差）+ 源/目的端口徽标数据（tooltip 用）。
+//   A/B 腿        ：B2BUA 组通话时媒体带按腿归属（stream.CallID → members 起始
+//                  时间序），带前缀「A腿/B腿」徽标并按腿着色；单通话不标。
 //
 // 输入（与 GET /api/calls/{id} 的字段一致）：
 //   msgs:  [{Hop, SrcIP, DstIP, DstPort, Ts, Method, Status, IsRequest}]（顺序即时间序）
-//   streams: [{SrcIP, SrcPort, DstIP, DstPort, Packets, Lost, FirstTs, LastTs}]
+//   streams: [{CallID, SrcIP, SrcPort, DstIP, DstPort, Packets, Lost, FirstTs, LastTs}]
 //   topo:  {order: [组件名], nodes: [{id, ips: [...]}]}
+//   opts.group: {members: [callID...]}（B2BUA 组；按起始时间序在外部排好）
 
 // 列布局常量（px）：列卡片宽与最小间距；画布宽度按列数自适应，超出容器平移。
 const COL_W = 132
@@ -22,6 +25,25 @@ const PAD_X = 84 // 首尾列到画布边缘（留出自环弧空间）
 const ROW_H = 34 // 信令行高
 const ROW_H_COMPACT = 22 // 紧凑档
 const LANDBAND_H = 18 // 媒体泳道带行高
+
+// 腿语义色：A 腿绿、B 腿紫（Homer 双腿同款色感）；未知腿沿用媒体绿/红。
+export const LEG_A = 'A'
+export const LEG_B = 'B'
+const LEG_COLORS = { [LEG_A]: '#0e9f6e', [LEG_B]: '#7c3aed' }
+
+// legOf 判定一条流/消息的腿归属：members 按通话起始时间升序（A 腿先建立），
+// 第一条腿记 A、第二条记 B，其余（>2 条腿，罕见）不标。
+// 返回 null 表示无法判定（非组通话 / members 缺失 / CallID 不在组内）。
+export function legOf(callID, members) {
+  if (!callID || !members || members.length < 2) return null
+  const i = members.indexOf(callID)
+  if (i === 0) return LEG_A
+  if (i === 1) return LEG_B
+  return null
+}
+
+// legColor 腿标注色；无腿信息时返回 null（调用方沿用媒体色）。
+export function legColor(leg) { return (leg && LEG_COLORS[leg]) || null }
 
 // methodColor / statusColor：Homer 社区事实标准色卡（getMethodColor 实测值）。
 export function methodColor(label) {
@@ -84,7 +106,7 @@ function addrCol(ipToCol, ip) {
 // {
 //   cols: [{id, x}], width, height,
 //   sigEvents: [{y, x1, x2, selfLoop, color, label, dir, msg, dtMs}],   // 信令行
-//   mediaBands: [{y, x1, x2, color, label, stream}],                     // 媒体泳道带行
+//   mediaBands: [{y, x1, x2, color, label, leg, stream}],                // 媒体泳道带行
 //   colInfo: [{id, x, role, ips, problem, findings}],                    // 列卡片渲染信息
 // }
 // 过滤发生在模型之前（msgs/streams 已按要求筛好）；过滤后列不折叠——列轴稳定
@@ -92,6 +114,7 @@ function addrCol(ipToCol, ip) {
 export function buildLadder(topo, msgs, streams, opts = {}) {
   const compact = !!opts.compact
   const rowH = compact ? ROW_H_COMPACT : ROW_H
+  const members = (opts.group && opts.group.members) || null
 
   const cols = deriveColumns(topo, msgs, streams)
   const n = cols.length
@@ -140,7 +163,7 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
   // ---- 媒体泳道带 ----
   // 每条流一条带：x 区间 = 首末时间映射到行宽（按行序均分而不是真实时间刻度——
   // 通话时长在 ladder 只保证「相对先后」可读；真实刻度看 QoS/证据）。带色沿用
-  // 拓扑媒体边的绿/红语义；标签 = 端口对 + 包数 + 丢包。
+  // 拓扑媒体边的绿/红语义；B2BUA 组通话按腿着色并前置腿徽标（M9）。
   const mediaBands = []
   const best = new Map()
   for (const s of streams || []) {
@@ -148,17 +171,20 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
     const cur = best.get(k)
     if (!cur || (s.Packets || 0) > (cur.Packets || 0)) best.set(k, s)
   }
-  const sigRows = sigEvents.length
   for (const s of best.values()) {
     const from = ipToCol.get(s.SrcIP) || s.SrcIP
     const to = ipToCol.get(s.DstIP) || s.DstIP
     const fi = colX[from]; const ti = colX[to]
     if (fi === undefined || ti === undefined) continue
     const lost = s.Lost || 0
+    const leg = legOf(s.CallID, members)
+    const legC = legColor(leg)
     mediaBands.push({
       x1: positions[fi], x2: positions[ti],
-      color: lost > 0 ? '#d92d20' : '#12b76a',
-      label: `${s.SrcPort}→${s.DstPort} · ${s.Packets || 0}包` + (lost ? ` · 丢${lost}` : '') +
+      color: lost > 0 ? '#d92d20' : (legC || '#12b76a'),
+      leg,
+      label: (leg ? `${leg}腿 ` : '') + `${s.SrcPort}→${s.DstPort} · ${s.Packets || 0}包` +
+        (lost ? ` · 丢${lost}` : '') +
         (s.MaxJitterMs ? ` · 抖${Math.round(s.MaxJitterMs)}ms` : ''),
       stream: s,
       afterRow: clampBandRow(s, sigEvents, t0), // 建议插入位置（信令行下标）

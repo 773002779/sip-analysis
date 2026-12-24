@@ -1,6 +1,7 @@
 <script setup>
-// KBTab：知识库管理——项目选择（项目管理员锁定）+ 关键字检索 → 表格 →
-// 新建/编辑（编辑时指纹只读，store.UpdateKB 不允许改指纹）→ 删除确认。
+// KBTab：知识库管理（M9 全局两层）——作用域（全局默认 / 项目）切换；全局
+// 条目只读（可「复制为项目自定义」预填新建表单，超管可「发布到项目」直接
+// 复制）；项目条目全功能 CRUD。诊断匹配回落：项目未命中指纹时查全局。
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import { fmtTime, kbPayload, kbToForm, validateKbForm } from '../../adminModel'
@@ -10,13 +11,17 @@ const props = defineProps({
 })
 
 const isSuper = computed(() => props.me.role === 'super')
-const project = ref(isSuper.value ? '' : (props.me.project || ''))
+const GLOBAL = '__global__' // 全局默认作用域（与服务端 store.GlobalProject 一致）
+const project = ref(isSuper.value ? (props.me.project || '') : (props.me.project || ''))
 const projectOptions = ref([])
 const q = ref('')
 
 const entries = ref([])
 const loading = ref(false)
 const error = ref('')
+const msg = ref('')
+
+const isGlobal = computed(() => project.value === GLOBAL)
 
 // 编辑/新建表单：null=关闭；editing.id 为空表示新建
 const editing = ref(null)
@@ -42,6 +47,7 @@ async function load() {
   }
   loading.value = true
   error.value = ''
+  msg.value = ''
   try {
     const out = await adminApi.kb(project.value, q.value.trim())
     entries.value = Array.isArray(out.kb) ? out.kb : []
@@ -55,6 +61,13 @@ async function load() {
 function startCreate() {
   editing.value = { id: null }
   form.value = kbToForm(null)
+  formErrs.value = {}
+}
+
+// 从现有条目预填新建表单（全局只读条目的「复制为项目自定义」）。
+function startCopy(e) {
+  editing.value = { id: null }
+  form.value = kbToForm(e)
   formErrs.value = {}
 }
 
@@ -102,6 +115,21 @@ async function remove(e) {
   }
 }
 
+// 发布到项目：超管把当前条目复制到指定项目（诊断回落：目标项目未命中
+// 同指纹时生效）。弹输入项目名（简单可靠，项目列表已有下拉可参考）。
+async function publish(e) {
+  const target = window.prompt('发布（复制）到项目（项目英文标识）：')
+  if (!target) return
+  error.value = ''
+  msg.value = ''
+  try {
+    await adminApi.publishKB(e.id, target.trim())
+    msg.value = `已发布案例 #${e.id} 到项目 ${target.trim()}`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.message : `发布失败：${err.message}`
+  }
+}
+
 watch(project, load)
 onMounted(async () => {
   await loadProjects()
@@ -115,8 +143,9 @@ onMounted(async () => {
 
     <div class="filters">
       <div v-if="isSuper" class="field">
-        <label>项目</label>
-        <select v-model="project" style="min-width:200px">
+        <label>作用范围</label>
+        <select v-model="project" style="min-width:220px">
+          <option :value="GLOBAL">全局默认（只读，项目未命中时生效）</option>
           <option v-for="p in projectOptions" :key="p.name" :value="p.name">{{ p.displayName || p.name }}（{{ p.name }}）</option>
         </select>
       </div>
@@ -130,13 +159,15 @@ onMounted(async () => {
       </div>
       <div class="actions">
         <button class="btn btn-primary btn-sm" @click="load">查 询</button>
-        <button class="btn btn-primary btn-sm" @click="startCreate" :disabled="!project">新增案例</button>
+        <button v-if="!isGlobal" class="btn btn-primary btn-sm" @click="startCreate" :disabled="!project">新增案例</button>
       </div>
     </div>
+    <p v-if="isGlobal" class="note">全局默认条目只读：所有项目诊断未命中自身知识库时回落到这里。修改请在具体项目下「复制为项目自定义」。</p>
     <p v-if="error" class="note">{{ error }}</p>
+    <p v-else-if="msg" class="banner">{{ msg }}</p>
 
     <div v-if="editing" class="kb-edit card" style="margin-bottom:12px">
-      <h3>{{ editing.id == null ? '新增知识库案例' : `编辑案例 #${editing.id}` }}</h3>
+      <h3>{{ editing.id == null ? (form.fingerprint ? '复制为项目自定义' : '新增知识库案例') : `编辑案例 #${editing.id}` }}</h3>
       <div class="kb-grid">
         <div class="field" style="grid-column: 1 / -1">
           <label>症状指纹{{ editing.id == null ? '' : '（编辑时不可修改）' }}</label>
@@ -175,7 +206,7 @@ onMounted(async () => {
       <thead>
         <tr>
           <th>ID</th><th>指纹</th><th>根因</th><th>责任组件</th><th>命中</th>
-          <th>来源通话</th><th>创建时间</th><th style="width:120px">操作</th>
+          <th>来源通话</th><th>创建时间</th><th style="width:200px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -188,8 +219,14 @@ onMounted(async () => {
           <td class="mono ellip" style="max-width:140px">{{ e.sourceCall || '—' }}</td>
           <td class="mono">{{ fmtTime(e.createdAt) }}</td>
           <td>
-            <button class="btn btn-ghost btn-sm" @click="startEdit(e)">编辑</button>
-            <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="remove(e)">删除</button>
+            <template v-if="isGlobal">
+              <button class="btn btn-ghost btn-sm" @click="startCopy(e)">复制为项目自定义</button>
+              <button v-if="isSuper" class="btn btn-ghost btn-sm" style="margin-left:4px" @click="publish(e)">发布到项目</button>
+            </template>
+            <template v-else>
+              <button class="btn btn-ghost btn-sm" @click="startEdit(e)">编辑</button>
+              <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="remove(e)">删除</button>
+            </template>
           </td>
         </tr>
       </tbody>

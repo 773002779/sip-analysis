@@ -75,6 +75,17 @@ func (s *Store) KBByFingerprint(project, fp string) ([]KBEntry, error) {
 	return s.scanKB(rows, err)
 }
 
+// KBByFingerprintEffective 诊断/展示用的有效知识库匹配：先项目后全局
+// （M9 全局两层）。项目命中直接返回；未命中回落 __global__ 的匹配条目。
+// 全局条目只读展示，命中计数仍只累计到项目层。
+func (s *Store) KBByFingerprintEffective(project, fp string) ([]KBEntry, error) {
+	hits, err := s.KBByFingerprint(project, fp)
+	if err != nil || len(hits) > 0 {
+		return hits, err
+	}
+	return s.KBByFingerprint(GlobalProject, fp)
+}
+
 // scanKB 把查询结果行解析为 KBEntry 切片（err 非 nil 时原样返回）。
 func (s *Store) scanKB(rows *sql.Rows, err error) ([]KBEntry, error) {
 	if err != nil {
@@ -140,6 +151,35 @@ func (s *Store) ActiveCustomRules(project string) ([]rules.CustomRule, error) {
 		FROM custom_rules WHERE project=? AND enabled=1 ORDER BY id`, defaultTenant(project))
 }
 
+// ActiveCustomRulesEffective 返回项目的有效自定义规则集（M9 全局两层）：
+// 项目启用规则在前，全局（__global__）启用规则在后；同一触发键
+// (rule_ids|segment|sip_code) 项目规则遮蔽全局规则——项目自定义覆盖全局默认。
+func (s *Store) ActiveCustomRulesEffective(project string) ([]rules.CustomRule, error) {
+	local, err := s.ActiveCustomRules(project)
+	if err != nil {
+		return nil, err
+	}
+	global, err := s.ActiveCustomRules(GlobalProject)
+	if err != nil {
+		return nil, err
+	}
+	if len(global) == 0 {
+		return local, nil
+	}
+	shadow := make(map[string]bool, len(local))
+	for _, r := range local {
+		shadow[r.RuleIDsKey()] = true
+	}
+	out := local
+	for _, r := range global {
+		if shadow[r.RuleIDsKey()] {
+			continue // 项目已定义同触发键规则：覆盖全局，不重复评估
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 func (s *Store) listCustomRules(q string, args ...any) ([]rules.CustomRule, error) {
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -180,6 +220,18 @@ func (s *Store) GetKB(project string, id int64) (KBEntry, bool, error) {
 	return out[0], true, nil
 }
 
+// GetKBAny 跨作用域读取一条知识库案例（发布/复制用，仅管理台超管路径）；
+// id 不存在时 ok=false。
+func (s *Store) GetKBAny(id int64) (KBEntry, bool, error) {
+	out, err := s.scanKB(s.db.Query(`SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
+		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
+		FROM kb_entries WHERE id=?`, id))
+	if err != nil || len(out) == 0 {
+		return KBEntry{}, false, err
+	}
+	return out[0], true, nil
+}
+
 // UpdateKB 编辑知识库案例的人工字段：命中的规则集合、组件段、根因、责任
 // 组件、备注。指纹与来源通话不可改——指纹决定「同类症状」的匹配，改指纹
 // 等于另建案例。id 不存在或属于其它项目时 ok=false。
@@ -214,6 +266,17 @@ func (s *Store) SearchKB(project, q string) ([]KBEntry, error) {
 func (s *Store) GetCustomRule(project, id string) (rules.CustomRule, bool, error) {
 	out, err := s.listCustomRules(`SELECT project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at
 		FROM custom_rules WHERE project=? AND id=?`, defaultTenant(project), id)
+	if err != nil || len(out) == 0 {
+		return rules.CustomRule{}, false, err
+	}
+	return out[0], true, nil
+}
+
+// FindCustomRuleByID 跨作用域按 ID 查找规则（发布/复制用，仅管理台超管路径）：
+// 同 ID 可能在多个项目共存，按 (全局优先, 项目名字典序) 取第一个。
+func (s *Store) FindCustomRuleByID(id string) (rules.CustomRule, bool, error) {
+	out, err := s.listCustomRules(`SELECT project,id,title,severity,confidence,problem,rule_ids,segment,sip_code,text,cause,enabled,created_at
+		FROM custom_rules WHERE id=? ORDER BY CASE WHEN project='`+GlobalProject+`' THEN 0 ELSE 1 END, project LIMIT 1`, id)
 	if err != nil || len(out) == 0 {
 		return rules.CustomRule{}, false, err
 	}

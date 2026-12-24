@@ -142,6 +142,31 @@ var migrateM8 = []string{
 	`ALTER TABLE rtp_hop_streams ADD COLUMN src TEXT NOT NULL DEFAULT ''`,
 }
 
+// schemaM9SQL 是组件自动登记（M9，幂等）：
+//   - agents.source 标记采集来源（agent gRPC / hep），迁移后旧行按 'agent' 处理；
+//   - component_candidates 是未登记 IP 的候选组件表：上报时把组件清单外的
+//     观测 IP 自动登记进来（含观测采集点与来源），管理台确认后并入
+//     env_configs 组件清单或忽略。
+const schemaM9SQL = `
+CREATE TABLE IF NOT EXISTS component_candidates (
+    project    TEXT NOT NULL,
+    env        TEXT NOT NULL,
+    ip         TEXT NOT NULL,
+    agent_id   TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT 'agent',
+    first_seen INTEGER,
+    last_seen  INTEGER,
+    status     TEXT NOT NULL DEFAULT 'pending',   -- pending | ignored
+    PRIMARY KEY(project, env, ip)
+);
+`
+
+// migrateM9 是 agents 来源列加列（幂等）。agents 主键 (project,env,agent_id)
+// 由 M7 重建保证存在；用独立 var 便于测试逐条断言。
+var migrateM9 = []string{
+	`ALTER TABLE agents ADD COLUMN source TEXT NOT NULL DEFAULT 'agent'`,
+}
+
 const schemaM4SQL = `
 CREATE TABLE IF NOT EXISTS ai_jobs (
     call_id    TEXT PRIMARY KEY,
@@ -298,3 +323,8 @@ CREATE TABLE IF NOT EXISTS skill_versions (
     UNIQUE(scope, version)
 );
 `
+
+// GlobalProject 是全局作用域在「项目维度」的保留名：知识库与自定义规则的
+// 全局默认条目落在这个 project 下，诊断时项目查不到再回落这里。
+// 项目创建校验禁止用户占用该名（ValidateTenantName 之外的第二道防线）。
+const GlobalProject = "__global__"

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { analyzeCall, listCalls, metaProjects } from '../api'
+import { listCalls, metaProjects } from '../api'
 
 const emit = defineEmits(['open'])
 const calls = ref([])
@@ -24,14 +24,6 @@ const f = reactive({
   to: '',
   since: '',        // datetime-local 值（本地时区）
   until: '',
-})
-
-// 症状驱动再诊断：任一通话（正常/异常）都可输入故障现象发起 AI 诊断
-const ai = reactive({
-  callId: null,     // 当前展开输入框的通话
-  symptom: '',
-  busy: false,
-  msg: '',
 })
 
 async function load() {
@@ -65,26 +57,6 @@ function onProjectChange() {
   if (env.value && !envs.value.includes(env.value)) env.value = ''
 }
 
-function openAi(callId) {
-  ai.callId = ai.callId === callId ? null : callId
-  ai.symptom = ''
-  ai.msg = ''
-}
-async function runAi() {
-  ai.busy = true
-  ai.msg = ''
-  try {
-    await analyzeCall(ai.callId, ai.symptom.trim())
-    ai.msg = ai.symptom.trim()
-      ? '已结合故障现象发起 AI 诊断，稍后刷新查看结果（约 2–5 秒）。'
-      : 'AI 诊断已入队，稍后刷新查看结果（约 2–5 秒）。'
-  } catch (e) {
-    ai.msg = 'AI 诊断触发失败：' + e.message
-  } finally {
-    ai.busy = false
-    setTimeout(load, 4000)
-  }
-}
 function fmtTime(ms) {
   return ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—'
 }
@@ -172,48 +144,25 @@ watch([project, env], () => {
       <thead>
         <tr>
           <th>Call-ID</th><th>主叫</th><th>被叫</th><th>状态</th>
-          <th>开始时间</th><th>问题</th><th>根因</th><th>AI</th><th style="width:90px">操作</th>
+          <th>开始时间</th><th>问题</th><th>根因</th><th>AI</th>
         </tr>
       </thead>
       <tbody>
-        <template v-for="c in calls" :key="c.CallID">
-          <tr :class="{ rowprob: c.HasProblem, clickable: true }" @click="emit('open', c.CallID)">
-            <td class="mono ellip" style="max-width:220px">{{ c.CallID }}</td>
-            <td>{{ c.From }}</td>
-            <td>{{ c.To }}</td>
-            <td>{{ c.State }}</td>
-            <td class="mono">{{ fmtTime(c.StartedAt) }}</td>
-            <td><span v-if="c.HasProblem" class="pill pill-problem">⚠ 异常</span>
-                <span v-else class="pill pill-ok">正常</span></td>
-            <td class="ellip" :title="c.RootCause || ''">{{ c.RootCause || '—' }}</td>
-            <td>{{ c.AIStatus || '' }}</td>
-            <td @click.stop>
-              <button class="btn btn-ghost" style="padding:2px 10px; font-size:12px"
-                @click="openAi(c.CallID)">AI 诊断</button>
-            </td>
-          </tr>
-          <tr v-if="ai.callId === c.CallID">
-            <td colspan="9" style="background:#f8fafc; border-bottom:1px solid var(--border)">
-              <div class="ai-form">
-                <b>AI 深度诊断{{ c.HasProblem ? '' : '（当前为正常通话，也可输入现象复核）' }}</b>
-                <textarea v-model="ai.symptom" rows="2" style="flex:1"
-                  placeholder="输入用户报告的故障现象（可选），如：通话前 30 秒有声，之后对方声音消失"></textarea>
-                <div style="display:flex; gap:8px; align-items:center">
-                  <button class="btn btn-primary" :disabled="ai.busy" @click="runAi">
-                    {{ ai.busy ? '入队中…' : '发起诊断' }}</button>
-                  <span v-if="ai.msg" class="meta">{{ ai.msg }}</span>
-                </div>
-              </div>
-            </td>
-          </tr>
-        </template>
+        <tr v-for="c in calls" :key="c.CallID" :class="{ rowprob: c.HasProblem, clickable: true }"
+          @click="emit('open', c.CallID)">
+          <td class="mono ellip" style="max-width:220px">{{ c.CallID }}</td>
+          <td>{{ c.From }}</td>
+          <td>{{ c.To }}</td>
+          <td>{{ c.State }}</td>
+          <td class="mono">{{ fmtTime(c.StartedAt) }}</td>
+          <td><span v-if="c.HasProblem" class="pill pill-problem">⚠ 异常</span>
+              <span v-else class="pill pill-ok">正常</span></td>
+          <td class="ellip" :title="c.RootCause || ''">{{ c.RootCause || '—' }}</td>
+          <td>{{ c.AIStatus || '' }}</td>
+        </tr>
       </tbody>
     </table>
     <p v-else class="empty">{{ loading ? '' : '无符合条件的通话' }}</p>
+    <p class="meta" style="margin-top:8px">点击行进入通话详情；AI 深度诊断在详情页「根因与诊断」面板发起。</p>
   </div>
 </template>
-
-<style scoped>
-.ai-form { display: flex; flex-direction: column; gap: 8px; padding: 8px 0 4px; }
-.ai-form textarea { resize: vertical; }
-</style>

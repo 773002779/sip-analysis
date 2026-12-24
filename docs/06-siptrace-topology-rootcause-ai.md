@@ -96,7 +96,15 @@ agent-kamailio:
 
 ## 4. Web：拓扑图 / 信令时序表 / 根因面板（ECharts）
 
-- **拓扑分图**（`CallTopology.vue` + `topoModel.js`）：详情页把组件拓扑拆成
+> **M9 变更（2026-12-25）**：组件弧线拓扑图（CallTopology/topoModel.js）已
+> 移除，详情页主视图改为 **sngrep 风格「信令拓扑（时间流）」**
+> （LadderChart/ladderModel.js）：组件泳道列 + 消息自上而下按时间排布 +
+> Δt 标注 + 媒体点线带（B2BUA 组带 [A腿]/[B腿] 徽标并按腿着色）。并修复了
+> 梯形图空白：echarts 6 custom series 在 `coordinateSystem:'none'` 下
+> `api.coord` 不是函数，renderItem 已改像素直绘。组件自动登记（候选 IP →
+> 确认并入清单）见 docs/09 §3。下文「拓扑分图」为 M4–M8 历史记录。
+
+- **拓扑分图**（`CallTopology.vue` + `topoModel.js`，M9 起移除）：详情页把组件拓扑拆成
   「信令拓扑」「媒体路径」两张可折叠卡片，上下排列、共用同一份
   `topology/streams` 数据与同一套节点布局——组件为圆角框（名称+IP），按
   拓扑顺序横排且**一高一低交错**，链路较长（7–8 个节点，含未登记 IP 的

@@ -458,5 +458,12 @@ grep -rho --exclude='*_test.go' "R-[A-Z]*-[0-9]*" internal/rules/*.go | sort -u 
   采集模型 6→4 sidecar。HEP 按项目区分走 `capture_ids` 静态映射（§1.2a）。
   遗留：rtpengine 中继展示行时序竞态（M8.1）。
   详见 [docs/08](docs/08-siptrace-m8-hep-evidence.md)。
+- M9（完成，2026-12-25）：管理台运营优化——知识库/规则/Skill 全局两层
+  （全局只读、诊断回落、项目同触发键规则遮蔽全局、发布/复制为项目自定义）、
+  组件自动登记（未登记 IP 候选 → 管理台确认并入清单，采集点标注
+  agent/HEP 来源）、信令拓扑重做（修复 echarts 6 `api.coord` 空白根因，
+  sngrep 式时间流主视图，媒体带 A腿/B腿 分组标注）、通话列表去 AI 按钮
+  （诊断统一收敛详情页）。
+  详见 [docs/09](docs/09-siptrace-m9-admin-ops.md)。
 - 后续：server 话务指标聚合与拓扑页、性能压测与样本库回归、真实 LLM 端点接入、
   M8.1 中继展示行时序修正与 F2–F7 信令场景补测。

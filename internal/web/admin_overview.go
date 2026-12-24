@@ -104,7 +104,7 @@ func handleAdminCreateProject(st *store.Store, svc *auth.Service) http.HandlerFu
 			return
 		}
 		name := strings.TrimSpace(body.Name)
-		if err := config.ValidateTenantName("project", name); err != nil {
+		if err := config.ValidateProjectName(name); err != nil {
 			adminErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -142,7 +142,7 @@ func handleAdminUpdateProject(st *store.Store, svc *auth.Service) http.HandlerFu
 			return
 		}
 		name := strings.TrimSpace(r.PathValue("name"))
-		if err := config.ValidateTenantName("project", name); err != nil {
+		if err := config.ValidateProjectName(name); err != nil {
 			adminErr(w, http.StatusBadRequest, err.Error())
 			return
 		}

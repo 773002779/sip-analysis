@@ -625,12 +625,14 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 }
 
 // autoEnqueueAI 在知识库命中（计为已覆盖并累加命中数）后按策略触发 AI。
+// 知识库两层回落（M9）：项目未命中时查全局默认（__global__）；命中计数仍
+// 只累计到项目层（BumpKBHits 的 project 维度），全局条目只读。
 func (r *Runtime) autoEnqueueAI(callID, project string, hasProblem, covered bool, fp string) {
 	if r.aiq == nil || !hasProblem {
 		return
 	}
 	if !covered && fp != "" {
-		if hits, err := r.st.KBByFingerprint(project, fp); err != nil {
+		if hits, err := r.st.KBByFingerprintEffective(project, fp); err != nil {
 			log.Printf("知识库匹配失败（Call-ID=%s）：%v", callID, err)
 		} else if len(hits) > 0 {
 			covered = true

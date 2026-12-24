@@ -171,6 +171,18 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("迁移M8: %w", err)
 		}
 	}
+	// M9：agents 采集来源列 + 组件候选表（自动登记）。
+	for _, m := range migrateM9 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M9: %w", err)
+		}
+	}
+	if _, err := db.Exec(schemaM9SQL); err != nil {
+		return nil, fmt.Errorf("建表M9: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -977,7 +989,14 @@ type AgentRow struct {
 	Project, Env  string
 	AgentID, Host string
 	LastSeen      int64
+	Source        string // 采集来源：agent（gRPC sidecar）| hep（HEP3 直报）；M9 前旧行为空
 }
+
+// 采集来源常量：与流来源标记（StreamSrcAgent/StreamSrcHEP）同一套词汇。
+const (
+	AgentSrcGRPC = "agent"
+	AgentSrcHEP  = "hep"
+)
 
 // UpsertHopStreams 按 (project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc)
 // 聚合：不同租户的同名 hop 各自聚合，互不覆盖。
@@ -1057,41 +1076,61 @@ func (s *Store) ListHopStreams(project, env, hop string) ([]HopStreamRow, error)
 
 // UpsertAgent 在指定租户登记/更新 agent（host 与 last_seen 均覆盖）。
 // 主键是 (project, env, agent_id)：不同环境同名 agent 各自登记。
+// source 标记采集来源（gRPC sidecar=agent）：已有行不降级——同名 agent 从
+// HEP 切回 agent 上报时保留首次登记的来源，由管理台改。
 func (s *Store) UpsertAgent(project, env, agentID, host string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen) VALUES(?,?,?,?,?)
+	return s.upsertAgentSrc(project, env, agentID, host, AgentSrcGRPC, now)
+}
+
+// UpsertAgentHEP 同 UpsertAgent，但来源标记为 hep（HEP capture-id 直报，
+// 无 host 概念，host 落空串）。
+func (s *Store) UpsertAgentHEP(project, env, agentID string, now int64) error {
+	return s.upsertAgentSrc(project, env, agentID, "", AgentSrcHEP, now)
+}
+
+func (s *Store) upsertAgentSrc(project, env, agentID, host, source string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen,source) VALUES(?,?,?,?,?,?)
 ON CONFLICT(project,env,agent_id) DO UPDATE SET host=excluded.host, last_seen=excluded.last_seen`,
-		project, env, agentID, host, now)
+		project, env, agentID, host, now, source)
 	return err
 }
 
-// TouchAgent 只刷新本租户该 agent 的 last_seen，不清空已登记的 host。
+// TouchAgent 只刷新本租户该 agent 的 last_seen，不清空已登记的 host 与来源。
 func (s *Store) TouchAgent(project, env, agentID string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen) VALUES(?,?,?,'',?)
-ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen`, project, env, agentID, now)
+	return s.TouchAgentSrc(project, env, agentID, AgentSrcGRPC, now)
+}
+
+// TouchAgentSrc 同 TouchAgent，但可指定登记来源；已有行不降级来源——
+// 同一 agent_id 先后经两条路上报时保留首次登记值（管理台可手工改）。
+func (s *Store) TouchAgentSrc(project, env, agentID, source string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen,source) VALUES(?,?,?,'',?,?)
+ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen`,
+		project, env, agentID, now, source)
+	return err
+}
+
+// SetAgentSource 管理台手工修正采集来源（agent|hep）。
+func (s *Store) SetAgentSource(project, env, agentID, source string) error {
+	if source != AgentSrcGRPC && source != AgentSrcHEP {
+		return errors.New("source 须为 agent 或 hep")
+	}
+	_, err := s.db.Exec(`UPDATE agents SET source=? WHERE project=? AND env=? AND agent_id=?`,
+		source, project, env, agentID)
 	return err
 }
 
 // ListAgents 返回全部租户的全部 agent，按 (project, env, agent_id) 排序。
 func (s *Store) ListAgents() ([]AgentRow, error) {
-	rows, err := s.db.Query("SELECT project,env,agent_id,COALESCE(host,''),last_seen FROM agents ORDER BY project,env,agent_id")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AgentRow
-	for rows.Next() {
-		var a AgentRow
-		if err := rows.Scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return s.listAgents("SELECT project,env,agent_id,COALESCE(host,''),last_seen,COALESCE(source,'agent') FROM agents ORDER BY project,env,agent_id")
 }
 
 // ListAgentsByTenant 返回指定租户的 agent，按 agent_id 排序。
 func (s *Store) ListAgentsByTenant(project, env string) ([]AgentRow, error) {
-	rows, err := s.db.Query("SELECT project,env,agent_id,COALESCE(host,''),last_seen FROM agents WHERE project=? AND env=? ORDER BY agent_id", project, env)
+	return s.listAgents("SELECT project,env,agent_id,COALESCE(host,''),last_seen,COALESCE(source,'agent') FROM agents WHERE project=? AND env=? ORDER BY agent_id", project, env)
+}
+
+func (s *Store) listAgents(q string, args ...any) ([]AgentRow, error) {
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1099,7 +1138,7 @@ func (s *Store) ListAgentsByTenant(project, env string) ([]AgentRow, error) {
 	var out []AgentRow
 	for rows.Next() {
 		var a AgentRow
-		if err := rows.Scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen); err != nil {
+		if err := rows.Scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen, &a.Source); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

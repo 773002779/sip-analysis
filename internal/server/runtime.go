@@ -79,6 +79,7 @@ func (r *Runtime) SetAIQueue(q *AIQueue) { r.aiq = q }
 // 在此兜底（配置层才兜底），server 端直接拒绝，避免写入无人认领的租户。
 // 无 Call-ID 的畸形信令整行丢弃——不落库、不进脏表，也不影响同批其他行。
 // 空 Call-ID 行被丢弃后仍需为 agent 刷新 last_seen（纯跳流批次同理）。
+// 来源是 gRPC sidecar（agent）：TouchAgent 按该来源登记。
 func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
 	if err := config.ValidateAgentID(agentID); err != nil {
 		return err
@@ -89,6 +90,13 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 	if err := config.ValidateTenantName("env", env); err != nil {
 		return err
 	}
+	return r.ingestWithSource(agentID, project, env, store.AgentSrcGRPC, sip, deltas, now)
+}
+
+// ingestWithSource 是 Ingest 的实现核心：source 决定 agent 登记来源
+// （agent gRPC / hep 直报）与候选组件的来源标注。落库后把本批观测中
+// 未命中组件清单的 IP 自动登记为候选组件（尽力而为，失败只记日志）。
+func (r *Runtime) ingestWithSource(agentID, project, env, source string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
 	// agent 上报自动登记项目（幂等，管理台未预先建项也能出现在元数据里）；
 	// 失败只打日志不阻断上报——登记失败不影响本批数据落库。
 	if err := r.st.EnsureProject(project, now.UnixMilli()); err != nil {
@@ -116,7 +124,7 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 		}
 	}
 	// agent 上报即视为存活：即便本批没有可落库的信令（纯跳流/全被丢弃）也刷新。
-	if err := r.st.TouchAgent(project, env, agentID, now.UnixMilli()); err != nil {
+	if err := r.st.TouchAgentSrc(project, env, agentID, source, now.UnixMilli()); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -125,7 +133,37 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 		r.lastActive[m.CallID] = now
 	}
 	r.mu.Unlock()
+	// 组件自动登记（M9）：把清单外的观测 IP 收进候选表，管理台确认后生效。
+	// 尽力而为：登记失败不影响本批数据与 Ack。
+	r.registerCandidates(agentID, project, env, source, clean, deltas, now)
 	return nil
+}
+
+// registerCandidates 把本批观测中未命中组件清单的 IP upsert 进候选表。
+// 只在 inv 为 nil 或 IP 未登记时登记（已登记 IP 是正式组件，无需候选）。
+func (r *Runtime) registerCandidates(agentID, project, env, source string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) {
+	inv := r.inv.For(project, env)
+	seen := map[string]bool{}
+	add := func(ip string) {
+		if ip == "" || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		if _, ok := inv.ComponentForIP(ip); ok {
+			return // 已是正式组件
+		}
+		if err := r.st.UpsertComponentCandidate(project, env, ip, agentID, source, now.UnixMilli()); err != nil {
+			log.Printf("登记候选组件失败（%s/%s %s）: %v", project, env, ip, err)
+		}
+	}
+	for _, m := range sip {
+		add(m.SrcIP)
+		add(m.DstIP)
+	}
+	for _, d := range deltas {
+		add(d.SrcIP)
+		add(d.DstIP)
+	}
 }
 
 // Dirty 返回最近有活动、待收尾的通话 ID（按字典序，输出确定）。
@@ -188,10 +226,11 @@ func (r *Runtime) HEPIngestFunc() hepIngestFunc {
 // 通过 cmd 层装配完成，server 侧只暴露函数签名）。
 type hepIngestFunc = func(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error
 
-// IngestHEP 是 HEP 批次的落库入口：与 Ingest 相同，但 deltas 标记为 hep 来源。
+// IngestHEP 是 HEP 批次的落库入口：与 Ingest 相同，但 deltas 标记为 hep 来源、
+// agent 登记来源也标记为 hep（采集点列表区分 sidecar agent 与 HEP 直报，M9）。
 func (r *Runtime) IngestHEP(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
 	for i := range deltas {
 		deltas[i].Src = store.StreamSrcHEP
 	}
-	return r.Ingest(agentID, project, env, sip, deltas, now)
+	return r.ingestWithSource(agentID, project, env, store.AgentSrcHEP, sip, deltas, now)
 }

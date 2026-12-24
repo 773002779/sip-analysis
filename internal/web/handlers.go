@@ -175,10 +175,10 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 		ladder := topology.BuildLadder(inv, gmsgs, refs)
 
 		// 知识库命中：症状指纹与该通话项目已确认的案例匹配时展示已知根因
-		// （按项目隔离，project 已归一化非空）。
+		// （两层回落：项目 → 全局默认 __global__，M9；项目已归一化非空）。
 		knowledge := []store.KBEntry{}
 		if fp := store.Fingerprint(gd.Findings); fp != "" {
-			if hits, err := st.KBByFingerprint(project, fp); err == nil {
+			if hits, err := st.KBByFingerprintEffective(project, fp); err == nil {
 				knowledge = hits
 			} else {
 				log.Printf("知识库查询失败（Call-ID=%s）：%v", callID, err)

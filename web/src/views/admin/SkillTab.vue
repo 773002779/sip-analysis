@@ -121,21 +121,6 @@ async function restore(v) {
   }
 }
 
-async function resetBuiltin() {
-  msg.value = ''
-  if (!window.confirm('确认恢复内置默认手册？将以内置内容生成新版本。')) return
-  busyAction.value = true
-  try {
-    const out = await adminApi.skillBuiltin(scope.value)
-    msg.value = `已恢复内置默认：新版本 v${out.version}`
-    await load()
-  } catch (e) {
-    error.value = e instanceof ApiError ? e.message : `恢复内置默认失败：${e.message}`
-  } finally {
-    busyAction.value = false
-  }
-}
-
 async function disableOverride() {
   msg.value = ''
   if (!window.confirm('确认停用本项目覆盖？停用后恢复继承全局 Skill（版本历史保留，可重新启用）。')) return
@@ -217,10 +202,12 @@ onMounted(async () => {
           :disabled="busyAction" @click="disableOverride">停用覆盖（恢复继承全局）</button>
         <button v-if="scope !== 'global' && hasRecord && !view.record.enabled" class="btn btn-ghost btn-sm"
           :disabled="busyAction" @click="enableOverride">重新启用项目覆盖</button>
-        <button class="btn btn-ghost btn-sm" :disabled="busyAction" @click="resetBuiltin">恢复内置默认</button>
       </div>
 
-      <div class="sk-edit">
+      <p v-if="scope === 'global'" class="note">
+        全局 Skill 只读（M9）：它是所有项目的兜底手册，由内置默认维护；项目个性化请在上方切换到项目作用域创建覆盖（项目覆盖整体替换全局）。
+      </p>
+      <div v-if="scope !== 'global'" class="sk-edit">
         <label>
           编辑内容（保存即生成新版本并启用；{{ contentBytes(content) }}/65536 字节）
           <span v-if="dirty" class="pill pill-info">有修改</span>
@@ -240,7 +227,8 @@ onMounted(async () => {
       <table class="tb" v-if="versions.length">
         <thead>
           <tr>
-            <th>版本</th><th>备注</th><th>操作人</th><th>时间</th><th style="width:90px">操作</th>
+            <th>版本</th><th>备注</th><th>操作人</th><th>时间</th>
+            <th v-if="scope !== 'global'" style="width:90px">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -249,7 +237,7 @@ onMounted(async () => {
             <td class="ellip" style="max-width:320px" :title="v.note || ''">{{ v.note || '—' }}</td>
             <td>{{ v.createdBy || '—' }}</td>
             <td class="mono">{{ fmtTime(v.createdAt) }}</td>
-            <td>
+            <td v-if="scope !== 'global'">
               <button class="btn btn-ghost btn-sm" :disabled="busyAction" @click="restore(v)">回滚</button>
             </td>
           </tr>
