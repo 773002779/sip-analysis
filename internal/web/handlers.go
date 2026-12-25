@@ -197,7 +197,7 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 			"knowledge":   knowledge,
 			"coverage":    coverageView(st, o, project, env, hopsOfParts(msgs, legs, streams)),
 			"aiEnabled":   o.Analyze != nil && aiEnabledFor(o, project),
-			"ai":          aiView(c),
+			"ai":          aiView(st, c),
 		})
 	}
 }
@@ -367,9 +367,13 @@ func rank(sev string) int {
 	return 0
 }
 
-// aiView 把库里的 AI 结果转成前端可直接用的结构。
-func aiView(c store.CallRow) map[string]any {
+// aiView 把库里的 AI 结果转成前端可直接用的结构。error 状态带具体报错
+// （ai_jobs.error）：端点 401/TLS/超时等直接展示，用户不用再翻服务端日志。
+func aiView(st *store.Store, c store.CallRow) map[string]any {
 	v := map[string]any{"status": c.AIStatus}
+	if c.AIStatus == "error" {
+		v["error"] = st.AIJobError(c.CallID)
+	}
 	if c.AIJSON != "" {
 		var raw any
 		if err := json.Unmarshal([]byte(c.AIJSON), &raw); err == nil {

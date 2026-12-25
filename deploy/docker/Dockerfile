@@ -37,6 +37,14 @@ RUN go build -trimpath -ldflags "-s -w" -o /out/siptrace ./cmd/siptrace \
 
 FROM debian:bookworm-slim
 
+# ca-certificates：AI 诊断走 https 端点时校验服务端证书（缺它必报
+# x509: certificate signed by unknown authority）。镜像内 apt 不可用时，
+# 自建 CA 见 docs/09 §1.3「私有 CA / 自签证书」。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && update-ca-certificates
+
 COPY --from=build /out/siptrace /usr/local/bin/siptrace
 COPY --from=build /out/libpcap/ /usr/lib/x86_64-linux-gnu/
 COPY deploy/docker/agent-entrypoint.sh /usr/local/bin/agent-entrypoint.sh

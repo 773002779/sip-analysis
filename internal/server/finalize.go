@@ -346,15 +346,21 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 	// 媒体中继/NAT 节点通常没有 SIP（没有 Call-ID，进不了 hop 视图），但它们
 	// 的 RTP 是拓扑上的关键一段。把与该通话腿端点匹配的流按 hop 入库，只用于
 	// 拓扑/媒体边展示；不参与规则（避免同一路媒体被重复归因）。
-	if err := r.appendRelayViews(callID, project, env, views); err != nil {
-		return nil, err
+	// M9 修复：appendRelayViews 会向视图切片追加中继 hop 视图，必须接住返回值
+	// ——此前丢弃返回值，relay 视图（rtpengine 行）从未进入 ReplaceStreams，
+	// 通话详情的 streams 永远缺中继展示行（M8.1 遗留现象的真正根因）。
+	var relayErr error
+	views, relayErr = r.appendRelayViews(callID, project, env, views)
+	if relayErr != nil {
+		return nil, relayErr
 	}
 	return views, nil
 }
 
 // appendRelayViews 为 media-relay/nat 组件补 hop 视图：只填 dbStreams。
 // 只在本通话所属租户内找中继 hop，避免其他环境的同名 agent 混入。
-func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView) error {
+// 返回值必须被使用：可能追加了新的视图（切片扩容后是新的头）。
+func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView) ([]hopView, error) {
 	have := map[string]bool{}
 	var legs []media.LegRow
 	var winLo, winHi time.Time // 本通话的活跃时间窗，pending 判定用
@@ -369,7 +375,7 @@ func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView)
 		}
 	}
 	if len(legs) == 0 {
-		return nil
+		return views, nil
 	}
 	// 中继流“待到齐”窗口：通话开始前 B2BUA 窗口到收尾后 2 分钟（覆盖 RTCP
 	// 上报周期 + flush 延迟 + 收尾竞态）。
@@ -380,7 +386,7 @@ func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView)
 	}
 	agents, err := r.st.ListAgentsByTenant(project, env)
 	if err != nil {
-		return err
+		return views, err
 	}
 	inv := r.inv.For(project, env)
 	for _, a := range agents {
@@ -393,7 +399,7 @@ func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView)
 		}
 		stats, err := hopStatsOf(r.st, project, env, a.AgentID)
 		if err != nil {
-			return err
+			return views, err
 		}
 		rows := []store.StreamRow{}
 		relayPending := false
@@ -425,7 +431,7 @@ func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView)
 			views = append(views, hopView{hop: a.AgentID, dbStreams: rows})
 		}
 	}
-	return nil
+	return views, nil
 }
 
 // touchesLegs 判断流是否触碰任一腿端点（ip:port 精确匹配）。

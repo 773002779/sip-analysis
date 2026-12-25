@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"siptrace/internal/config"
 	"siptrace/internal/dialog"
 	"siptrace/internal/rules"
 	"siptrace/internal/store"
@@ -803,4 +804,65 @@ func TestFinalizeSkipsNonInviteDialog(t *testing.T) {
 	if len(saved) != 2 {
 		t.Fatalf("REGISTER 信令应保留作证据，got %d 条", len(saved))
 	}
+}
+
+// TestAppendRelayViewsReturnsViews M9 回归：appendRelayViews 追加的中继 hop 视图
+// 必须体现在返回值里（此前调用方丢弃返回值，relay 行从未写入 rtp_streams ——
+// M8.1 遗留的真正根因）。构造：成员视图 1 个 hop（有腿），agent 表登记
+// media-relay 角色 hop，hop 流表有与其腿端点匹配的流 → 返回的视图应含 relay hop。
+func TestAppendRelayViewsReturnsViews(t *testing.T) {
+	st := openTestStore(t)
+	cfg := testServerConfig()
+	rt := NewRuntime(st, cfg)
+	now := time.Unix(1000, 0)
+	// 成员视图：hop=ua（有 SIP+SDP，腿端点 10.9.0.9:30002）。inviteWithSDP 的
+	// Call-ID 固定为占位符无法参数化，直接拼一份带 SDP 的 INVITE：
+	inv := "INVITE sip:200@10.9.0.8 SIP/2.0\r\nVia: SIP/2.0/UDP 10.9.0.9:5060\r\n" +
+		"From: <sip:100@10.9.0.9>;tag=a\r\nTo: <sip:200@10.9.0.8>\r\nCall-ID: c1\r\nCSeq: 1 INVITE\r\n" +
+		"Content-Type: application/sdp\r\n\r\n" + sdpBody("10.9.0.9", 30002)
+	msgs := []store.MsgRow{{CallID: "c1", Ts: 100, Method: "INVITE", IsRequest: true, Raw: inv}}
+	if err := rt.Ingest("ua", "default", "default", msgs, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	views, err := rt.buildViews("c1")
+	if err != nil || len(views) == 0 {
+		t.Fatalf("成员视图应存在: %v %v", views, err)
+	}
+	// 登记 relay hop（media-relay 角色）并写 hop 流表：与 legs 端点 10.9.0.9 精确匹配
+	if err := st.TouchAgentSrc("default", "default", "relay", store.AgentSrcHEP, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutEnvConfig("default", "default", []config.Component{
+		{Name: "relay", Role: config.RoleMediaRelay, IPs: []string{"10.9.0.30"}},
+		{Name: "ua", Role: config.RoleEndpoint, IPs: []string{"10.9.0.9"}},
+	}, "t", now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	rt.InventoryProvider().Invalidate("default", "default")
+	deltas := []store.HopStreamRow{{SrcIP: "10.9.0.30", SrcPort: 30088, DstIP: "10.9.0.9",
+		DstPort: 30002, SSRC: 7, Packets: 100, FirstTs: 150, LastTs: 200}}
+	if err := rt.IngestHEP("relay", "default", "default", nil, deltas, now); err != nil {
+		t.Fatal(err)
+	}
+	out, err := rt.appendRelayViews("c1", "default", "default", views)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, v := range out {
+		if v.hop == "relay" && len(v.dbStreams) > 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("返回的视图应包含 relay 中继视图（M9 修复）：hops=%v", hopNames(out))
+	}
+}
+
+func hopNames(views []hopView) []string {
+	out := make([]string, 0, len(views))
+	for _, v := range views {
+		out = append(out, v.hop)
+	}
+	return out
 }

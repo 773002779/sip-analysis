@@ -5,8 +5,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import {
-  AI_FIELDS, MAX_RETENTION_DAYS, TRIGGER_OPTIONS, aiOverridePayload, settingsToForm, sourceLabel,
-  validateSettingsForm,
+  AI_FIELDS, API_FORMAT_OPTIONS, MAX_RETENTION_DAYS, TRIGGER_OPTIONS, aiOverridePayload,
+  settingsToForm, sourceLabel, validateSettingsForm,
 } from '../../adminModel'
 
 const props = defineProps({
@@ -190,8 +190,16 @@ onMounted(async () => {
 
       <div class="field st-field">
         <label>接口地址（http(s)）<span class="pill pill-info">{{ sourceLabel(aiSource, 'baseUrl', isGlobal ? 'global' : 'project') }}</span></label>
-        <input type="text" v-model="form.baseUrl" placeholder="如 https://api.example.com/v1" style="width:360px" />
+        <input type="text" v-model="form.baseUrl" placeholder="OpenAI: https://host/v1 · Anthropic: https://host（或 host/v1）" style="width:360px" />
         <span v-if="errors.baseUrl" class="st-err">{{ errors.baseUrl }}</span>
+      </div>
+
+      <div class="field st-field">
+        <label>接口格式<span class="pill pill-info">{{ sourceLabel(aiSource, 'apiFormat', isGlobal ? 'global' : 'project') }}</span></label>
+        <select v-model="form.apiFormat" style="width:320px">
+          <option v-for="o in API_FORMAT_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+        <span v-if="errors.apiFormat" class="st-err">{{ errors.apiFormat }}</span>
       </div>
 
       <div class="field st-field">

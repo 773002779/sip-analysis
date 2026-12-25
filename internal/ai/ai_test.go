@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -97,6 +98,97 @@ func TestClientNoRetryOn400(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("4xx 不应重试, 实际 %d 次", calls)
+	}
+}
+
+// TestClientAnthropicFormat anthropic 格式：POST {base}/v1/messages（base 不带
+// /v1 时自动补）、x-api-key + anthropic-version 头、system 独立字段、取
+// content[].text；400 错误体 error.message 透传。
+func TestClientAnthropicFormat(t *testing.T) {
+	var gotPath, gotKey, gotVer, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotKey = r.Header.Get("x-api-key")
+		gotVer = r.Header.Get("anthropic-version")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"ok\",\"confidence\":0.9,\"problem\":true}"}]}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClientWithKey(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		APIFormat: "anthropic", Model: "claude-x", TimeoutMs: 5000, MaxTokens: 77}, "sk-key")
+	content, err := c.Complete(context.Background(), "系统提示", "用户数据")
+	if err != nil {
+		t.Fatalf("anthropic 格式请求失败: %v", err)
+	}
+	if gotPath != "/v1/messages" {
+		t.Fatalf("应请求 /v1/messages, got %q", gotPath)
+	}
+	if gotKey != "sk-key" || gotVer == "" {
+		t.Fatalf("应带 x-api-key 与 anthropic-version: %q %q", gotKey, gotVer)
+	}
+	var req map[string]any
+	if err := json.Unmarshal([]byte(gotBody), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req["system"] != "系统提示" || req["model"] != "claude-x" {
+		t.Fatalf("system/model 字段错误: %v", req)
+	}
+	if msgs, ok := req["messages"].([]any); !ok || len(msgs) != 1 {
+		t.Fatalf("messages 应恰一条 user 轮: %v", req["messages"])
+	}
+	if req["max_tokens"] != float64(77) {
+		t.Fatalf("max_tokens 应透传: %v", req["max_tokens"])
+	}
+	if !strings.Contains(content, "root_cause") {
+		t.Fatalf("应返回 content[].text: %q", content)
+	}
+}
+
+// TestClientAnthropicBaseWithV1 base_url 已带 /v1 时直接拼 /messages（不重复 /v1）。
+func TestClientAnthropicBaseWithV1(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Write([]byte(`{"content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL + "/v1",
+		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	if _, err := c.Complete(context.Background(), "s", "u"); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/v1/messages" {
+		t.Fatalf("base 已含 /v1 时应拼 /messages, got %q", gotPath)
+	}
+}
+
+// TestClientErrorBodySurfaces 端点 4xx 的响应体必须进错误文案（用户看得见，
+// 不用再翻服务端日志）；网络错误也要有「连接失败」上下文。
+func TestClientErrorBodySurfaces(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":{"message":"invalid api key","type":"authentication_error"}}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL + "/v1", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	_, err := c.Complete(context.Background(), "s", "u")
+	if err == nil || !strings.Contains(err.Error(), "invalid api key") {
+		t.Fatalf("401 错误体应透传到错误文案, got %v", err)
+	}
+}
+
+func TestNormalizeFormat(t *testing.T) {
+	for in, want := range map[string]string{
+		"": "openai", "openai": "openai", "OpenAI": "openai", "未知": "openai",
+		"anthropic": "anthropic", " Anthropic ": "anthropic",
+	} {
+		if got := NormalizeFormat(in); got != want {
+			t.Fatalf("NormalizeFormat(%q)=%q, want %q", in, got, want)
+		}
 	}
 }
 

@@ -10,7 +10,7 @@ const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
 const ladderOpen = ref(true) // 「信令拓扑（时间流）」主视图默认展开
-const ladderDensity = ref('full') // ladder 行密度：full（带 Δt）/ compact
+const topoTab = ref('sig') // 拓扑页签：sig=信令时间流 | media=媒体路径（A/B 腿）
 const modalRow = ref(null) // 时序表弹框中的报文行；null 表示关闭
 
 // ladder 点击消息 → 复用时序表的 RawModal 展示原文。
@@ -144,23 +144,31 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
       <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
     </div>
 
-    <!-- 信令拓扑（时间流，sngrep 风格，M9）：组件泳道 + 消息自上而下按时间排布，
-         信令实线/媒体点线；B2BUA 组媒体带带 A腿/B腿 徽标；点击消息弹原文。 -->
+    <!-- 拓扑（时间流，sngrep 风格）：页签分信令图与媒体图。信令 = 组件泳道
+         （发起方→接收方）+ 消息自上而下按时间排布；媒体 = A腿/B腿 分组泳道
+         （B2BUA 组），点击信令消息弹原文。 -->
     <div class="card">
       <h3 class="card-toggle" :aria-expanded="ladderOpen" @click="ladderOpen = !ladderOpen">
-        <span>信令拓扑（时间流）<span class="meta" style="margin-left:8px;font-weight:400">sngrep 风格：上→下为时间先后</span></span>
+        <span>通话拓扑<span class="meta" style="margin-left:8px;font-weight:400">sngrep 风格：上→下为时间先后</span></span>
         <span class="toggle-hint">{{ ladderOpen ? '收起 ▾' : '展开 ▸' }}</span>
       </h3>
       <div v-if="ladderOpen">
-        <div v-if="seq.length" class="ladder-toolbar">
-          <label><input type="radio" value="full" v-model="ladderDensity" /> 完整</label>
-          <label><input type="radio" value="compact" v-model="ladderDensity" /> 紧凑</label>
-          <span class="meta">实线=信令 · 虚线=媒体 · [A腿]/[B腿]=B2BUA 两侧 · 点击消息看原文</span>
+        <div class="topo-tabs">
+          <button class="topo-tab" :class="{ active: topoTab === 'sig' }" @click="topoTab = 'sig'">信令时间流</button>
+          <button class="topo-tab" :class="{ active: topoTab === 'media' }" @click="topoTab = 'media'">
+            媒体路径{{ groupInfo ? '（A/B 腿）' : '' }}
+          </button>
+          <span class="meta" style="margin-left:12px" v-if="topoTab === 'sig'">实线箭头=信令 · 标签在线中点（白底）· 点击消息看原文</span>
+          <span class="meta" style="margin-left:12px" v-else>虚线=媒体流 · <span style="color:#0e9f6e">A 腿绿</span> / <span style="color:#7c3aed">B 腿紫</span> · 红=有丢包 · 标签显示 端口/包数/丢包/抖动</span>
         </div>
-        <LadderChart v-if="seq.length" :topo="data.topology" :msgs="data.msgs || []"
-          :streams="data.streams || []" :group="groupInfo" :compact="ladderDensity === 'compact'"
-          @pick="pickLadder" />
-        <p v-else class="empty">无信令观测</p>
+        <template v-if="seq.length || (data.streams || []).length">
+          <LadderChart v-if="topoTab === 'sig' && seq.length" :topo="data.topology" :msgs="data.msgs || []"
+            :streams="data.streams || []" :group="groupInfo" mode="sig" @pick="pickLadder" />
+          <LadderChart v-else-if="topoTab === 'media' && (data.streams || []).length"
+            :topo="data.topology" :streams="data.streams || []" :group="groupInfo" mode="media" />
+          <p v-else class="empty">{{ topoTab === 'sig' ? '无信令观测' : '无媒体流观测' }}</p>
+        </template>
+        <p v-else class="empty">无信令/媒体观测</p>
       </div>
     </div>
 
@@ -255,3 +263,12 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
     </div>
   </div>
 </template>
+
+<style scoped>
+.topo-tabs { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.topo-tab {
+  border: 1px solid var(--border); background: var(--bg, #fff); color: var(--text-2);
+  padding: 4px 14px; border-radius: 6px 6px 0 0; cursor: pointer; font-size: 13px;
+}
+.topo-tab.active { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 600; }
+</style>

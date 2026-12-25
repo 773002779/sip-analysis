@@ -1,21 +1,26 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { buildLadder } from '../ladderModel.js'
+import { buildLadder, buildMediaLanes } from '../ladderModel.js'
 
-// LadderChart.vue：信令梯形图渲染（sngrep/Homer 风格，ECharts custom series 自绘）。
-// 列 = 组件泳道（topology.order），行 = 时间序信令行 + 媒体泳道带；
-// 实线箭头=信令、点线带=媒体；方法/状态按 Homer 色卡着色；Δt 逐行标注；
-// B2BUA 组通话媒体带带 A腿/B腿 徽标并按腿着色（M9）。
-// 数据口径见 ladderModel.js 头注释；点击信令行/媒体带向上 emit('pick')。
+// LadderChart.vue：梯形图渲染（sngrep/Homer 风格，ECharts custom series 自绘）。
+// mode='sig'（默认）：信令主图——列 = 组件泳道（发起方→接收方序），行 = 时间序
+//   信令行；实线箭头 + 方法/状态色卡 + Δt。
+// mode='media'：媒体页签区——A腿/B腿 分组泳道，每条流一条双向箭头 + 统计标签；
+//   分组标题（A 腿绿/B 腿紫）画在区块左上。媒体不与信令互插（M9.1）。
+// 点击信令行/媒体流向上 emit('pick')。
 //
-// 实现注意（M9 修复）：echarts 6 的 custom series 在 coordinateSystem:'none'
-// 下 api.coord 不是函数（调用即抛错，整图空白——be337e9 上线后的空梯形图根因）。
-// 本组件的 renderItem 全部直接用像素坐标，不经 api.coord。
+// 实现注意：
+//   - echarts 6 的 custom series 在 coordinateSystem:'none' 下 api.coord 不是
+//     函数（调用即抛错，整图空白——be337e9 空梯形图根因）：renderItem 全部
+//     直接用像素坐标，不经 api.coord；
+//   - 行标签一律带白底（backgroundColor）再画在线上：先线后字 + 底色，
+//     字不再与线/对侧字互相穿透（M9.1「字压线」修复）。
 const props = defineProps({
   topo: { type: Object, default: () => ({}) },
   msgs: { type: Array, default: () => [] },
   streams: { type: Array, default: () => [] },
+  mode: { type: String, default: 'sig' }, // 'sig' | 'media'
   compact: { type: Boolean, default: false },
   // B2BUA 组：{groupId, members:[callID...]}（members 按起始时间升序）；null=单通话。
   group: { type: Object, default: null },
@@ -25,23 +30,39 @@ const emit = defineEmits(['pick'])
 const el = ref(null)
 let chart = null
 let ro = null
-let model = null // 最近一次视图模型（容器高度由它决定）
+
+// tagOpts 生成线上标签的文字样式：白底圆角胶囊 + 1px 浅描边，压线不透。
+function tagStyle(text, x, y, fill, opts = {}) {
+  return {
+    text, x, y,
+    textAlign: opts.align || 'center', textBaseline: opts.baseline || 'middle',
+    fill, font: opts.font || '600 11.5px ui-monospace,monospace',
+    backgroundColor: '#ffffff', padding: [2, 5, 2, 5], borderRadius: 4,
+    borderColor: 'rgba(148,163,184,0.35)', borderWidth: 1,
+  }
+}
 
 function render() {
   if (!chart || !el.value) return
-  const m = buildLadder(props.topo, props.msgs, props.streams,
-    { compact: props.compact, group: props.group })
+  const isMedia = props.mode === 'media'
+  const m = isMedia
+    ? buildMediaLanes(props.topo, props.streams, { group: props.group })
+    : buildLadder(props.topo, props.msgs, props.streams, { compact: props.compact, group: props.group })
   const avail = el.value.clientWidth || 1080
-  model = m
   // 画布高度不能依赖容器（容器高度由本组件决定，初始为 0）：
   // 外层 div 用 :style 显式给高，ECharts init 前后都成立。
   el.value.style.height = m.height + 'px'
 
   // ---- custom series 用一个 dataset：renderItem 按 value[0] kind 分支画 ----
   const data = []
-  m.sigEvents.forEach((e, i) => data.push([0, i, e]))
-  m.mediaBands.forEach((b, i) => data.push([1, i, b]))
-  m.colInfo.forEach((c, i) => data.push([2, i, c]))
+  if (isMedia) {
+    m.groups.forEach((g, gi) => {
+      g.lanes.forEach((l, li) => data.push([0, `${gi}-${li}`, { ...l, group: g }]))
+    })
+  } else {
+    m.sigEvents.forEach((e, i) => data.push([0, i, e]))
+    m.colInfo.forEach((c, i) => data.push([2, i, c]))
+  }
 
   const arrowLen = Math.max(28, Math.min(90, (avail - 168) / Math.max(m.cols.length - 1, 1) * 0.42))
 
@@ -54,7 +75,41 @@ function render() {
       coordinateSystem: 'none',
       // 像素直绘（不用 api.coord，见头注释）；坐标即 ladderModel 产出的画布坐标。
       renderItem: (params) => {
-        const [kind, i, e] = data[params.dataIndex]
+        const [kind, , e] = data[params.dataIndex]
+        if (isMedia) {
+          // ---- 媒体流（页签区）：腿分组标题 + 双向虚线箭头 + 带底色标签 ----
+          const g = e.group
+          const items = []
+          if (e.y === 20) { // 组内第一条流时画组标题（lanes y 从 20 起步）
+            items.push({
+              type: 'text', style: {
+                text: g.title, x: 8, y: e.y - 14, textAlign: 'left', textBaseline: 'middle',
+                fill: g.color, font: '600 12px sans-serif',
+              },
+            })
+          }
+          const y = e.y
+          const sgn = e.x2 >= e.x1 ? 1 : -1
+          const L = Math.min(Math.abs(e.x2 - e.x1) || 1, Math.max(Math.abs(e.x2 - e.x1) - 24, 24))
+          const midX = (e.x1 + e.x2) / 2
+          items.push({
+            type: 'line', shape: { x1: e.x1, y1: y, x2: e.x2, y2: y },
+            style: { fill: null, stroke: e.color, lineWidth: 1.8, lineDash: [5, 3] },
+          }, {
+            type: 'polygon', shape: { points: [[e.x2, y], [e.x2 - sgn * 7, y - 4], [e.x2 - sgn * 7, y + 4]] },
+            style: { fill: e.color },
+          }, {
+            type: 'polygon', shape: { points: [[e.x1, y], [e.x1 + sgn * 7, y - 4], [e.x1 + sgn * 7, y + 4]] },
+            style: { fill: 'rgba(0,0,0,0)', stroke: e.color, lineWidth: 1.2 },
+          })
+          // 标签带白底居中放线上（压线修复）。
+          items.push({
+            type: 'text', style: tagStyle(e.label, midX, y, e.color,
+              { font: (e.leg ? '600 ' : '') + '10.5px sans-serif' }),
+            onclick: () => emit('pick', { kind: 'media', e }),
+          })
+          return { type: 'group', children: items }
+        }
         if (kind === 2) {
           // ---- 列卡片：名 + IP，problem 红框；底部角色小字 ----
           const x = e.x, y = 0
@@ -84,79 +139,53 @@ function render() {
           })
           return { type: 'group', children }
         }
-        if (kind === 0) {
-          // ---- 信令行：箭头 + 方法/状态（色卡） + Δt ----
-          const x1 = e.x1, x2 = e.x2, y = e.y
-          const L = Math.min(arrowLen, Math.abs(x2 - x1) || 1)
-          const sgn = x2 >= x1 ? 1 : -1
-          const ax1 = x1, ax2 = x1 + sgn * L
-          const children = []
-          if (e.selfLoop) {
-            // 同列自环：右侧小弧（Homer radial-arrow 语义）
-            children.push({
-              type: 'bezierCurve', shape: {
-                x1: ax1, y1: y, x2: ax1 + 34, y2: y,
-                cpx1: ax1 + 26, cpy1: y - 16, cpx2: ax1 + 26, cpy2: y - 16,
-              },
-              style: { fill: null, stroke: e.color, lineWidth: 1.6 },
-            })
-            children.push({
-              type: 'polygon', shape: { points: [[ax1 + 34, y], [ax1 + 28, y - 3.5], [ax1 + 28, y + 3.5]] },
-              style: { fill: e.color },
-            })
-          } else {
-            children.push({
-              type: 'line', shape: { x1: ax1, y1: y, x2: ax2, y2: y },
-              style: { fill: null, stroke: e.color, lineWidth: 2 },
-            })
-            children.push({
-              type: 'polygon',
-              shape: { points: [[ax2, y], [ax2 - sgn * 7, y - 4], [ax2 - sgn * 7, y + 4]] },
-              style: { fill: e.color },
-            })
-          }
-          const midX = (ax1 + ax2) / 2
+        // ---- 信令行：箭头 + 方法/状态（色卡、白底胶囊） + Δt ----
+        const x1 = e.x1, x2 = e.x2, y = e.y
+        const L = Math.min(arrowLen, Math.abs(x2 - x1) || 1)
+        const sgn = x2 >= x1 ? 1 : -1
+        const ax1 = x1, ax2 = x1 + sgn * L
+        const children = []
+        if (e.selfLoop) {
+          // 同列自环：右侧小弧（Homer radial-arrow 语义）
+          children.push({
+            type: 'bezierCurve', shape: {
+              x1: ax1, y1: y, x2: ax1 + 34, y2: y,
+              cpx1: ax1 + 26, cpy1: y - 16, cpx2: ax1 + 26, cpy2: y - 16,
+            },
+            style: { fill: null, stroke: e.color, lineWidth: 1.6 },
+          })
+          children.push({
+            type: 'polygon', shape: { points: [[ax1 + 34, y], [ax1 + 28, y - 3.5], [ax1 + 28, y + 3.5]] },
+            style: { fill: e.color },
+          })
+        } else {
+          children.push({
+            type: 'line', shape: { x1: ax1, y1: y, x2: ax2, y2: y },
+            style: { fill: null, stroke: e.color, lineWidth: 2 },
+          })
+          children.push({
+            type: 'polygon',
+            shape: { points: [[ax2, y], [ax2 - sgn * 7, y - 4], [ax2 - sgn * 7, y + 4]] },
+            style: { fill: e.color },
+          })
+        }
+        const midX = (ax1 + ax2) / 2
+        // 标签画在线的中点上（白底胶囊）：先后再字，字压线但线不透字。
+        children.push({
+          type: 'text', style: tagStyle(e.label, midX, y, e.color),
+        })
+        if (!props.compact && e.dtMs > 0) {
           children.push({
             type: 'text', style: {
-              text: e.label, x: midX, y: y - 8, textAlign: 'center',
-              fill: e.color, font: '600 11.5px ui-monospace,monospace',
+              text: `+${e.dtMs}ms`, x: ax1, y: y + 11, textAlign: 'left',
+              fill: '#94a3b8', font: '9.5px sans-serif',
+              backgroundColor: '#ffffff', padding: [1, 3, 1, 3], borderRadius: 3,
             },
           })
-          if (!props.compact && e.dtMs > 0) {
-            children.push({
-              type: 'text', style: {
-                text: `+${e.dtMs}ms`, x: ax1, y: y + 10, textAlign: 'left',
-                fill: '#94a3b8', font: '9.5px sans-serif',
-              },
-            })
-          }
-          return {
-            type: 'group', children,
-            onclick: () => emit('pick', { kind: 'sig', e }),
-          }
         }
-        // ---- 媒体泳道带：虚线 + 箭头 + 标签（点线=媒体语义；腿徽标前置） ----
-        const bx1 = e.x1, bx2 = e.x2, y = e.y
-        const sgn = bx2 >= bx1 ? 1 : -1
-        const len = Math.min(Math.abs(bx2 - bx1) * 0.5, 64)
-        const label = e.leg ? `[${e.leg}腿] ${e.label}` : e.label
-        const children = [{
-          type: 'line', shape: { x1: bx1, y1: y, x2: bx1 + sgn * len, y2: y },
-          style: { fill: null, stroke: e.color, lineWidth: 1.6, lineDash: [4, 3] },
-        }, {
-          type: 'polygon',
-          shape: { points: [[bx1 + sgn * len, y], [bx1 + sgn * (len - 6), y - 3.5], [bx1 + sgn * (len - 6), y + 3.5]] },
-          style: { fill: e.color },
-        }, {
-          type: 'text', style: {
-            text: label, x: bx1 + sgn * (len + 6), y, textAlign: sgn > 0 ? 'left' : 'right',
-            textBaseline: 'middle', fill: e.color,
-            font: e.leg ? '600 10px sans-serif' : '10px sans-serif',
-          },
-        }]
         return {
           type: 'group', children,
-          onclick: () => emit('pick', { kind: 'media', e }),
+          onclick: () => emit('pick', { kind: 'sig', e }),
         }
       },
       data,
@@ -167,20 +196,21 @@ function render() {
 
 onMounted(() => {
   // 初始化前先给定高度：容器 0 高时 ECharts 会按 0 画布初始化（zrender 布局塌陷）。
-  const m0 = buildLadder(props.topo, props.msgs, props.streams,
-    { compact: props.compact, group: props.group })
-  el.value.style.height = m0.height + 'px'
+  const m0 = props.mode === 'media'
+    ? buildMediaLanes(props.topo, props.streams, { group: props.group })
+    : buildLadder(props.topo, props.msgs, props.streams, { compact: props.compact, group: props.group })
+  el.value.style.height = Math.max(m0.height, 80) + 'px'
   chart = echarts.init(el.value)
   render()
   ro = new ResizeObserver(() => render())
   ro.observe(el.value)
 })
 onBeforeUnmount(() => { ro && ro.disconnect(); chart && chart.dispose() })
-watch(() => [props.msgs, props.streams, props.topo, props.compact, props.group], render, { deep: true })
+watch(() => [props.msgs, props.streams, props.topo, props.mode, props.compact, props.group], render, { deep: true })
 </script>
 
 <template>
-  <div ref="el" class="ladder" style="min-height: 120px" />
+  <div ref="el" class="ladder" style="min-height: 80px" />
 </template>
 
 <style scoped>

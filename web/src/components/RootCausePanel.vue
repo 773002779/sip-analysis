@@ -20,6 +20,7 @@ const symptom = ref('') // AI 深度诊断附带的现象（症状驱动再诊�
 const primary = computed(() => props.analysis?.primary || null)
 const aiResult = computed(() => props.ai?.result || null)
 const aiStatus = computed(() => props.ai?.status || '')
+const aiError = computed(() => (props.ai?.error || '').trim())
 
 function analyze() {
   busy.value = true
@@ -74,6 +75,10 @@ function analyze() {
         <li v-for="(s, i) in aiResult.next_steps" :key="i">{{ s }}</li>
       </ul>
     </section>
+    <p v-else-if="aiStatus === 'error' && aiError" class="ai-err">
+      AI 诊断失败：{{ aiError }}
+      <span class="ai-err-hint">——请检查管理台「项目参数」的接口地址/接口格式/模型/Key 是否与端点匹配</span>
+    </p>
     <p v-else-if="aiStatus" class="empty">AI 状态：{{ aiStatus }}</p>
 
     <!-- AI 深度诊断触发（匿名可用） -->
@@ -96,6 +101,8 @@ h4 { margin: 6px 0; color: var(--text-2); font-size: 13px; }
 .chain, .steps { margin: 4px 0 4px 20px; padding: 0; font-size: 13px; color: var(--text-2); }
 .steps li { color: var(--ok); }
 .empty { color: var(--text-3); }
+.ai-err { color: var(--danger); font-size: 13px; }
+.ai-err-hint { color: var(--text-3); font-size: 12px; }
 .kb { background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 6px; padding: 8px 12px; }
 .kb-item { margin-bottom: 6px; }
 .meta { color: var(--text-3); font-size: 12px; margin-left: 8px; }

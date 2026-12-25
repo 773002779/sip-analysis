@@ -33,6 +33,7 @@ export function canSeeTab(me, id) {
 export const AI_FIELDS = [
   { key: 'enabled', api: 'enabled', label: '启用 AI', type: 'bool' },
   { key: 'baseUrl', api: 'base_url', label: '接口地址', type: 'text' },
+  { key: 'apiFormat', api: 'api_format', label: '接口格式', type: 'enum' },
   { key: 'model', api: 'model', label: '模型', type: 'text' },
   { key: 'timeoutMs', api: 'timeout_ms', label: '超时（毫秒）', type: 'int', min: 1000, max: 300000 },
   { key: 'maxTokens', api: 'max_tokens', label: '最大输出 token', type: 'int', min: 0, max: 32000 },
@@ -44,6 +45,10 @@ export const TRIGGER_OPTIONS = [
   { value: 'uncovered', label: '规则未覆盖时' },
   { value: 'always', label: '总是' },
 ]
+export const API_FORMAT_OPTIONS = [
+  { value: 'openai', label: 'OpenAI 兼容（/chat/completions）' },
+  { value: 'anthropic', label: 'Anthropic（/v1/messages）' },
+]
 export const MAX_RETENTION_DAYS = 36500
 
 // settingsToForm 把 GET settings 的响应变成表单初值。
@@ -53,6 +58,7 @@ export function settingsToForm(settings) {
     retentionDays: settings?.retentionDays ?? 0,
     enabled: !!ai.enabled,
     baseUrl: ai.baseUrl || '',
+    apiFormat: ai.apiFormat || 'openai',
     model: ai.model || '',
     timeoutMs: ai.timeoutMs ?? 20000,
     maxTokens: ai.maxTokens ?? 1200,
@@ -81,6 +87,7 @@ export function validateSettingsForm(form, { withRetention = true } = {}) {
     if (!Number.isFinite(v) || v < f.min || v > f.max) errs[f.key] = `${f.label}须在 ${f.min} 到 ${f.max} 之间`
   }
   if (!TRIGGER_OPTIONS.some((t) => t.value === form.trigger)) errs.trigger = '请选择触发方式'
+  if (!API_FORMAT_OPTIONS.some((t) => t.value === form.apiFormat)) errs.apiFormat = '请选择接口格式'
   return errs
 }
 

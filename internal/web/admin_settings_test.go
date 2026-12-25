@@ -448,7 +448,7 @@ func TestAdminSettingsPermissions(t *testing.T) {
 func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 	srv, _, _, pw := newAdminTestEnv(t, settingsConfig())
 	super := superLogin(t, srv, pw)
-	allYAML := map[string]string{"enabled": "yaml", "baseUrl": "yaml", "model": "yaml", "timeoutMs": "yaml",
+	allYAML := map[string]string{"enabled": "yaml", "baseUrl": "yaml", "apiFormat": "yaml", "model": "yaml", "timeoutMs": "yaml",
 		"maxTokens": "yaml", "temperature": "yaml", "trigger": "yaml"}
 	check := func(project string, wantAI map[string]any, wantSrc map[string]string) {
 		t.Helper()
@@ -476,7 +476,7 @@ func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 		}
 	}
 	// 初始：全部取 YAML 默认值。
-	check("demo", map[string]any{"enabled": false, "baseUrl": "http://yaml/v1", "model": "yaml-model",
+	check("demo", map[string]any{"enabled": false, "baseUrl": "http://yaml/v1", "apiFormat": "openai", "model": "yaml-model",
 		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered"}, allYAML)
 	// 全局覆盖：只改显式给出的字段。
 	if resp, out := doJSON(t, srv, "PUT", "/api/admin/settings/ai", super,
@@ -488,7 +488,7 @@ func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 		src[k] = v
 	}
 	src["enabled"], src["baseUrl"] = "global", "global"
-	check("demo", map[string]any{"enabled": true, "baseUrl": "http://global/v1", "model": "yaml-model",
+	check("demo", map[string]any{"enabled": true, "baseUrl": "http://global/v1", "apiFormat": "openai", "model": "yaml-model",
 		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered"}, src)
 	// 项目覆盖：显式字段取项目值（含显式零值），其余继承全局。
 	if resp, out := doJSON(t, srv, "PUT", "/api/admin/settings/ai", super,
@@ -496,12 +496,12 @@ func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 			"max_tokens": 800, "temperature": 0, "trigger": "manual"}}, true); resp.StatusCode != 200 {
 		t.Fatalf("保存项目 AI 配置失败: %d %v", resp.StatusCode, out)
 	}
-	want := map[string]any{"enabled": true, "baseUrl": "http://global/v1", "model": "proj-model",
+	want := map[string]any{"enabled": true, "baseUrl": "http://global/v1", "apiFormat": "openai", "model": "proj-model",
 		"timeoutMs": float64(30000), "maxTokens": float64(800), "temperature": float64(0), "trigger": "manual"}
 	src["model"], src["timeoutMs"], src["maxTokens"], src["temperature"], src["trigger"] = "project", "project", "project", "project", "project"
 	check("demo", want, src)
 	// 其它项目只继承全局。
-	otherAI := map[string]any{"enabled": true, "baseUrl": "http://global/v1", "model": "yaml-model",
+	otherAI := map[string]any{"enabled": true, "baseUrl": "http://global/v1", "apiFormat": "openai", "model": "yaml-model",
 		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered"}
 	otherSrc := map[string]string{}
 	for k, v := range allYAML {

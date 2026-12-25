@@ -9,6 +9,9 @@ M9 是验收后收集的 7 项体验/功能优化，围绕三条主线：
 3. **信令拓扑重做**：修复梯形图空白（echarts 6 `api.coord` 兼容问题），升级为
    sngrep 风格「时间流」主视图，媒体带按 B2BUA 腿（A腿/B腿）分组标注。
 
+M9.1（验收追加）在 M9 基础上补三件事：**AI 接口双格式（OpenAI/Anthropic）**、
+**AI 失败原因透传到详情页**、**信令/媒体分页签展示与压线修复**（见 §8）。
+
 ## 1. 管理台大模型 Key（无代码改动，配置解锁）
 
 Key 录入功能 M7.2 已完整实现（管理台 → 项目参数 → 模型 Key）。它被禁用是因为
@@ -127,6 +130,7 @@ server.yaml 未配置 `admin.master_key`——**主密钥不是模型 Key 本身
 |---|---|---|
 | 迁移 | `agents.source` 加列；`component_candidates` 建表 | 幂等，旧行 source='agent' |
 | server.yaml | `admin.master_key`（主密钥，解锁 AI Key 录入） | 空 = Key 功能禁用（原行为） |
+| server.yaml / 运行时 | `ai.api_format`（openai \| anthropic） | openai |
 | 保留名 | 项目名 `__global__` | 创建/更新拒绝 |
 | API | KB/rules publish ×2；env agents/candidates ×4 | admin 会话内 |
 
@@ -138,3 +142,61 @@ server.yaml 未配置 `admin.master_key`——**主密钥不是模型 Key 本身
   手工修正、候选登记/幂等刷新/忽略不复活/确认删除/租户隔离；
 - web：Skill 全局只读 400（四写接口）+ 项目作用域不受影响 + 审计不含内容；
 - 前端：ladderModel 腿归属/腿徽标着色/无组不标（29 项 node 测试全绿）。
+
+## 8. M9.1：AI 双格式、报错透传、信令/媒体分页签
+
+### 8.1 AI 接口双格式（OpenAI / Anthropic）
+
+大模型端点不再限于 OpenAI 兼容格式。项目参数（或全局默认）新增
+**api_format** 字段（`AIOverride.APIFormat`，校验只允许 `openai|anthropic`）：
+
+| 格式 | URL | 鉴权头 | system 注入 | 响应取值 |
+|---|---|---|---|---|
+| openai（默认） | `<base_url>/chat/completions` | `Authorization: Bearer <key>` | messages[0] system 轮 | `choices[0].message.content` |
+| anthropic | `<base_url>/v1/messages`（base 已含 /v1 则拼 /messages） | `x-api-key: <key>` + `anthropic-version: 2023-06-01` | 独立 `system` 字段 | `content[].text`（首个 text block） |
+
+- 客户端分支在 `internal/ai`（`Complete` → `completeOpenAI/completeAnthropic`）；
+  重试语义两种格式一致（5xx/网络错误重试一次，4xx 不重试）；
+- Anthropic 必填 `max_tokens`：配置为 0 时兜底 1024；
+- base_url 写裸域名（如 `https://api.anthropic.com`）自动补 `/v1`；
+- 实验室实测：openai 路径（mock 端点全链路落库）、anthropic 路径（/v1/messages
+  协议调通，结论含 model 元数据）均验证。
+
+### 8.2 AI 失败原因透传
+
+此前 AI 任务失败时详情页只显示「AI 状态：error」，具体报错埋在服务端日志。
+修复：`GET /api/calls/{id}` 的 `ai` 对象在 status=error 时带 `error` 字段
+（取自 `ai_jobs.error`，`store.AIJobError`），前端 RootCausePanel 展示红色
+「AI 诊断失败：<具体报错>」+ 配置检查提示。密钥不出现在任何报错文案里。
+实测透传样例：`dial tcp: lookup api.scnet.cn on [::1]:53: connection refused`
+（DNS 不可达）、`tls: failed to verify certificate: x509...`（缺 CA）。
+
+**报错排查对照**（实验室验收收集）：
+
+| 报错片段 | 根因 | 处置 |
+|---|---|---|
+| `x509: certificate signed by unknown authority` | 运行镜像无 CA 信任库 | M9.1 起 Dockerfile 自带 ca-certificates；私有 CA 另行导入 |
+| `lookup <host> on [::1]:53: connection refused` | 容器无可用 DNS | 配置可解析的 base_url 或修容器 DNS |
+| `no such host`（服务名） | server 为 host 网络，解析不了 compose 服务名 | base_url 用 `127.0.0.1:端口` |
+| 401 + 端点错误体 | Key 未录入/失效 | 管理台录入 Key（§1） |
+
+### 8.3 信令/媒体分页签（压线修复 + 发起方→接收方）
+
+- **媒体图独立**：`buildMediaLanes` 从梯形图拆出媒体——详情页拓扑卡片改为
+  页签：`信令时间流`（纯信令，实线箭头+Δt）与 `媒体路径`（A腿/B腿 分组泳道，
+  每流一条双向虚线箭头，标签=端口/包数/丢包/抖动）；「完整/紧凑」切换移除；
+- **泳道排序**：列序按「发起方 → 接收方」——首条信令 SrcIP→DstIP 定方向，
+  清单 order 与之相反时整体反转（未知 IP 仍按首现序追加尾部）；
+- **压线修复**：行内标签（方法/状态、媒体统计、Δt）全部加白底圆角胶囊
+  （先画线后画字 + backgroundColor/padding/border），列距 128→168px；
+- 前端测试同步拆分：buildLadder 不再有 mediaBands，buildMediaLanes 覆盖
+  去重/分组/着色（30 项 node 测试全绿）。
+
+### 8.4 M8.1 遗留修正：中继视图缺失的真根因
+
+M8.1 验收时 rtpengine 中继行不进 `rtp_streams`，当时结论是「RTCP 报告延迟的
+时序竞态」。**真根因是 `appendRelayViews` 把中继视图 append 进局部切片后
+`return nil`，调用方丢弃返回值**——修复为返回 `([]hopView, error)` 并在
+`buildViews` 里接住（回归测试 `TestAppendRelayViewsReturnsViews` 钉住：
+带 SDP 的 INVITE + relay agent 上报 HEP 流 → 返回 views 必含 relay hop）。
+RTCP 延迟只影响「中继行出现的时刻」（BYE 后约 60–100s），不影响是否出现。

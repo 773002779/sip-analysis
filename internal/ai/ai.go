@@ -1,6 +1,8 @@
-// Package ai 是 OpenAI 兼容的根因分析客户端：prompt 只携带结构化元数据
-// （组件清单、规则结论、媒体腿/RTP 统计、信令时间线），不携带音频/pcap
-// 载荷；密钥只从环境变量读取，绝不写配置文件或日志；超时内单次重试。
+// Package ai 是根因分析客户端：支持 OpenAI 与 Anthropic 两种接口格式
+// （api_format 配置；OpenAI 兼容 /chat/completions、Anthropic /messages），
+// prompt 只携带结构化元数据（组件清单、规则结论、媒体腿/RTP 统计、信令
+// 时间线），不携带音频/pcap 载荷；密钥只经内存，绝不写配置文件或日志；
+// 超时内单次重试。
 package ai
 
 import (
@@ -21,7 +23,24 @@ import (
 	"siptrace/internal/store"
 )
 
-// Client 是 OpenAI 兼容 /chat/completions 客户端（协议兼容，非官方 SDK）。
+// 接口格式常量（cfg.APIFormat；空值按 OpenAI 兼容处理——历史默认）。
+const (
+	FormatOpenAI    = "openai"
+	FormatAnthropic = "anthropic"
+)
+
+// NormalizeFormat 归一接口格式：空/未知回落 openai；用于保存时校验与客户端分支。
+func NormalizeFormat(f string) string {
+	switch strings.ToLower(strings.TrimSpace(f)) {
+	case FormatAnthropic:
+		return FormatAnthropic
+	default:
+		return FormatOpenAI
+	}
+}
+
+// Client 是对话补全客户端：按 api_format 分 OpenAI /chat/completions 与
+// Anthropic /messages 两种请求/响应形状。
 type Client struct {
 	cfg  config.AIConfig
 	key  string // 从 APIKeyEnv 环境变量读到的密钥，可为空（内网 mock 端点）
@@ -49,7 +68,7 @@ func NewClientWithKey(cfg config.AIConfig, key string) *Client {
 // Model 返回配置的模型名（写结果元数据用）。
 func (c *Client) Model() string { return c.cfg.Model }
 
-// chatMessage / chatRequest / chatResponse 是协议的最小子集。
+// chatMessage / chatRequest / chatResponse 是 OpenAI 格式的最小子集。
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -76,9 +95,40 @@ type chatResponse struct {
 	} `json:"error"`
 }
 
-// Complete 调一次对话补全：返回首个 choice 的 content。
+// Complete 调一次对话补全：返回首个 choice/content block 的文本。
 // 5xx/网络错误重试一次（总最多两次），4xx 不重试（配置/鉴权问题重试无意义）。
 func (c *Client) Complete(ctx context.Context, system, user string) (string, error) {
+	if NormalizeFormat(c.cfg.APIFormat) == FormatAnthropic {
+		return c.completeAnthropic(ctx, system, user)
+	}
+	return c.completeOpenAI(ctx, system, user)
+}
+
+// doPost 是两种格式共用的传输段：POST + 鉴权头 + 读响应体。
+// 返回 (状态码, 响应体, 错误)。错误带上下文（URL 已在调用方拼接）。
+func (c *Client) doPost(ctx context.Context, url string, headers map[string]string, body []byte) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, data, nil
+}
+
+// completeOpenAI 走 OpenAI 兼容 /chat/completions。
+func (c *Client) completeOpenAI(ctx context.Context, system, user string) (string, error) {
 	body := chatRequest{
 		Model: c.cfg.Model,
 		Messages: []chatMessage{
@@ -97,6 +147,10 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 		return "", err
 	}
 	url := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
+	headers := map[string]string{}
+	if c.key != "" {
+		headers["Authorization"] = "Bearer " + c.key // 密钥不进日志
+	}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
@@ -106,31 +160,17 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+		code, data, err := c.doPost(ctx, url, headers, raw)
 		if err != nil {
-			return "", err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if c.key != "" {
-			req.Header.Set("Authorization", "Bearer "+c.key) // 密钥不进日志
-		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("连接 AI 端点失败: %w", err)
 			continue // 传输错误：重试一次
 		}
-		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if rerr != nil {
-			lastErr = rerr
-			continue
-		}
-		if resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("AI 端点返回 %d", resp.StatusCode)
+		if code >= 500 {
+			lastErr = fmt.Errorf("AI 端点返回 %d", code)
 			continue // 服务端错误：重试一次
 		}
-		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("AI 端点返回 %d: %s", resp.StatusCode, truncate(string(data), 200))
+		if code != http.StatusOK {
+			return "", fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
 		}
 		var cr chatResponse
 		if err := json.Unmarshal(data, &cr); err != nil {
@@ -143,6 +183,98 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 			return "", fmt.Errorf("AI 端点响应缺少 choices[0].message.content")
 		}
 		return cr.Choices[0].Message.Content, nil
+	}
+	return "", lastErr
+}
+
+// anthropRequest / anthropResponse 是 Anthropic /messages 的最小子集：
+// system 独立字段、messages 只装 user 轮、响应取 content 里首个 text block。
+type anthropRequest struct {
+	Model     string       `json:"model"`
+	System    string       `json:"system,omitempty"`
+	Messages  []anthropMsg `json:"messages"`
+	MaxTokens int          `json:"max_tokens"`
+	// Temperature 指针：0 也是合法值（cfg 默认 0），omitempty 会把它丢掉。
+	Temperature *float64 `json:"temperature,omitempty"`
+}
+type anthropMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+type anthropResponse struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// completeAnthropic 走 Anthropic /messages：x-api-key + anthropic-version 头，
+// system prompt 放独立字段（Anthropic 不吃 system role 的 chat 消息）。
+// URL 规则：base_url 已含 /v1（如 https://api.anthropic.com/v1）时拼
+// /messages；裸域名则补 /v1/messages。
+func (c *Client) completeAnthropic(ctx context.Context, system, user string) (string, error) {
+	reqBody := anthropRequest{
+		Model:    c.cfg.Model,
+		System:   system,
+		Messages: []anthropMsg{{Role: "user", Content: user}},
+	}
+	if c.cfg.MaxTokens > 0 {
+		reqBody.MaxTokens = c.cfg.MaxTokens
+	} else {
+		reqBody.MaxTokens = 1024 // Anthropic 必填 max_tokens：缺省兜底
+	}
+	t := c.cfg.Temperature
+	reqBody.Temperature = &t
+	raw, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimRight(c.cfg.BaseURL, "/")
+	url := base + "/messages"
+	if !strings.HasSuffix(base, "/v1") {
+		url = base + "/v1/messages"
+	}
+	headers := map[string]string{"anthropic-version": "2023-06-01"}
+	if c.key != "" {
+		headers["x-api-key"] = c.key // Anthropic 用 x-api-key，不进日志
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		code, data, err := c.doPost(ctx, url, headers, raw)
+		if err != nil {
+			lastErr = fmt.Errorf("连接 AI 端点失败: %w", err)
+			continue
+		}
+		if code >= 500 {
+			lastErr = fmt.Errorf("AI 端点返回 %d", code)
+			continue
+		}
+		if code != http.StatusOK {
+			return "", fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
+		}
+		var ar anthropResponse
+		if err := json.Unmarshal(data, &ar); err != nil {
+			return "", fmt.Errorf("AI 端点响应解析失败: %w", err)
+		}
+		if ar.Error != nil && ar.Error.Message != "" {
+			return "", fmt.Errorf("AI 端点错误: %s", ar.Error.Message)
+		}
+		for _, blk := range ar.Content {
+			if blk.Type == "text" && blk.Text != "" {
+				return blk.Text, nil
+			}
+		}
+		return "", fmt.Errorf("AI 端点响应缺少 content[].text")
 	}
 	return "", lastErr
 }

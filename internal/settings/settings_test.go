@@ -69,7 +69,7 @@ func TestEffectiveAISource(t *testing.T) {
 	st := openSettingsStore(t)
 	def := config.AIConfig{Enabled: boolPtr(true), BaseURL: "http://yaml/v1", Model: "yaml-model",
 		TimeoutMs: 20000, MaxTokens: 1200, Temperature: 0.2, Trigger: "always"}
-	want := map[string]string{"enabled": "yaml", "baseUrl": "yaml", "model": "yaml", "timeoutMs": "yaml",
+	want := map[string]string{"enabled": "yaml", "baseUrl": "yaml", "apiFormat": "yaml", "model": "yaml", "timeoutMs": "yaml",
 		"maxTokens": "yaml", "temperature": "yaml", "trigger": "yaml"}
 	check := func(project string, want map[string]string) {
 		t.Helper()
@@ -196,6 +196,7 @@ func TestAIOverrideValidate(t *testing.T) {
 		"base_url 非 http": {BaseURL: strPtr("ftp://x/v1")},
 		"base_url 无 host": {BaseURL: strPtr("http://")},
 		"model 为空":        {Model: strPtr("  ")},
+		"api_format 非法":   {APIFormat: strPtr("gemini")},
 		"timeout 过小":      {TimeoutMs: ip(999)},
 		"timeout 过大":      {TimeoutMs: ip(300001)},
 		"max_tokens 负数":   {MaxTokens: ip(-1)},
@@ -208,6 +209,7 @@ func TestAIOverrideValidate(t *testing.T) {
 		}
 	}
 	ok := AIOverride{BaseURL: strPtr("http://127.0.0.1:18081/v1"), Model: strPtr("m"),
+		APIFormat: strPtr("anthropic"),
 		TimeoutMs: ip(20000), MaxTokens: ip(1200), Temperature: fp(0), Trigger: strPtr("uncovered")}
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("合法覆盖应通过: %v", err)

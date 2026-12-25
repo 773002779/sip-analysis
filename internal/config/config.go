@@ -78,10 +78,10 @@ type AgentConfig struct {
 	StreamIntervalSec int    `yaml:"stream_interval_sec"`
 
 	// M8 原始包上送：包批与 SIP/流批分队列（内存上界扎死），双闸门限流。
-	PacketsEnabled          *bool  `yaml:"packets_enabled"`           // 默认 true；false 时零开销
-	PacketBatchBytes        int64  `yaml:"packet_batch_bytes"`        // 单包批字节阈值，默认 1MB
-	PacketsQueueBytes       int64  `yaml:"packets_queue_bytes"`       // 包队列字节上界，默认 32MB
-	PacketsRateLimitByteSec int64  `yaml:"packets_rate_limit_bytes_sec"` // agent 出口令牌桶，默认 8MB/s
+	PacketsEnabled          *bool `yaml:"packets_enabled"`              // 默认 true；false 时零开销
+	PacketBatchBytes        int64 `yaml:"packet_batch_bytes"`           // 单包批字节阈值，默认 1MB
+	PacketsQueueBytes       int64 `yaml:"packets_queue_bytes"`          // 包队列字节上界，默认 32MB
+	PacketsRateLimitByteSec int64 `yaml:"packets_rate_limit_bytes_sec"` // agent 出口令牌桶，默认 8MB/s
 }
 
 // PacketsEnabled 默认开启：包上送是 M8 的主路径，配置缺省即生效。
@@ -122,11 +122,13 @@ type TopologyConfig struct {
 	Components []Component `yaml:"components"`
 }
 
-// AIConfig 是 OpenAI 兼容根因分析配置。APIKey 只从环境变量读取，
-// 不落配置文件；Enabled 为 false 时整条 AI 链路关闭。
+// AIConfig 是根因分析配置：接口格式 api_format 二选一（openai=OpenAI 兼容
+// /chat/completions；anthropic=Anthropic /messages），APIKey 只从环境变量或
+// 运行时设置读取，不落配置文件；Enabled 为 false 时整条 AI 链路关闭。
 type AIConfig struct {
 	Enabled     *bool   `yaml:"enabled"`
 	BaseURL     string  `yaml:"base_url"`
+	APIFormat   string  `yaml:"api_format"` // openai（默认）| anthropic
 	Model       string  `yaml:"model"`
 	APIKeyEnv   string  `yaml:"api_key_env"`
 	TimeoutMs   int     `yaml:"timeout_ms"`
@@ -146,10 +148,10 @@ const defaultSessionHours = 12
 // HEPConfig 是 server 的 HEP3 采集入口配置（M8）：UDP 监听 + capture-id 租户映射。
 // Enabled 为 false（默认）时整个入口不启动。
 type HEPConfig struct {
-	Enabled       bool                     `yaml:"enabled"`
-	ListenAddr    string                   `yaml:"listen_addr"`    // UDP 地址，默认 :9060
-	MaxMsgsPerSec int                      `yaml:"max_msgs_per_sec"` // 全局令牌桶；≤0 用默认
-	CaptureIDs    map[string]HEPCaptureID  `yaml:"capture_ids"`
+	Enabled       bool                    `yaml:"enabled"`
+	ListenAddr    string                  `yaml:"listen_addr"`      // UDP 地址，默认 :9060
+	MaxMsgsPerSec int                     `yaml:"max_msgs_per_sec"` // 全局令牌桶；≤0 用默认
+	CaptureIDs    map[string]HEPCaptureID `yaml:"capture_ids"`
 }
 
 // HEPCaptureID 是一个 capture-id 的归属三元组：上报者身份（agent_id，即 hop）
@@ -168,10 +170,10 @@ const (
 // EvidenceConfig 是 server 侧统一证据配置（M8）：agent 上送的原始包落
 // <dir>/<project>/<env>/<agent>/ring-{0,1}.pcap。零值（未配置段）= 不落盘。
 type EvidenceConfig struct {
-	Dir                    string `yaml:"dir"`                        // 默认 /var/lib/siptrace/pcap
-	RingBytes              int64  `yaml:"ring_bytes"`                 // 每环封顶，默认 2GB
+	Dir                    string `yaml:"dir"`                         // 默认 /var/lib/siptrace/pcap
+	RingBytes              int64  `yaml:"ring_bytes"`                  // 每环封顶，默认 2GB
 	IngestRateLimitByteSec int64  `yaml:"ingest_rate_limit_bytes_sec"` // 每 agent 收包令牌桶，默认 32MB/s
-	MaxOpenRings           int    `yaml:"max_open_rings"`             // 活跃环 fd 上限（LRU 关闭），默认 16
+	MaxOpenRings           int    `yaml:"max_open_rings"`              // 活跃环 fd 上限（LRU 关闭），默认 16
 }
 
 // ServerConfig 是 server 角色配置。
@@ -414,6 +416,11 @@ func validateAI(a AIConfig) error {
 	}
 	if a.Model == "" {
 		return errors.New("ai.model 为空")
+	}
+	switch a.APIFormat {
+	case "", "openai", "anthropic":
+	default:
+		return fmt.Errorf("ai.api_format 非法：%q（可选 openai/anthropic）", a.APIFormat)
 	}
 	switch a.Trigger {
 	case "uncovered", "manual", "always":

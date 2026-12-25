@@ -330,6 +330,18 @@ func (s *Store) TakeAIJob(now int64) (string, string, bool, error) {
 	return callID, symptom, true, nil
 }
 
+// AIJobError 返回任务最近一次失败的具体报错（ai_jobs.error）；无任务/无报错
+// 返回空串。详情页在 ai_status=error 时把该文案透给用户（此前只显示
+// 「error」一个词，排障全靠翻服务端日志）。
+func (s *Store) AIJobError(callID string) string {
+	var e sql.NullString
+	err := s.db.QueryRow("SELECT COALESCE(error,'') FROM ai_jobs WHERE call_id=?", callID).Scan(&e)
+	if err != nil {
+		return ""
+	}
+	return e.String
+}
+
 // GroupData 是同一 B2BUA 组（或单条通话）的合并观测（web 详情与 AI prompt 共用）。
 type GroupData struct {
 	GroupID  string

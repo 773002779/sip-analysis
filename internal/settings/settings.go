@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"siptrace/internal/ai"
 	"siptrace/internal/config"
 	"siptrace/internal/store"
 )
@@ -41,6 +42,7 @@ const MaxRetentionDays = 36500
 type AIOverride struct {
 	Enabled     *bool    `json:"enabled,omitempty"`
 	BaseURL     *string  `json:"base_url,omitempty"`
+	APIFormat   *string  `json:"api_format,omitempty"` // openai | anthropic
 	Model       *string  `json:"model,omitempty"`
 	TimeoutMs   *int     `json:"timeout_ms,omitempty"`
 	MaxTokens   *int     `json:"max_tokens,omitempty"`
@@ -55,6 +57,13 @@ func (ov AIOverride) Validate() error {
 		u, err := url.Parse(strings.TrimSpace(*ov.BaseURL))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return errors.New("base_url 必须是 http(s) 地址")
+		}
+	}
+	if ov.APIFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(*ov.APIFormat)) {
+		case "openai", "anthropic":
+		default:
+			return errors.New("api_format 须为 openai 或 anthropic")
 		}
 	}
 	if ov.Model != nil && strings.TrimSpace(*ov.Model) == "" {
@@ -83,6 +92,7 @@ func (ov AIOverride) Validate() error {
 type AI struct {
 	Enabled     bool
 	BaseURL     string
+	APIFormat   string // openai（默认）| anthropic
 	Model       string
 	APIKey      string // 解密后的有效明文：只用于构造 AI 客户端，不得写入响应/日志/审计
 	TimeoutMs   int
@@ -95,7 +105,7 @@ type AI struct {
 }
 
 // aiSourceKeys 固定 Source 的键集合与顺序。
-var aiSourceKeys = []string{"enabled", "baseUrl", "model", "timeoutMs", "maxTokens", "temperature", "trigger"}
+var aiSourceKeys = []string{"enabled", "baseUrl", "apiFormat", "model", "timeoutMs", "maxTokens", "temperature", "trigger"}
 
 func ScopeGlobal() string                { return "global" }
 func ScopeProject(project string) string { return "project:" + project }
@@ -132,6 +142,7 @@ func EffectiveAI(st *store.Store, project string, def config.AIConfig, decrypt f
 	out := AI{
 		Enabled:     def.Enabled != nil && *def.Enabled,
 		BaseURL:     def.BaseURL,
+		APIFormat:   ai.NormalizeFormat(def.APIFormat),
 		Model:       def.Model,
 		TimeoutMs:   def.TimeoutMs,
 		MaxTokens:   def.MaxTokens,
@@ -175,7 +186,7 @@ func EffectiveAI(st *store.Store, project string, def config.AIConfig, decrypt f
 // ClientConfig 把有效 AI 配置转成 AI 客户端所需的 config.AIConfig 与明文密钥。
 func (a AI) ClientConfig() (config.AIConfig, string) {
 	on := a.Enabled
-	return config.AIConfig{Enabled: &on, BaseURL: a.BaseURL, Model: a.Model,
+	return config.AIConfig{Enabled: &on, BaseURL: a.BaseURL, APIFormat: a.APIFormat, Model: a.Model,
 		TimeoutMs: a.TimeoutMs, MaxTokens: a.MaxTokens, Temperature: a.Temperature,
 		Trigger: a.Trigger}, a.APIKey
 }
@@ -201,6 +212,9 @@ func apply(out *AI, ov AIOverride, src string) {
 	}
 	if ov.BaseURL != nil {
 		out.BaseURL, out.Source["baseUrl"] = *ov.BaseURL, src
+	}
+	if ov.APIFormat != nil {
+		out.APIFormat, out.Source["apiFormat"] = ai.NormalizeFormat(*ov.APIFormat), src
 	}
 	if ov.Model != nil {
 		out.Model, out.Source["model"] = *ov.Model, src

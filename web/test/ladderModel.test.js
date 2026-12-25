@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildLadder, deriveColumns, methodColor, statusColor, msgColor, dtText, legOf, legColor, LEG_A, LEG_B } from '../src/ladderModel.js'
+import {
+  buildLadder, buildMediaLanes, deriveColumns, methodColor, statusColor, msgColor, dtText,
+  legOf, legColor, LEG_A, LEG_B,
+} from '../src/ladderModel.js'
 
 // 实验室 A→kamailio→FS→natsim→B 链路（与 topoModel.test.js 同一套口径）。
 function labFixtures() {
@@ -40,16 +43,31 @@ test('deriveColumns：order 优先、未知 IP 追加、已知 IP 归组件', ()
   assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
 })
 
+test('deriveColumns：发起方→接收方（order 反向时整体反转，M9.1）', () => {
+  const f = labFixtures()
+  // 清单 order 故意倒序：首条信令 ua-a→kamailio 应把列序扳回 发起方在左。
+  const reversed = { nodes: f.topo.nodes, order: ['ua-b', 'natsim', 'freeswitch', 'kamailio', 'ua-a'] }
+  const cols = deriveColumns(reversed, f.msgs, [])
+  assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
+  // 首条信令本身是 ua-b→natsim 时：发起方 ua-b 应在左（整体反转），
+  // 链路其余组件保持清单相对次序跟随反转。
+  const respFirst = { nodes: f.topo.nodes, order: ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'] }
+  const m2 = [{ ...f.msgs[5] }] // 487: ua-b→natsim
+  const cols2 = deriveColumns(respFirst, m2, [])
+  assert.deepEqual(cols2.map((c) => c.id), ['ua-b', 'natsim', 'freeswitch', 'kamailio', 'ua-a'])
+})
+
 test('deriveColumns：order 为空时仍能从消息 IP 推列', () => {
   const f = labFixtures()
   const cols = deriveColumns({ nodes: f.topo.nodes }, f.msgs, [])
   assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
 })
 
-test('buildLadder：信令行按时间序、列定位正确、带 Δt 与端口', () => {
+test('buildLadder：信令图不含媒体，行按时间序、列定位正确、带 Δt 与端口', () => {
   const f = labFixtures()
   const m = buildLadder(f.topo, f.msgs, f.streams)
   assert.equal(m.sigEvents.length, f.msgs.length)
+  assert.ok(!('mediaBands' in m), '信令图不应再有 mediaBands（媒体已拆到 buildMediaLanes）')
   const first = m.sigEvents[0]
   assert.equal(first.label, 'INVITE')
   assert.equal(first.dtMs, 0)
@@ -64,27 +82,31 @@ test('buildLadder：信令行按时间序、列定位正确、带 Δt 与端口'
   assert.equal(resp487.color, 'hsl(15,100%,45%)')
 })
 
-test('buildLadder：媒体聚合去重（多采集点取包数最多）+ 丢包标红', () => {
+test('buildMediaLanes：单通话一组、多采集点去重取包多者、丢包标红', () => {
   const f = labFixtures()
-  const m = buildLadder(f.topo, f.msgs, f.streams)
-  assert.equal(m.mediaBands.length, 2) // 3 条流去重成 2
-  const bad = m.mediaBands.find((b) => b.stream.Lost > 0 || b.stream.Packets === 0)
-  assert.equal(m.mediaBands.filter((b) => b.color === '#d92d20').length, 1)
-  assert.ok(bad.label.includes('丢3') || bad.label.includes('0包'))
+  f.streams.forEach((s) => { s.CallID = 'c1' })
+  const m = buildMediaLanes(f.topo, f.streams)
+  assert.equal(m.groups.length, 1)
+  assert.equal(m.groups[0].lanes.length, 2) // 3 条流去重成 2
+  const bad = m.groups[0].lanes.find((l) => l.stream.Lost > 0)
+  assert.equal(bad.color, '#d92d20')
 })
 
-test('buildLadder：媒体带插入到首次媒体行之后的信令行间', () => {
+test('buildMediaLanes：B2BUA 组按 A/B 腿分组，A 绿 B 紫、丢包仍红', () => {
   const f = labFixtures()
-  const m = buildLadder(f.topo, f.msgs, f.streams)
-  // 媒体 FirstTs=1100（rel=100）→ 应插在 rel<=100 的最后一条信令（Ts=1040, idx4）之后：
-  // y 顺序 = sig0..sig4 行，随后 2 条媒体带（同 afterRow 顺延），再 sig5...
-  const sig4 = m.sigEvents[4].y
-  const sig5 = m.sigEvents[5].y
-  const bandsAfter4 = m.mediaBands.filter((b) => b.afterRow === 4)
-  assert.equal(bandsAfter4.length, 2)
-  for (const b of bandsAfter4) {
-    assert.ok(b.y > sig4 && b.y < sig5, `band y=${b.y} 应在 sig4(${sig4}) 与 sig5(${sig5}) 之间`)
-  }
+  f.streams[0].CallID = 'call-b' // 丢包流 → B 腿
+  f.streams[1].CallID = 'call-a'
+  f.streams[2].CallID = 'call-b'
+  const m = buildMediaLanes(f.topo, f.streams,
+    { group: { groupId: 'call-a', members: ['call-a', 'call-b'] } })
+  assert.deepEqual(m.groups.map((g) => g.leg), [LEG_A, LEG_B])
+  const aG = m.groups[0]; const bG = m.groups[1]
+  assert.equal(aG.lanes.length, 1)
+  assert.equal(bG.lanes.length, 1)
+  assert.equal(aG.lanes[0].color, legColor(LEG_A))
+  assert.equal(bG.lanes[0].color, '#d92d20') // B 腿丢包流红色优先
+  assert.ok(aG.title.includes('A 腿'))
+  assert.ok(bG.title.includes('B 腿'))
 })
 
 test('buildLadder：同列自环标记 selfLoop（重传/同组件两端口）', () => {
@@ -95,11 +117,12 @@ test('buildLadder：同列自环标记 selfLoop（重传/同组件两端口）',
   assert.ok(self.selfLoop)
 })
 
-test('buildLadder：空输入安全', () => {
+test('buildLadder/buildMediaLanes：空输入安全', () => {
   const m = buildLadder({ order: [], nodes: [] }, [], [])
   assert.equal(m.sigEvents.length, 0)
-  assert.equal(m.mediaBands.length, 0)
   assert.ok(m.height >= 120)
+  const mm = buildMediaLanes({ order: [], nodes: [] }, [])
+  assert.deepEqual(mm.groups, [])
 })
 
 test('色卡：Homer 语义（INVITE 蓝/2xx 绿/4xx 橙红/5xx 红/1xx 黑/ACK 橙）', () => {
@@ -135,32 +158,29 @@ test('legOf：组内按起始时间序标 A/B 腿，非组通话/未知 CallID �
   assert.ok(legColor(LEG_A) && legColor(LEG_B) && !legColor(null))
 })
 
-test('buildLadder：B2BUA 组媒体带带腿徽标并按腿着色', () => {
+test('buildMediaLanes：B2BUA 组媒体流带腿徽标并按腿着色', () => {
   const f = labFixtures()
   // 两条流分属两腿：第一条（丢包）B 腿，第二条 A 腿。
   f.streams[0].CallID = 'call-b'
   f.streams[1].CallID = 'call-a'
   f.streams[2].CallID = 'call-b'
-  const m = buildLadder(f.topo, f.msgs, f.streams,
+  const m = buildMediaLanes(f.topo, f.streams,
     { group: { groupId: 'call-a', members: ['call-a', 'call-b'] } })
-  const byStream = (s) => m.mediaBands.find((b) => b.stream === s)
+  const all = m.groups.flatMap((g) => g.lanes)
+  const byStream = (s) => all.find((l) => l.stream === s)
   const bLeg = byStream(f.streams[0])
   const aLeg = byStream(f.streams[1])
   assert.equal(bLeg.leg, LEG_B)
   assert.equal(aLeg.leg, LEG_A)
-  assert.ok(bLeg.label.startsWith('B腿 '))
-  assert.ok(aLeg.label.startsWith('A腿 '))
   // B 腿流丢包 → 仍红色（异常优先）；A 腿正常 → 腿紫色。
   assert.equal(bLeg.color, '#d92d20')
   assert.equal(aLeg.color, legColor(LEG_A))
 })
 
-test('buildLadder：无组时媒体带无腿徽标（行为与 M8 一致）', () => {
+test('buildMediaLanes：无组时媒体流不标腿（单腿流落到唯一分组）', () => {
   const f = labFixtures()
   f.streams.forEach((s) => { s.CallID = 'c1' })
-  const m = buildLadder(f.topo, f.msgs, f.streams)
-  for (const b of m.mediaBands) {
-    assert.equal(b.leg, null)
-    assert.ok(!b.label.includes('腿'))
-  }
+  const m = buildMediaLanes(f.topo, f.streams)
+  for (const g of m.groups) assert.equal(g.leg, null)
+  for (const l of m.groups.flatMap((g) => g.lanes)) assert.equal(l.leg, null)
 })

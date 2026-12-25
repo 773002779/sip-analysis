@@ -85,7 +85,8 @@ func handleAdminGetSettings(st *store.Store, svc *auth.Service, def config.Serve
 		}
 		adminJSON(w, http.StatusOK, map[string]any{
 			"project": project, "retentionDays": days,
-			"ai": map[string]any{"enabled": ai.Enabled, "baseUrl": ai.BaseURL, "model": ai.Model,
+			"ai": map[string]any{"enabled": ai.Enabled, "baseUrl": ai.BaseURL,
+				"apiFormat": ai.APIFormat, "model": ai.Model,
 				"timeoutMs": ai.TimeoutMs, "maxTokens": ai.MaxTokens,
 				"temperature": ai.Temperature, "trigger": ai.Trigger},
 			"aiSource":            ai.Source,
@@ -175,12 +176,13 @@ func handleAdminPutAI(st *store.Store, svc *auth.Service) http.HandlerFunc {
 // auditAIFields 生成 settings.ai 的审计摘要：只记本次设置了哪些字段（JSON 键名）。
 // base_url 等值可能夹带凭据，一律不记。
 func auditAIFields(ov settings.AIOverride) string {
-	fields := make([]string, 0, 7)
+	fields := make([]string, 0, 8)
 	for _, f := range []struct {
 		key string
 		set bool
 	}{
-		{"enabled", ov.Enabled != nil}, {"base_url", ov.BaseURL != nil}, {"model", ov.Model != nil},
+		{"enabled", ov.Enabled != nil}, {"base_url", ov.BaseURL != nil},
+		{"api_format", ov.APIFormat != nil}, {"model", ov.Model != nil},
 		{"timeout_ms", ov.TimeoutMs != nil}, {"max_tokens", ov.MaxTokens != nil},
 		{"temperature", ov.Temperature != nil}, {"trigger", ov.Trigger != nil},
 	} {
