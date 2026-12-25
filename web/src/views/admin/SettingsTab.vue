@@ -36,6 +36,9 @@ const saveOk = ref('')
 const keyInput = ref('')
 const keyBusy = ref(false)
 const keyMsg = ref('')
+// 可用性测试（M9.2）：用表单当前值 + 现填 Key（未录库前即可测）发一次最小补全。
+const testing = ref(false)
+const testMsg = ref('') // { ok: boolean, text: string }
 
 async function loadProjects() {
   if (!isSuper.value) return
@@ -140,6 +143,36 @@ async function clearKey() {
   }
 }
 
+// testAI 可用性测试：不要求先保存——用表单当前值与（可选）现填的 Key 直接
+// 发一次最小补全；ok=false 时把服务端返回的具体报错显示出来。
+async function testAI() {
+  testMsg.value = null
+  if (!String(form.value.baseUrl || '').trim() || !String(form.value.model || '').trim()) {
+    testMsg.value = { ok: false, text: '请先填写接口地址与模型' }
+    return
+  }
+  testing.value = true
+  try {
+    const r = await adminApi.testAI(isGlobal.value ? '' : project.value, {
+      baseUrl: form.value.baseUrl,
+      apiFormat: form.value.apiFormat,
+      model: form.value.model,
+      maxTokens: Number(form.value.maxTokens) || 0,
+      apiKey: keyInput.value.trim(), // 未录入库的 Key 也一起测（只经内存）
+    })
+    if (r.ok) {
+      keyMsg.value = ''
+      testMsg.value = { ok: true, text: `可用 ✓ ${r.model} · 延迟 ${r.latencyMs}ms · 回复「${r.sample}」` }
+    } else {
+      testMsg.value = { ok: false, text: `不可用 ✗ ${r.error}` }
+    }
+  } catch (e) {
+    testMsg.value = { ok: false, text: e instanceof ApiError ? e.message : `测试失败：${e.message}` }
+  } finally {
+    testing.value = false
+  }
+}
+
 watch(project, load)
 onMounted(async () => {
   await loadProjects()
@@ -208,6 +241,21 @@ onMounted(async () => {
         <span v-if="errors.model" class="st-err">{{ errors.model }}</span>
       </div>
 
+      <!-- 模型 Key 与模型一起配置；下方「测试可用性」可直接用现填 Key（不要求先保存）。 -->
+      <div class="field st-field">
+        <label>模型 Key</label>
+        <input type="password" v-model="keyInput" autocomplete="off" style="width:280px"
+          :disabled="!masterKeyConfigured" placeholder="sk-…（明文只提交一次，不回显）" />
+        <button class="btn btn-primary btn-sm" type="button" :disabled="keyBusy || !masterKeyConfigured" @click="saveKey">设置 Key</button>
+        <button class="btn btn-ghost btn-sm" type="button" :disabled="keyBusy || !apiKeySet" @click="clearKey">清除 Key</button>
+        <span class="pill" :class="apiKeySet ? 'pill-ok' : 'pill-problem'">{{ apiKeySet ? '已配置' : '未配置' }}</span>
+        <span v-if="apiKeyMasked" class="mono">{{ apiKeyMasked }}</span>
+      </div>
+      <p v-if="!masterKeyConfigured" class="meta" style="margin:-6px 0 0">
+        <span class="st-err">服务端未配置 admin.master_key，无法保存 Key</span>
+      </p>
+      <p v-if="keyMsg" class="meta" style="margin:-6px 0 0">{{ keyMsg }}</p>
+
       <div class="field st-field">
         <label>超时（毫秒，1000–300000）<span class="pill pill-info">{{ sourceLabel(aiSource, 'timeoutMs', isGlobal ? 'global' : 'project') }}</span></label>
         <input type="number" v-model.number="form.timeoutMs" min="1000" max="300000" style="width:160px" />
@@ -234,27 +282,14 @@ onMounted(async () => {
         <span v-if="errors.trigger" class="st-err">{{ errors.trigger }}</span>
       </div>
 
-      <button class="btn btn-primary" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>
-    </form>
-
-    <div v-if="!loading" class="st-key">
-      <div class="st-sep">模型 Key</div>
-      <p class="meta">
-        状态：
-        <span class="pill" :class="apiKeySet ? 'pill-ok' : 'pill-problem'">{{ apiKeySet ? '已配置' : '未配置' }}</span>
-        <span v-if="apiKeyMasked" class="mono" style="margin-left:8px">{{ apiKeyMasked }}</span>
-        <span v-if="!masterKeyConfigured" class="st-err" style="margin-left:8px">服务端未配置 admin.master_key，无法保存 Key</span>
-      </p>
-      <div class="filters" style="margin-bottom:0">
-        <div class="field">
-          <label>录入新 Key（明文只提交一次，不回显）</label>
-          <input type="password" v-model="keyInput" autocomplete="off" style="width:280px" :disabled="!masterKeyConfigured" />
-        </div>
-        <button class="btn btn-primary btn-sm" :disabled="keyBusy || !masterKeyConfigured" @click="saveKey">设置 Key</button>
-        <button class="btn btn-ghost btn-sm" :disabled="keyBusy || !apiKeySet" @click="clearKey">清除 Key</button>
+      <div class="st-actions">
+        <button class="btn btn-primary" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>
+        <button class="btn" type="button" :disabled="testing || saving" @click="testAI">
+          {{ testing ? '测试中…' : '测试可用性' }}
+        </button>
+        <span v-if="testMsg" :class="testMsg.ok ? 'st-test-ok' : 'st-err'">{{ testMsg.text }}</span>
       </div>
-      <p v-if="keyMsg" class="meta">{{ keyMsg }}</p>
-    </div>
+    </form>
   </div>
 </template>
 
@@ -264,5 +299,6 @@ onMounted(async () => {
 .st-err { color: var(--danger); font-size: 12.5px; }
 .st-sep { font-weight: 600; font-size: 13.5px; color: var(--text-2); border-bottom: 1px dashed var(--border); padding-bottom: 4px; margin-top: 8px; }
 .st-check { display: flex; align-items: center; gap: 8px; }
-.st-key { margin-top: 16px; }
+.st-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.st-test-ok { color: var(--ok, #0e9f6e); font-size: 12.5px; }
 </style>

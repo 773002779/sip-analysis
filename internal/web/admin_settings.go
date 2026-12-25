@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"siptrace/internal/ai"
 	"siptrace/internal/auth"
 	"siptrace/internal/config"
 	"siptrace/internal/settings"
@@ -257,4 +259,107 @@ func handleAdminDeleteAIKey(st *store.Store, svc *auth.Service) http.HandlerFunc
 		svc.Audit(adminOf(r), auditProject, "settings.ai_key.clear", scope, `{"api_key_set":false}`, clientIP(r), time.Now())
 		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
+}
+
+// handleAdminTestAI 测试 AI 配置可用性（保存前后都可调）：用「表单当前值」覆盖
+// 在有效配置上（空字段保留有效值），Key 用请求里的明文（未录 Key 前即可测试）
+// 或已存密钥解密，向端点发一次最小补全。HTTP 200 恒定，ok=false 时 error 是
+// 可读的失败原因（与详情页透传同源）；密钥只经内存，不进日志/审计/响应。
+func handleAdminTestAI(st *store.Store, svc *auth.Service, def config.ServerConfig) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var body struct {
+			Project   string `json:"project"`
+			BaseURL   string `json:"baseUrl"`
+			APIFormat string `json:"apiFormat"`
+			Model     string `json:"model"`
+			APIKey    string `json:"apiKey"`
+			MaxTokens int    `json:"maxTokens"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			adminErr(w, http.StatusBadRequest, "请求体非法")
+			return
+		}
+		project, ok := resolveProject(w, r, body.Project, false)
+		if !ok {
+			return
+		}
+		var a settings.AI
+		var err error
+		if project == "" { // 全局 scope：YAML 默认 + 全局覆盖合成
+			a, err = settings.EffectiveAIGlobal(st, def.AI, svc.DecryptKey)
+		} else {
+			a, err = settings.EffectiveAI(st, project, def.AI, svc.DecryptKey)
+		}
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "读取 AI 配置失败")
+			return
+		}
+		if s := strings.TrimSpace(body.BaseURL); s != "" {
+			a.BaseURL = s
+		}
+		if s := strings.TrimSpace(body.APIFormat); s != "" {
+			a.APIFormat = ai.NormalizeFormat(s)
+		}
+		if s := strings.TrimSpace(body.Model); s != "" {
+			a.Model = s
+		}
+		if body.MaxTokens > 0 {
+			a.MaxTokens = body.MaxTokens
+		}
+		if k := strings.TrimSpace(body.APIKey); k != "" {
+			a.APIKey = k
+		}
+		if strings.TrimSpace(body.BaseURL) == "" && strings.TrimSpace(a.BaseURL) == "" ||
+			strings.TrimSpace(body.Model) == "" && strings.TrimSpace(a.Model) == "" {
+			adminErr(w, http.StatusBadRequest, "接口地址与模型不能为空，请先填写 AI 配置")
+			return
+		}
+		// 测试请求限时：不超过 30s（有效配置可能配到 300s，管理接口不等那么久）。
+		timeoutMs := a.TimeoutMs
+		if timeoutMs <= 0 || timeoutMs > 30000 {
+			timeoutMs = 30000
+		}
+		cfg, key := a.ClientConfig()
+		cfg.Enabled, cfg.TimeoutMs = &timeoutOn, timeoutMs
+		cl := ai.NewClientWithKey(cfg, key)
+		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		reply, err := cl.Complete(ctx, "你是连通性测试助手。", "这是一次配置可用性测试，请只回复两个字母：OK")
+		latency := time.Since(start).Milliseconds()
+		auditSummary := `{"ok":false}`
+		resp := map[string]any{"ok": false, "latencyMs": latency}
+		if err != nil {
+			resp["error"] = err.Error()
+		} else {
+			auditSummary = `{"ok":true}`
+			resp["ok"] = true
+			resp["model"] = cfg.Model
+			resp["sample"] = truncateRunes(reply, 80)
+		}
+		svc.Audit(adminOf(r), project, "settings.ai_test", scopeOf(project), auditSummary, clientIP(r), time.Now())
+		adminJSON(w, http.StatusOK, resp)
+	}
+}
+
+// timeoutOn 是测试客户端的 Enabled 占位（客户端不检查 Enabled，仅为指针非 nil）。
+var timeoutOn = true
+
+// scopeOf 是审计 target 用的 scope 标注：全局或 project:<名>（与设置写入一致）。
+func scopeOf(project string) string {
+	if project == "" {
+		return settings.ScopeGlobal()
+	}
+	return settings.ScopeProject(project)
+}
+
+// truncateRunes 按字符截断（中文回复不切半个 rune）。
+func truncateRunes(s string, n int) string {
+	s = strings.TrimSpace(s)
+	rs := []rune(s)
+	if len(rs) <= n {
+		return s
+	}
+	return string(rs[:n]) + "…"
 }

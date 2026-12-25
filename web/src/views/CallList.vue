@@ -144,7 +144,7 @@ watch([project, env], () => {
       <thead>
         <tr>
           <th>Call-ID</th><th>主叫</th><th>被叫</th><th>状态</th>
-          <th>开始时间</th><th>问题</th><th>根因</th><th>AI</th>
+          <th>开始时间</th><th>问题</th><th>根因</th>
         </tr>
       </thead>
       <tbody>
@@ -158,11 +158,10 @@ watch([project, env], () => {
           <td><span v-if="c.HasProblem" class="pill pill-problem">⚠ 异常</span>
               <span v-else class="pill pill-ok">正常</span></td>
           <td class="ellip" :title="c.RootCause || ''">{{ c.RootCause || '—' }}</td>
-          <td>{{ c.AIStatus || '' }}</td>
         </tr>
       </tbody>
     </table>
     <p v-else class="empty">{{ loading ? '' : '无符合条件的通话' }}</p>
-    <p class="meta" style="margin-top:8px">点击行进入通话详情；AI 深度诊断在详情页「根因与诊断」面板发起。</p>
+    <p class="meta" style="margin-top:8px">点击行进入通话详情；AI 诊断状态与深度诊断入口在详情页「根因与诊断」面板。</p>
   </div>
 </template>

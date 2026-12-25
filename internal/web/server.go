@@ -76,6 +76,7 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("GET /api/admin/settings", adminAuth(o.Admin, handleAdminGetSettings(st, o.Admin, o.ServerConfig)))
 		mux.HandleFunc("PUT /api/admin/settings/retention", adminAuth(o.Admin, handleAdminPutRetention(st, o.Admin, o.RetentionChanged)))
 		mux.HandleFunc("PUT /api/admin/settings/ai", adminAuth(o.Admin, handleAdminPutAI(st, o.Admin)))
+		mux.HandleFunc("POST /api/admin/settings/ai-test", adminAuth(o.Admin, handleAdminTestAI(st, o.Admin, o.ServerConfig)))
 		mux.HandleFunc("PUT /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminPutAIKey(st, o.Admin)))
 		mux.HandleFunc("DELETE /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminDeleteAIKey(st, o.Admin)))
 		// 环境组件清单：项目管理员只能改自己项目的环境（越权 404）；保存/删除后失效清单缓存。

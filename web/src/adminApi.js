@@ -82,6 +82,8 @@ export const adminApi = {
   settings: (project) => request('GET', '/api/admin/settings' + qs({ project })),
   putRetention: (project, days) => request('PUT', '/api/admin/settings/retention', { project, days }),
   putAI: (project, ai) => request('PUT', '/api/admin/settings/ai', { project, ai }),
+  // 测试 AI 配置可用性：cfg 是表单当前值（baseUrl/apiFormat/model/apiKey/maxTokens）。
+  testAI: (project, cfg) => request('POST', '/api/admin/settings/ai-test', { project, ...cfg }),
   putAIKey: (project, apiKey) => request('PUT', '/api/admin/settings/ai-key', { project, apiKey }),
   clearAIKey: (project) => request('DELETE', '/api/admin/settings/ai-key' + qs({ project })),
 

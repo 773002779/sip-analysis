@@ -26,6 +26,9 @@ const COL_GAP = 168 // 相邻列中心距（原 128：给行内标签留出呼�
 const PAD_X = 84 // 首尾列到画布边缘（留出自环弧空间）
 const ROW_H = 34 // 信令行高
 const ROW_H_COMPACT = 26 // 紧凑档（媒体移出信令图后仅作信令密度选项）
+// HEADER_H 是列顶部预留高度：组件卡片（y 6..50）+ 泳道垂线起点。信令/媒体
+// 的第一条内容都从这条线以下开始画（M9.2：修首行箭头穿进组件卡片的堆叠）。
+export const HEADER_H = 60
 
 // 腿语义色：A 腿绿、B 腿紫（Homer 双腿同款色感）；未知腿沿用媒体绿/红。
 export const LEG_A = 'A'
@@ -74,7 +77,9 @@ export function statusColor(label) {
 export function msgColor(m) { return m.IsRequest ? methodColor(m.Method) : statusColor(m.Status) }
 
 // deriveColumns 确定 ladder 的列，顺序 = 发起方 → 接收方（M9.1）：
-//   1. 清单 order 为基线（保持运维认知的链路次序）；
+//   1. 清单 order 为基线（保持运维认知的链路次序），但**只保留本通话用到的
+//      组件**——清单 IP 没出现在任何消息/流的源或目的里就不展示（M9.2：
+//      避免「未使用的组件」把图撑宽、制造无箭头的空泳道）；
 //   2. 取首条信令 SrcIP→DstIP 的方向：若基线与之相反，整体反转；
 //   3. 消息/流里出现但不在清单的 IP 追加在尾部（保持首次出现序）。
 // 返回 [{id, ips}]；id 即组件名或裸 IP。
@@ -84,15 +89,7 @@ export function deriveColumns(topo, msgs, streams) {
   const ipToNode = {}
   for (const nd of nodes) for (const ip of nd.ips || []) ipToNode[ip] = nd.id
 
-  const cols = []
-  const seen = new Set()
-  const push = (id, ip) => {
-    if (seen.has(id)) return
-    seen.add(id)
-    cols.push({ id, ips: ip ? [ip] : (nd(nodes, id) || {}).ips || [] })
-  }
-  for (const id of order) push(id)
-
+  // 本通话实际观测到的地址全集（信令两端 + 媒体两端）。
   const addrs = []
   for (const m of msgs || []) {
     if (m.SrcIP) addrs.push(m.SrcIP)
@@ -101,6 +98,20 @@ export function deriveColumns(topo, msgs, streams) {
   for (const s of streams || []) {
     if (s.SrcIP) addrs.push(s.SrcIP)
     if (s.DstIP) addrs.push(s.DstIP)
+  }
+  const observed = new Set(addrs)
+
+  const cols = []
+  const seen = new Set()
+  const push = (id, ip) => {
+    if (seen.has(id)) return
+    seen.add(id)
+    cols.push({ id, ips: ip ? [ip] : (nd(nodes, id) || {}).ips || [] })
+  }
+  for (const id of order) {
+    const ips = (nd(nodes, id) || {}).ips || []
+    if (!ips.some((ip) => observed.has(ip))) continue // 未使用的组件不展示
+    push(id)
   }
   for (const ip of addrs) push(ipToNode[ip] || ip) // 未知 IP 自成一列
 
@@ -118,6 +129,19 @@ export function deriveColumns(topo, msgs, streams) {
 }
 
 function nd(nodes, id) { return (nodes || []).find((n) => n.id === id) }
+
+// colInfoFor 汇总列卡片渲染信息（信令图与媒体图共用同一列轴/卡片）。
+function colInfoFor(topo, cols, positions) {
+  return cols.map((c, i) => {
+    const nd2 = nd((topo && topo.nodes) || [], c.id) || {}
+    return {
+      id: c.id, x: positions[i],
+      role: nd2.role || (c.id.includes('.') ? 'endpoint?' : ''),
+      ips: nd2.ips || c.ips || [],
+      problem: !!nd2.problem, findings: nd2.findings || 0,
+    }
+  })
+}
 
 // addrCol 把 ip[:port] 归到列 id（未知 IP 自成列）。
 function addrCol(ipToCol, ip) {
@@ -152,7 +176,8 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
   }
   for (const c of cols) if (c.ips && c.ips.length === 1 && colX[c.id] !== undefined) ipToCol.set(c.ips[0], c.id)
 
-  // ---- 信令行（媒体不在此图，行号即 y 布局） ----
+  // ---- 信令行（媒体不在此图，行号即 y 布局）----
+  // 首行从 HEADER_H 之下起步：组件卡片占 y 6..50，行箭头不得穿进卡片（M9.2）。
   const sigEvents = []
   let lastTs = null
   const t0 = (msgs && msgs.length && msgs[0].Ts) || 0
@@ -165,7 +190,7 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
     const dt = lastTs === null ? 0 : Math.max(0, (m.Ts || 0) - lastTs)
     lastTs = m.Ts
     sigEvents.push({
-      y: sigEvents.length * rowH + 10,
+      y: HEADER_H + sigEvents.length * rowH + 10,
       x1: positions[fi], x2: positions[ti],
       selfLoop: fi === ti,
       color: msgColor(m),
@@ -181,31 +206,24 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
     })
   }
 
-  const height = Math.max(sigEvents.length * rowH + 56, 120)
+  const height = Math.max(HEADER_H + Math.max(sigEvents.length * rowH, 0) + 56, 120)
 
   return {
     cols, positions, width, height, rowH,
     sigEvents,
-    colInfo: cols.map((c, i) => {
-      const nd2 = nd((topo && topo.nodes) || [], c.id) || {}
-      return {
-        id: c.id, x: positions[i],
-        role: nd2.role || (c.id.includes('.') ? 'endpoint?' : ''),
-        ips: nd2.ips || c.ips || [],
-        problem: !!nd2.problem, findings: nd2.findings || 0,
-      }
-    }),
+    colInfo: colInfoFor(topo, cols, positions),
   }
 }
 
 // buildMediaLanes 产出媒体页签区（M9.1 独立展示）的视图模型：
 // {
 //   groups: [{leg, title, color, lanes: [{y, x1, x2, color, label, stream}]}],
-//   cols, positions, width, height,   // 列轴与信令图一致，方便对照
+//   cols, positions, colInfo, width, height,   // 列轴/组件卡片与信令图一致，方便对照
 // }
 // 分组：B2BUA 组通话按 A腿/B腿（members 起始时间序），无归属的落「其它」；
-// 单通话只有「其它」一组（标题调用方按需显示为「媒体流」）。同一条流被多个
-// 采集点观测时取包数最多者，不重复画。lane 画在双向线上：src→dst 一条。
+// 单通话只有一组（无组时标题「媒体流」）。同一条流被多个采集点观测时取包数
+// 最多者，不重复画。lane y 从 HEADER_H 之下起步并跨组累加（M9.2：修组间
+// 坐标堆叠——此前每组都从 y=20 画，多组时叠在一起且没有组件列）。
 export function buildMediaLanes(topo, streams, opts = {}) {
   const members = (opts.group && opts.group.members) || null
 
@@ -249,21 +267,30 @@ export function buildMediaLanes(topo, streams, opts = {}) {
   }
   lanes.sort((a, b) => (a.stream.FirstTs || 0) - (b.stream.FirstTs || 0))
 
-  // 分腿分组：LEG_GROUPS 顺序（A/B/其它），空组不返回。
+  // 分腿分组：LEG_GROUPS 顺序（A/B/其它），空组不返回；lane y 跨组累加，
+  // 组标题画在该组第一条流的上方（e.first 标记，渲染层据此画标题）。
+  const rowH = 46
   const groups = []
+  let cursor = HEADER_H // 组件卡片之下
   for (const g of LEG_GROUPS) {
     if (members && members.length < 2 && g.leg) continue // 单通话不分腿
     if (!members && g.leg) continue
     const gl = lanes.filter((l) => (l.leg || null) === g.leg)
     if (!gl.length) continue
-    const rowH = 46
+    const title = !members && g.leg === null ? '媒体流' : g.title
+    const base = cursor + 20
     groups.push({
-      leg: g.leg, title: g.title, color: g.color,
-      lanes: gl.map((l, i) => ({ ...l, y: i * rowH + 20 })),
+      leg: g.leg, title, color: g.color,
+      lanes: gl.map((l, i) => ({ ...l, y: base + i * rowH, first: i === 0 })),
       height: gl.length * rowH + 40,
     })
+    cursor += gl.length * rowH + 40
   }
-  return { groups, cols, positions, width, height: groups.reduce((h, g) => h + g.height, 0) + 8 }
+  return {
+    groups, cols, positions,
+    colInfo: colInfoFor(topo, cols, positions),
+    width, height: cursor + 16,
+  }
 }
 
 function callIdOf(raw) {

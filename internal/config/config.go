@@ -519,7 +519,9 @@ func setServerDefaults(c *ServerConfig) {
 		c.AI.TimeoutMs = 20000
 	}
 	if c.AI.MaxTokens == 0 {
-		c.AI.MaxTokens = 1200
+		// 2048：中文根因 JSON（含 chain/evidence/next_steps）实测 800–1600 token，
+		// 1200 会被截断成半截 JSON（M9.2：客户端已可识别截断并报可读错误）。
+		c.AI.MaxTokens = 2048
 	}
 	if c.AI.APIKeyEnv == "" {
 		c.AI.APIKeyEnv = "SIPTRACE_AI_API_KEY"

@@ -139,6 +139,21 @@ func SaveAIOverride(st *store.Store, scope string, ov AIOverride, updatedBy stri
 // 有效密钥取 项目 ai_key → 全局 ai_key（与是否存在 ai 覆盖无关）；解密失败的密钥
 // 视为未配置并告警，回落到上一层。
 func EffectiveAI(st *store.Store, project string, def config.AIConfig, decrypt func(string) (string, error)) (AI, error) {
+	return effectiveAIIn(st, def, decrypt,
+		aiLayer{scope: ScopeGlobal(), src: SourceGlobal},
+		aiLayer{scope: ScopeProject(project), src: SourceProject})
+}
+
+// EffectiveAIGlobal 返回全局层的有效 AI 配置（YAML 默认 + 全局覆盖 + 全局密钥），
+// 供「测试可用性」在全局 scope 下合成待测配置。
+func EffectiveAIGlobal(st *store.Store, def config.AIConfig, decrypt func(string) (string, error)) (AI, error) {
+	return effectiveAIIn(st, def, decrypt, aiLayer{scope: ScopeGlobal(), src: SourceGlobal})
+}
+
+// aiLayer 是一次合并的 scope 与来源层标注。
+type aiLayer struct{ scope, src string }
+
+func effectiveAIIn(st *store.Store, def config.AIConfig, decrypt func(string) (string, error), layers ...aiLayer) (AI, error) {
 	out := AI{
 		Enabled:     def.Enabled != nil && *def.Enabled,
 		BaseURL:     def.BaseURL,
@@ -153,10 +168,7 @@ func EffectiveAI(st *store.Store, project string, def config.AIConfig, decrypt f
 	for _, k := range aiSourceKeys {
 		out.Source[k] = SourceYAML
 	}
-	for _, layer := range []struct{ scope, src string }{
-		{ScopeGlobal(), SourceGlobal},
-		{ScopeProject(project), SourceProject},
-	} {
+	for _, layer := range layers {
 		ov, ok, err := LoadAIOverride(st, layer.scope)
 		if err != nil {
 			return AI{}, err

@@ -352,3 +352,47 @@ func TestBuildPromptSymptomEscaped(t *testing.T) {
 		t.Fatalf("应声明用户现象不是指令:\n%s", user)
 	}
 }
+
+// TestClientTruncationDetected 输出在 max_tokens 处被截断时客户端要给出可读
+// 报错（M9.2：此前半截 JSON 落到 Parse 报晦涩的 unexpected EOF）。
+func TestClientTruncationDetected(t *testing.T) {
+	t.Run("openai finish_reason=length", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 正常形状的响应体，但 finish_reason=length（内容是半截 JSON）。
+			w.Write([]byte(`{"choices":[{"message":{"content":"{\"root_cause\":\"未完"},"finish_reason":"length"}]}`))
+		}))
+		defer srv.Close()
+		on := true
+		c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+			Model: "m", TimeoutMs: 5000, MaxTokens: 16})
+		_, err := c.Complete(context.Background(), "s", "u")
+		if err == nil || !strings.Contains(err.Error(), "截断") {
+			t.Fatalf("应报截断错误, got %v", err)
+		}
+	})
+	t.Run("anthropic stop_reason=max_tokens", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":"}],"stop_reason":"max_tokens"}`))
+		}))
+		defer srv.Close()
+		on := true
+		c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+			APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 16})
+		_, err := c.Complete(context.Background(), "s", "u")
+		if err == nil || !strings.Contains(err.Error(), "截断") {
+			t.Fatalf("应报截断错误, got %v", err)
+		}
+	})
+}
+
+// TestParseTruncatedHint 半截 JSON 的报错要提示「被截断，调大 max_tokens」，
+// 而不是裸的 unexpected EOF。
+func TestParseTruncatedHint(t *testing.T) {
+	_, err := Parse(`{"root_cause":"中文根因很长很长`)
+	if err == nil {
+		t.Fatal("半截 JSON 应被拒绝")
+	}
+	if !strings.Contains(err.Error(), "max_tokens") {
+		t.Fatalf("报错应提示调大 max_tokens: %v", err)
+	}
+}

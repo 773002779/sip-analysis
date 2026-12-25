@@ -57,8 +57,9 @@ function render() {
   const data = []
   if (isMedia) {
     m.groups.forEach((g, gi) => {
-      g.lanes.forEach((l, li) => data.push([0, `${gi}-${li}`, { ...l, group: g }]))
+      g.lanes.forEach((l, li) => data.push([1, `${gi}-${li}`, { ...l, group: g }]))
     })
+    m.colInfo.forEach((c, i) => data.push([2, i, c]))
   } else {
     m.sigEvents.forEach((e, i) => data.push([0, i, e]))
     m.colInfo.forEach((c, i) => data.push([2, i, c]))
@@ -76,11 +77,41 @@ function render() {
       // 像素直绘（不用 api.coord，见头注释）；坐标即 ladderModel 产出的画布坐标。
       renderItem: (params) => {
         const [kind, , e] = data[params.dataIndex]
+        if (kind === 2) {
+          // ---- 列卡片（信令/媒体共用）：名 + IP，problem 红框 ----
+          const x = e.x, y = 0
+          const w = 128, h = 44
+          const children = [{
+            type: 'rect', shape: { x: x - w / 2, y: 6, width: w, height: h, r: 8 },
+            style: {
+              fill: e.problem ? '#fdecea' : '#ffffff',
+              stroke: e.problem ? '#d92d20' : '#5b7bb4', lineWidth: e.problem ? 2.5 : 1.5,
+              shadowBlur: e.problem ? 6 : 0, shadowColor: 'rgba(217,45,32,0.4)',
+            },
+          }, {
+            type: 'text', style: {
+              text: e.id, x, y: 6 + 15, textAlign: 'center', fill: e.problem ? '#b42318' : '#1f2937',
+              font: '600 13px sans-serif',
+            },
+          }, {
+            type: 'text', style: {
+              text: (e.ips && e.ips[0]) || e.role || '', x, y: 6 + 32, textAlign: 'center',
+              fill: '#64748b', font: '10px sans-serif',
+            },
+          }]
+          // 泳道垂线：从卡片底到画布底，虚线（Homer dotted 网格线语义）
+          children.push({
+            type: 'rect', shape: { x: x - 0.5, y: 6 + h + 6, width: 1, height: m.height - h - 20 },
+            style: { fill: 'rgba(148,163,184,0.35)' },
+          })
+          return { type: 'group', children }
+        }
         if (isMedia) {
           // ---- 媒体流（页签区）：腿分组标题 + 双向虚线箭头 + 带底色标签 ----
+          // 列卡片（kind 2）已在上方统一处理：媒体图与信令图共用组件泳道。
           const g = e.group
           const items = []
-          if (e.y === 20) { // 组内第一条流时画组标题（lanes y 从 20 起步）
+          if (e.first) { // 组内第一条流时画组标题
             items.push({
               type: 'text', style: {
                 text: g.title, x: 8, y: e.y - 14, textAlign: 'left', textBaseline: 'middle',
@@ -109,35 +140,6 @@ function render() {
             onclick: () => emit('pick', { kind: 'media', e }),
           })
           return { type: 'group', children: items }
-        }
-        if (kind === 2) {
-          // ---- 列卡片：名 + IP，problem 红框；底部角色小字 ----
-          const x = e.x, y = 0
-          const w = 128, h = 44
-          const children = [{
-            type: 'rect', shape: { x: x - w / 2, y: 6, width: w, height: h, r: 8 },
-            style: {
-              fill: e.problem ? '#fdecea' : '#ffffff',
-              stroke: e.problem ? '#d92d20' : '#5b7bb4', lineWidth: e.problem ? 2.5 : 1.5,
-              shadowBlur: e.problem ? 6 : 0, shadowColor: 'rgba(217,45,32,0.4)',
-            },
-          }, {
-            type: 'text', style: {
-              text: e.id, x, y: 6 + 15, textAlign: 'center', fill: e.problem ? '#b42318' : '#1f2937',
-              font: '600 13px sans-serif',
-            },
-          }, {
-            type: 'text', style: {
-              text: (e.ips && e.ips[0]) || e.role || '', x, y: 6 + 32, textAlign: 'center',
-              fill: '#64748b', font: '10px sans-serif',
-            },
-          }]
-          // 泳道垂线：从卡片底到画布底，虚线（Homer dotted 网格线语义）
-          children.push({
-            type: 'rect', shape: { x: x - 0.5, y: 6 + h + 6, width: 1, height: m.height - h - 20 },
-            style: { fill: 'rgba(148,163,184,0.35)' },
-          })
-          return { type: 'group', children }
         }
         // ---- 信令行：箭头 + 方法/状态（色卡、白底胶囊） + Δt ----
         const x1 = e.x1, x2 = e.x2, y = e.y

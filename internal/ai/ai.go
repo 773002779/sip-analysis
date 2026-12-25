@@ -89,11 +89,19 @@ type chatResponse struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		// finish_reason=length 说明输出在 max_tokens 处被截断：此时内容多半
+		// 是半截 JSON，交给 Parse 只会得到晦涩的 unexpected EOF，在此处给出
+		// 可读报错并提示调大 max_tokens。
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
+
+// errTruncated 是两种格式共用的截断报错（finish_reason=length /
+// stop_reason=max_tokens）。
+var errTruncated = errors.New("AI 输出在 max_tokens 处被截断（输出未完整），请调大 max_tokens 后重试")
 
 // Complete 调一次对话补全：返回首个 choice/content block 的文本。
 // 5xx/网络错误重试一次（总最多两次），4xx 不重试（配置/鉴权问题重试无意义）。
@@ -179,7 +187,13 @@ func (c *Client) completeOpenAI(ctx context.Context, system, user string) (strin
 		if cr.Error != nil && cr.Error.Message != "" {
 			return "", fmt.Errorf("AI 端点错误: %s", cr.Error.Message)
 		}
-		if len(cr.Choices) == 0 || cr.Choices[0].Message.Content == "" {
+		if len(cr.Choices) == 0 {
+			return "", fmt.Errorf("AI 端点响应缺少 choices")
+		}
+		if cr.Choices[0].FinishReason == "length" {
+			return "", errTruncated
+		}
+		if cr.Choices[0].Message.Content == "" {
 			return "", fmt.Errorf("AI 端点响应缺少 choices[0].message.content")
 		}
 		return cr.Choices[0].Message.Content, nil
@@ -206,7 +220,9 @@ type anthropResponse struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
-	Error *struct {
+	// stop_reason=max_tokens 与 OpenAI finish_reason=length 同义（输出截断）。
+	StopReason string `json:"stop_reason"`
+	Error      *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -268,6 +284,9 @@ func (c *Client) completeAnthropic(ctx context.Context, system, user string) (st
 		}
 		if ar.Error != nil && ar.Error.Message != "" {
 			return "", fmt.Errorf("AI 端点错误: %s", ar.Error.Message)
+		}
+		if ar.StopReason == "max_tokens" {
+			return "", errTruncated
 		}
 		for _, blk := range ar.Content {
 			if blk.Type == "text" && blk.Text != "" {
@@ -336,6 +355,11 @@ func Parse(content string) (Diagnosis, error) {
 	dec.DisallowUnknownFields()
 	var raw rawDiagnosis
 	if err := dec.Decode(&raw); err != nil {
+		// unexpected EOF 几乎总是输出被截断（max_tokens 太小/网络中断），
+		// 给出可操作的提示而不是裸的 JSON 语法错。
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return Diagnosis{}, fmt.Errorf("AI 输出是不完整的 JSON（多半在 max_tokens 处被截断），请调大 max_tokens 后重试: %w", err)
+		}
 		return Diagnosis{}, fmt.Errorf("AI 输出不是合法 JSON: %w", err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {

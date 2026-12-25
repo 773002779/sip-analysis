@@ -11,6 +11,9 @@ M9 是验收后收集的 7 项体验/功能优化，围绕三条主线：
 
 M9.1（验收追加）在 M9 基础上补三件事：**AI 接口双格式（OpenAI/Anthropic）**、
 **AI 失败原因透传到详情页**、**信令/媒体分页签展示与压线修复**（见 §8）。
+M9.2（验收二轮）修五件：**AI 输出截断报可读错**、**模型 Key 与模型一起配置
++ 一键可用性测试**、**媒体图补组件泳道**、**信令图卡片堆叠与未用组件**、
+**通话列表去 AI 列**（见 §9）。
 
 ## 1. 管理台大模型 Key（无代码改动，配置解锁）
 
@@ -131,6 +134,8 @@ server.yaml 未配置 `admin.master_key`——**主密钥不是模型 Key 本身
 | 迁移 | `agents.source` 加列；`component_candidates` 建表 | 幂等，旧行 source='agent' |
 | server.yaml | `admin.master_key`（主密钥，解锁 AI Key 录入） | 空 = Key 功能禁用（原行为） |
 | server.yaml / 运行时 | `ai.api_format`（openai \| anthropic） | openai |
+| server.yaml / 运行时 | `ai.max_tokens` 默认 1200→2048（M9.2：防中文 JSON 截断） | 2048 |
+| API | `POST /api/admin/settings/ai-test`（可用性测试，M9.2） | admin 会话内 |
 | 保留名 | 项目名 `__global__` | 创建/更新拒绝 |
 | API | KB/rules publish ×2；env agents/candidates ×4 | admin 会话内 |
 
@@ -179,6 +184,7 @@ server.yaml 未配置 `admin.master_key`——**主密钥不是模型 Key 本身
 | `lookup <host> on [::1]:53: connection refused` | 容器无可用 DNS | 配置可解析的 base_url 或修容器 DNS |
 | `no such host`（服务名） | server 为 host 网络，解析不了 compose 服务名 | base_url 用 `127.0.0.1:端口` |
 | 401 + 端点错误体 | Key 未录入/失效 | 管理台录入 Key（§1） |
+| `AI 输出在 max_tokens 处被截断` / `不完整的 JSON` | 输出上限太小，半截 JSON 解析失败（M9.2 前报 `unexpected EOF`） | 调大 `max_tokens`（默认已提至 2048）；客户端现在会主动识别截断并提示 |
 
 ### 8.3 信令/媒体分页签（压线修复 + 发起方→接收方）
 
@@ -200,3 +206,51 @@ M8.1 验收时 rtpengine 中继行不进 `rtp_streams`，当时结论是「RTCP 
 `buildViews` 里接住（回归测试 `TestAppendRelayViewsReturnsViews` 钉住：
 带 SDP 的 INVITE + relay agent 上报 HEP 流 → 返回 views 必含 relay hop）。
 RTCP 延迟只影响「中继行出现的时刻」（BYE 后约 60–100s），不影响是否出现。
+
+## 9. M9.2：验收二轮修复（AI 截断、可用性测试、拓扑堆叠）
+
+### 9.1 AI「不是合法 JSON: unexpected EOF」的根因与修复
+
+现象：配置真实大模型后诊断必报 `AI 输出不是合法 JSON: unexpected EOF`。
+根因：**输出在 `max_tokens` 处被截断**——默认 1200 承载中文根因 JSON
+（含 chain/evidence/next_steps，实测 800–1600 token）偏紧，端点返回
+半截 JSON 且 finish_reason=length；此前服务端不看 finish_reason，把半截
+JSON 交给 Parse 报出晦涩的 EOF。修复三层：
+
+1. **客户端识别截断**：OpenAI `choices[0].finish_reason == "length"`、
+   Anthropic `stop_reason == "max_tokens"` → 直接报「AI 输出在 max_tokens
+   处被截断（输出未完整），请调大 max_tokens 后重试」（不再进 Parse）；
+2. **Parse 兜底**：JSON 解析遇 unexpected EOF 时报错文案带上「多半在
+   max_tokens 处被截断」（防端点不给 finish_reason）；
+3. **默认值**：`ai.max_tokens` YAML 默认 1200 → 2048（deploy 配置同步）。
+
+### 9.2 模型 Key 与模型一起配置 + 可用性测试
+
+- 管理台「项目参数」的**模型 Key 输入行并入 AI 配置表单**（模型字段下方）：
+  设置/清除 Key、已配置状态与掩码同屏可见；
+- 新增**「测试可用性」按钮**（`POST /api/admin/settings/ai-test`）：
+  用**表单当前值**（不必先保存；空字段沿用有效配置）+ 现填 Key（未录库
+  也可测，Key 只经内存）向端点发一次最小补全（「请只回复 OK」）；
+  成功显示 `模型 · 延迟 ms · 回复样例`，失败**透传具体报错**（与详情页
+  同源）。测试限时 30s（有效配置可能到 300s，管理接口不等）；结果记审计
+  `settings.ai_test`（只有 ok 布尔，无 Key 无地址）；
+- 全局 scope 测试用 YAML 默认 + 全局覆盖合成（`settings.EffectiveAIGlobal`）。
+
+### 9.3 拓扑二轮修复：卡片堆叠、未用组件、媒体图组件列
+
+- **信令图首行穿进组件卡片**（M9.1 引入的堆叠）：信令行 y 从 10 起步，
+  与列卡片（y 6..50）重叠——新增 `HEADER_H=60`，首行箭头从卡片之下起步；
+- **未使用的组件不展示**：deriveColumns 只保留「清单 IP 出现在本通话任何
+  消息/流的源或目的」的组件（`deriveColumns：未使用不展示` 测试钉住），
+  空泳道与图宽膨胀消失；
+- **媒体图有组件信息**：`buildMediaLanes` 返回与信令图同源的 `colInfo`，
+  渲染层统一画列卡片+泳道垂线（此前媒体图只有流箭头，看不出端口归属
+  哪个组件）；
+- **媒体组间坐标堆叠修复**：此前每组 lane 都从 y=20 起步，A/B 两组在
+  同一位置叠加——lane y 现从 HEADER_H 下起步并跨组累加；组标题改为按
+  每组首 lane 的 `first` 标记画；单通话组标题固定「媒体流」。
+
+### 9.4 通话列表去 AI 列
+
+列表最后一列 `AI`（状态）移除（M9 已去掉按钮，状态列冗余）；AI 状态与
+诊断入口统一在详情页「根因与诊断」面板（页脚提示同步改）。

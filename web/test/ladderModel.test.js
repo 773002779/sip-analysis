@@ -49,12 +49,12 @@ test('deriveColumns：发起方→接收方（order 反向时整体反转，M9.1
   const reversed = { nodes: f.topo.nodes, order: ['ua-b', 'natsim', 'freeswitch', 'kamailio', 'ua-a'] }
   const cols = deriveColumns(reversed, f.msgs, [])
   assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
-  // 首条信令本身是 ua-b→natsim 时：发起方 ua-b 应在左（整体反转），
-  // 链路其余组件保持清单相对次序跟随反转。
+  // 首条信令本身是 ua-b→natsim 时：发起方 ua-b 应在左（整体反转）。
+  // 只观测到两个组件：未使用的 freeswitch/kamailio/ua-a 不再展示（M9.2）。
   const respFirst = { nodes: f.topo.nodes, order: ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'] }
   const m2 = [{ ...f.msgs[5] }] // 487: ua-b→natsim
   const cols2 = deriveColumns(respFirst, m2, [])
-  assert.deepEqual(cols2.map((c) => c.id), ['ua-b', 'natsim', 'freeswitch', 'kamailio', 'ua-a'])
+  assert.deepEqual(cols2.map((c) => c.id), ['ua-b', 'natsim'])
 })
 
 test('deriveColumns：order 为空时仍能从消息 IP 推列', () => {
@@ -120,9 +120,53 @@ test('buildLadder：同列自环标记 selfLoop（重传/同组件两端口）',
 test('buildLadder/buildMediaLanes：空输入安全', () => {
   const m = buildLadder({ order: [], nodes: [] }, [], [])
   assert.equal(m.sigEvents.length, 0)
-  assert.ok(m.height >= 120)
+  assert.ok(m.height >= 120) // HEADER_H 之上仍有组件卡片区高度兜底
   const mm = buildMediaLanes({ order: [], nodes: [] }, [])
   assert.deepEqual(mm.groups, [])
+})
+
+test('deriveColumns：清单里未被本通话使用的组件不展示（M9.2）', () => {
+  const f = labFixtures()
+  // 清单多一个 idle-sbc（IP 未出现在任何消息/流）：不应出现在列里。
+  const topo = {
+    nodes: [...f.topo.nodes, { id: 'idle-sbc', role: 'sip-proxy', ips: ['10.9.9.9'] }],
+    order: ['idle-sbc', ...f.topo.order],
+  }
+  const cols = deriveColumns(topo, f.msgs, f.streams)
+  assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
+})
+
+test('buildLadder：首行在组件卡片之下（HEADER_H，修堆叠）', () => {
+  const f = labFixtures()
+  const m = buildLadder(f.topo, f.msgs, f.streams)
+  assert.ok(m.sigEvents[0].y >= 60, `首行 y=${m.sigEvents[0].y} 应 >= 60`)
+})
+
+test('buildMediaLanes：lane y 从 HEADER_H 下起步且跨组累加（修组堆叠）', () => {
+  const f = labFixtures()
+  f.streams[0].CallID = 'call-b'
+  f.streams[1].CallID = 'call-a'
+  f.streams[2].CallID = 'call-b'
+  const m = buildMediaLanes(f.topo, f.streams,
+    { group: { groupId: 'call-a', members: ['call-a', 'call-b'] } })
+  // 组件列与信令图同源：返回 colInfo 供渲染层画卡片。
+  assert.deepEqual(m.colInfo.map((c) => c.id), ['freeswitch', 'natsim', 'ua-b'])
+  const ys = m.groups.flatMap((g) => g.lanes.map((l) => l.y))
+  for (const y of ys) assert.ok(y >= 60, `lane y=${y} 应 >= 60`)
+  // B 组的 y 必须在 A 组全部 lane 之后（不重叠）：A 组 1 条 → B 组 base 更大。
+  const aY = m.groups[0].lanes[0].y
+  const bY = m.groups[1].lanes[0].y
+  assert.ok(bY >= aY + 40, `B 组 lane y=${bY} 应在 A 组 y=${aY} 之后`)
+  // 组标题锚点：每组第一条流带 first 标记。
+  assert.ok(m.groups.every((g) => g.lanes[0].first))
+})
+
+test('buildMediaLanes：单通话组标题为「媒体流」', () => {
+  const f = labFixtures()
+  f.streams.forEach((s) => { s.CallID = 'c1' })
+  const m = buildMediaLanes(f.topo, f.streams)
+  assert.equal(m.groups.length, 1)
+  assert.equal(m.groups[0].title, '媒体流')
 })
 
 test('色卡：Homer 语义（INVITE 蓝/2xx 绿/4xx 橙红/5xx 红/1xx 黑/ACK 橙）', () => {

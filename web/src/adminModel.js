@@ -61,7 +61,7 @@ export function settingsToForm(settings) {
     apiFormat: ai.apiFormat || 'openai',
     model: ai.model || '',
     timeoutMs: ai.timeoutMs ?? 20000,
-    maxTokens: ai.maxTokens ?? 1200,
+    maxTokens: ai.maxTokens ?? 2048,
     temperature: ai.temperature ?? 0,
     trigger: ai.trigger || 'uncovered',
   }
@@ -300,6 +300,7 @@ export const ACTION_LABEL = {
   'project.update': '修改项目',
   'settings.retention': '修改保留天数',
   'settings.ai': '保存 AI 配置',
+  'settings.ai_test': '测试 AI 可用性',
   'settings.ai_key': '录入模型 Key',
   'settings.ai_key.clear': '清除模型 Key',
   'env.components.save': '保存环境组件',

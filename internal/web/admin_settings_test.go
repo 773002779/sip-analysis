@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -568,5 +569,70 @@ func TestAdminSettingsBodyLimit(t *testing.T) {
 		if _, ok, _ := st.GetSetting("project:demo", key); ok {
 			t.Fatalf("超限请求不得写入 %s", key)
 		}
+	}
+}
+
+// TestAdminTestAI 可用性测试：表单当前值（未保存）直接测试；ok=false 时返回
+// 具体报错；成功响应带模型名与样例回复；密钥不出现在任何响应里。
+func TestAdminTestAI(t *testing.T) {
+	var hits int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}]}`))
+	}))
+	defer mock.Close()
+	srv, _, _, pw := newAdminTestEnv(t, settingsConfig())
+	super := superLogin(t, srv, pw)
+
+	// 表单值直传（不必先保存配置）：应按请求里的 base_url/model 测试。
+	resp, out := doJSON(t, srv, "POST", "/api/admin/settings/ai-test", super,
+		map[string]any{"project": "demo", "baseUrl": mock.URL, "apiFormat": "openai",
+			"model": "probe-model", "apiKey": "sk-live-key", "maxTokens": 32}, true)
+	if resp.StatusCode != 200 || out["ok"] != true {
+		t.Fatalf("测试应成功: %d %v", resp.StatusCode, out)
+	}
+	if out["model"] != "probe-model" || out["sample"] != "OK" {
+		t.Fatalf("应回显模型与样例回复: %v", out)
+	}
+	if out["latencyMs"] == nil {
+		t.Fatalf("应带延迟: %v", out)
+	}
+
+	// 失败端点：具体报错透传（ok=false + error）。
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"invalid api key"}}`, http.StatusUnauthorized)
+	}))
+	defer bad.Close()
+	resp, out = doJSON(t, srv, "POST", "/api/admin/settings/ai-test", super,
+		map[string]any{"project": "demo", "baseUrl": bad.URL, "model": "m", "apiKey": "wrong"}, true)
+	if resp.StatusCode != 200 || out["ok"] != false {
+		t.Fatalf("失败测试也应 200+ok=false: %d %v", resp.StatusCode, out)
+	}
+	if s, _ := out["error"].(string); !strings.Contains(s, "invalid api key") && !strings.Contains(s, "401") {
+		t.Fatalf("应透传具体报错: %v", out)
+	}
+
+	// 400 分支用 YAML 无地址的配置验证：地址/模型全空 → 引导填写（不发外呼）。
+	emptyCfg := settingsConfig()
+	emptyCfg.AI.BaseURL = ""
+	emptyCfg.AI.Model = ""
+	emptySrv, _, _, emptyPw := newAdminTestEnv(t, emptyCfg)
+	emptySuper := superLogin(t, emptySrv, emptyPw)
+	resp, out = doJSON(t, emptySrv, "POST", "/api/admin/settings/ai-test", emptySuper,
+		map[string]any{"project": "demo"}, true)
+	if resp.StatusCode != 400 {
+		t.Fatalf("缺地址/模型应 400: %d %v", resp.StatusCode, out)
+	}
+
+	// 审计只有 ok 布尔，不含 Key 明文。
+	_, raw := doRaw(t, srv, "GET", "/api/admin/audit?project=demo", super, nil, false)
+	if strings.Contains(raw, "sk-live-key") || strings.Contains(raw, "wrong") {
+		t.Fatalf("审计不得包含 Key: %q", raw)
+	}
+	if !strings.Contains(raw, "settings.ai_test") {
+		t.Fatalf("审计应记录 settings.ai_test: %q", raw)
+	}
+	if hits != 1 { // 失败端点的调用不计数（bad 是另一个 server）
+		t.Fatalf("mock 应被调用一次: %d", hits)
 	}
 }
