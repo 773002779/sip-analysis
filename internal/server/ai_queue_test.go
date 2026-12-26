@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"siptrace/internal/ai"
 	"siptrace/internal/config"
@@ -102,7 +103,7 @@ func mockAIServer(t *testing.T, content string) *httptest.Server {
 			http.NotFound(w, r)
 			return
 		}
-		w.Write([]byte(`{"choices":[{"message":{"content":` + jsonQuote(content) + `}}]}`))
+		w.Write([]byte(`{"choices":[{"message":{"content":` + jsonQuote(content) + `}}],"usage":{"prompt_tokens":300,"completion_tokens":120,"total_tokens":420}}`))
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -172,12 +173,93 @@ func TestQueueProcessWritesDiagnosis(t *testing.T) {
 		t.Fatalf("任务应标记 done: %q", status)
 	}
 
-	// 幂等：内容未变时手动触发不再入队。
-	if err := q.Enqueue("c1", ""); err != nil {
-		t.Fatal(err)
+	// M10：已诊断通话未提供新现象时拒绝再次诊断；提供新现象后允许再次入队。
+	if err := q.Enqueue("c1", ""); !errors.Is(err, ai.ErrAlreadyDiagnosed) {
+		t.Fatalf("已诊断通话无新现象应返回 ErrAlreadyDiagnosed，got %v", err)
 	}
 	if _, status, _ := st.AIJobStatus("c1"); status != "done" {
-		t.Fatalf("相同内容已完成应幂等跳过: %q", status)
+		t.Fatalf("被拒后任务状态应保持 done: %q", status)
+	}
+	if err := q.Enqueue("c1", "用户反馈主叫侧杂音明显"); err != nil {
+		t.Fatalf("提供新现象后应允许再次诊断: %v", err)
+	}
+	// 诊断排队中不允许重复提交。
+	if err := q.Enqueue("c1", "另一个现象"); !errors.Is(err, ai.ErrInProgress) {
+		t.Fatalf("排队中应返回 ErrInProgress，got %v", err)
+	}
+	// 验证 Token 用量已落库到单通话与流水表。
+	info, ok, err := st.GetAIJob("c1")
+	if err != nil || !ok || info.PromptTokens != 300 || info.CompletionTokens != 120 || info.TotalTokens != 420 {
+		t.Fatalf("Token 用量未回写 ai_jobs: %+v err=%v", info, err)
+	}
+	usage, err := st.SumProjectAIUsage("default", time.Now())
+	if err != nil || usage.Day.TotalTokens != 420 || usage.Day.Calls != 1 {
+		t.Fatalf("Token 流水统计异常: %+v err=%v", usage, err)
+	}
+}
+
+func TestAIQueueTokenLimitsBlockDayWeekMonth(t *testing.T) {
+	st := openTestStore(t)
+	srv := mockAIServer(t, validAIDiagnosis)
+	cfg := aiTestConfig("uncovered", srv.URL+"/v1")
+	q := NewAIQueue(st, cfg)
+
+	st.UpsertCall(store.CallRow{CallID: "c-lim", Project: "p1", Env: "default", HasProblem: true})
+	// 先写入一笔今日消耗 420 tokens（同时命中日/周/月）。
+	if err := st.RecordAIUsage("p1", "c-prev", "mock", 300, 120, 420, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 日上限 400 → 拦截（420 >= 400）
+	dLim := int64(400)
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("p1"), settings.AIOverride{TokenLimitDay: &dLim}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue("c-lim", "单通"); !errors.Is(err, ai.ErrTokenLimitExceeded) {
+		t.Fatalf("超日上限应返回 ErrTokenLimitExceeded，got %v", err)
+	}
+	if q.EnabledFor("p1") {
+		t.Fatal("超日上限时 EnabledFor 应为 false")
+	}
+
+	// 2. 日上限放开（0=不限），周上限 400 → 仍拦截（本周已用 420 >= 400）
+	dZero, wLim := int64(0), int64(400)
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("p1"), settings.AIOverride{
+		TokenLimitDay: &dZero, TokenLimitWeek: &wLim,
+	}, "admin", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue("c-lim", "单通"); !errors.Is(err, ai.ErrTokenLimitExceeded) {
+		t.Fatalf("超周上限应返回 ErrTokenLimitExceeded，got %v", err)
+	}
+
+	// 3. 日/周放开，月上限 400 → 仍拦截
+	wZero, mLim := int64(0), int64(400)
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("p1"), settings.AIOverride{
+		TokenLimitDay: &dZero, TokenLimitWeek: &wZero, TokenLimitMonth: &mLim,
+	}, "admin", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue("c-lim", "单通"); !errors.Is(err, ai.ErrTokenLimitExceeded) {
+		t.Fatalf("超月上限应返回 ErrTokenLimitExceeded，got %v", err)
+	}
+
+	// 4. 月上限调高到 1000 → 放行，且 doProcess 前若并发写入超限也能二次拦住
+	mHigh := int64(1000)
+	if err := settings.SaveAIOverride(st, settings.ScopeProject("p1"), settings.AIOverride{
+		TokenLimitDay: &dZero, TokenLimitWeek: &wZero, TokenLimitMonth: &mHigh,
+	}, "admin", 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue("c-lim", "单通"); err != nil {
+		t.Fatalf("上限充足时应允许入队: %v", err)
+	}
+	// 模拟入队后同项目另一通话消耗了 600 tokens（总计 1020 >= 1000），doProcess 应二次拦截且不调用端点。
+	_ = st.RecordAIUsage("p1", "c-other", "mock", 400, 200, 600, time.Now().UnixMilli())
+	q.process(context.Background(), "c-lim", "单通")
+	info, _, _ := st.GetAIJob("c-lim")
+	if info.Status != "error" || !strings.Contains(info.Error, "上限") {
+		t.Fatalf("doProcess 二次校验超限应标记 error 并带中文原因: %+v", info)
 	}
 }
 

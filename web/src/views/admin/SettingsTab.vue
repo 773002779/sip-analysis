@@ -1,12 +1,14 @@
 <script setup>
-// SettingsTab：项目参数——保留天数（仅项目页）与 AI 配置覆盖（全局/项目）。
+// SettingsTab：项目参数——保留天数（仅项目页）与 AI 配置覆盖（全局/项目），
+// 以及按天 / 按周 / 按月 Token 用量展示与上限控制（M10）。
 // 每个字段旁显示来源徽章（sourceLabel）；保存用 aiOverridePayload 生成最小覆盖：
 // 继承且未改的字段不带，避免把整份有效值误存成项目覆盖。
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import {
-  AI_FIELDS, API_FORMAT_OPTIONS, MAX_RETENTION_DAYS, TRIGGER_OPTIONS, aiOverridePayload,
-  settingsToForm, sourceLabel, validateSettingsForm,
+  AI_FIELDS, API_FORMAT_OPTIONS, MAX_RETENTION_DAYS, TRIGGER_OPTIONS,
+  aiOverridePayload, checkTokenQuota, fmtTokens, settingsToForm,
+  sourceLabel, validateSettingsForm,
 } from '../../adminModel'
 
 const props = defineProps({
@@ -17,28 +19,32 @@ const isSuper = computed(() => props.me.role === 'super')
 // scope 取值：'__global__'（全局默认）或项目名。项目管理员恒为本项目。
 const GLOBAL = '__global__'
 const project = ref(isSuper.value ? '' : (props.me.project || ''))
-const projectOptions = ref([])   // 超管的项目下拉（admin/projects）
-const scope = computed(() => (project.value === '' ? GLOBAL : project.value))
-const isGlobal = computed(() => project.value === '')
+const projectOptions = ref([])
+const isGlobal = computed(() => project.value === GLOBAL)
 
 const loading = ref(false)
 const error = ref('')
-const loaded = ref(null)         // GET settings 原始响应（含 aiSource/apiKey）
+const loaded = ref(null)         // GET settings 原始响应（含 aiSource/apiKey/tokenUsage）
 const form = ref(settingsToForm(null))
 const aiSource = ref({})
+const tokenUsage = ref(null)
 const apiKeySet = ref(false)
 const apiKeyMasked = ref('')
 const masterKeyConfigured = ref(true)
+const webrtcInfo = ref(null)
 
 const errors = ref({})
 const saving = ref(false)
 const saveOk = ref('')
+const resetting = ref(false)
 const keyInput = ref('')
-const keyBusy = ref(false)
+const clearKeyChecked = ref(false)
 const keyMsg = ref('')
-// 可用性测试（M9.2）：用表单当前值 + 现填 Key（未录库前即可测）发一次最小补全。
+// 可用性测试（M9.2/M10）：用表单当前值 + 现填 Key 发一次最小补全并展示消耗。
 const testing = ref(false)
-const testMsg = ref('') // { ok: boolean, text: string }
+const testMsg = ref('')
+
+const quotaState = computed(() => checkTokenQuota(tokenUsage.value, form.value))
 
 async function loadProjects() {
   if (!isSuper.value) return
@@ -52,21 +58,22 @@ async function loadProjects() {
 }
 
 async function load() {
-  if (!project.value && !isGlobal.value) return
+  if (!project.value) return
   loading.value = true
   error.value = ''
   saveOk.value = ''
   keyMsg.value = ''
   try {
-    // 全局 scope：GET settings 需要具体项目，无法读回全局覆盖本身；表单从
-    // YAML 默认值出发，来源徽章按 global 口径显示，保存即写全局覆盖。
-    const s = isGlobal.value ? null : await adminApi.settings(project.value)
+    const reqProject = isGlobal.value ? GLOBAL : project.value
+    const s = await adminApi.settings(reqProject)
     loaded.value = s
     form.value = settingsToForm(s)
     aiSource.value = s?.aiSource || {}
+    tokenUsage.value = s?.tokenUsage || null
     apiKeySet.value = !!s?.apiKeySet
     apiKeyMasked.value = s?.apiKeyMasked || ''
     masterKeyConfigured.value = s?.masterKeyConfigured !== false
+    webrtcInfo.value = s?.webrtc || null
     errors.value = {}
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : `加载设置失败：${e.message}`
@@ -76,7 +83,6 @@ async function load() {
 }
 
 function markSource(payload, scopeKind) {
-  // 保存成功后本地只把本次提交的字段来源切到当前 scope（立即反馈，不必重拉）。
   const apiToKey = Object.fromEntries(AI_FIELDS.map((f) => [f.api, f.key]))
   const next = { ...aiSource.value }
   for (const api of Object.keys(payload)) {
@@ -94,13 +100,19 @@ async function save() {
   saving.value = true
   try {
     const payload = aiOverridePayload(form.value, settingsToForm(loaded.value), aiSource.value, isGlobal.value ? 'global' : 'project')
-    await adminApi.putAI(isGlobal.value ? '' : project.value, payload)
+    // 内联 Key（M12）：输入了新 Key 随保存提交；勾选清除则传 CLEAR；否则不动。
+    let apiKeyArg = undefined
+    if (keyInput.value.trim()) apiKeyArg = keyInput.value.trim()
+    else if (clearKeyChecked.value) apiKeyArg = 'CLEAR'
+    await adminApi.putAI(isGlobal.value ? '' : project.value, payload, apiKeyArg)
     if (!isGlobal.value) {
       await adminApi.putRetention(project.value, Number(form.value.retentionDays))
     }
     markSource(payload, isGlobal.value ? 'global' : 'project')
+    keyInput.value = ''
+    clearKeyChecked.value = false
     saveOk.value = isGlobal.value ? '全局默认已保存' : '参数已保存并生效'
-    if (!isGlobal.value) await load()
+    await load()
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : `保存失败：${e.message}`
   } finally {
@@ -108,43 +120,23 @@ async function save() {
   }
 }
 
-async function saveKey() {
-  keyMsg.value = ''
-  if (!keyInput.value.trim()) {
-    keyMsg.value = '请输入模型 Key'
-    return
-  }
-  keyBusy.value = true
+async function resetUsage() {
+  if (isGlobal.value || !project.value) return
+  if (!window.confirm(`确认清零项目 ${project.value} 的全部 Token 消耗统计？此操作不可撤销。`)) return
+  resetting.value = true
+  error.value = ''
+  saveOk.value = ''
   try {
-    await adminApi.putAIKey(isGlobal.value ? '' : project.value, keyInput.value.trim())
-    keyInput.value = ''
-    apiKeySet.value = true
-    keyMsg.value = '模型 Key 已保存'
+    await adminApi.resetAIUsage(project.value)
+    saveOk.value = 'Token 用量统计已清零'
     await load()
   } catch (e) {
-    keyMsg.value = e instanceof ApiError ? e.message : `保存失败：${e.message}`
+    error.value = e instanceof ApiError ? e.message : `清零失败：${e.message}`
   } finally {
-    keyBusy.value = false
+    resetting.value = false
   }
 }
 
-async function clearKey() {
-  keyMsg.value = ''
-  keyBusy.value = true
-  try {
-    await adminApi.clearAIKey(isGlobal.value ? '' : project.value)
-    apiKeySet.value = false
-    apiKeyMasked.value = ''
-    keyMsg.value = '模型 Key 已清除'
-  } catch (e) {
-    keyMsg.value = e instanceof ApiError ? e.message : `清除失败：${e.message}`
-  } finally {
-    keyBusy.value = false
-  }
-}
-
-// testAI 可用性测试：不要求先保存——用表单当前值与（可选）现填的 Key 直接
-// 发一次最小补全；ok=false 时把服务端返回的具体报错显示出来。
 async function testAI() {
   testMsg.value = null
   if (!String(form.value.baseUrl || '').trim() || !String(form.value.model || '').trim()) {
@@ -158,11 +150,12 @@ async function testAI() {
       apiFormat: form.value.apiFormat,
       model: form.value.model,
       maxTokens: Number(form.value.maxTokens) || 0,
-      apiKey: keyInput.value.trim(), // 未录入库的 Key 也一起测（只经内存）
+      apiKey: keyInput.value.trim(),
     })
     if (r.ok) {
       keyMsg.value = ''
-      testMsg.value = { ok: true, text: `可用 ✓ ${r.model} · 延迟 ${r.latencyMs}ms · 回复「${r.sample}」` }
+      const tok = r.usage?.totalTokens ? ` · 用量 ${fmtTokens(r.usage.totalTokens)} tokens` : ''
+      testMsg.value = { ok: true, text: `可用 ✓ ${r.model} · 延迟 ${r.latencyMs}ms${tok} · 回复「${r.sample}」` }
     } else {
       testMsg.value = { ok: false, text: `不可用 ✗ ${r.error}` }
     }
@@ -199,106 +192,200 @@ onMounted(async () => {
     <p v-if="error" class="note">{{ error }}</p>
     <p v-else-if="saveOk" class="banner">{{ saveOk }}</p>
 
-    <template v-if="isGlobal">
-      <p class="note">
-        全局默认没有可读回的当前值：下方表单从 YAML 默认值出发，只提交您修改过的字段，
-        作为「全局覆盖」（项目页未覆盖的字段继承这里的值）。项目参数请选择具体项目。
-      </p>
+    <template v-if="!loading">
+      <!-- Token 用量统计看板（按天 / 按周 / 按月） -->
+      <div class="st-sep">大模型 Token 用量与上限（{{ isGlobal ? '全平台累计' : `项目 ${project}` }}）</div>
+      <div v-if="quotaState.exceeded" class="note" style="margin:6px 0">
+        ⚠ {{ quotaState.label }} Token 用量已达上限（已用 {{ fmtTokens(quotaState.used) }} / 上限 {{ fmtTokens(quotaState.limit) }}），当前已禁止继续调用大模型！请调高上限或清零统计后恢复。
+      </div>
+      <div v-if="tokenUsage" class="usage-grid">
+        <div class="usage-box" :class="{ over: form.tokenLimitDay > 0 && tokenUsage.day.totalTokens >= form.tokenLimitDay }">
+          <div class="usage-title">今日用量</div>
+          <div class="usage-val">{{ fmtTokens(tokenUsage.day.totalTokens) }}</div>
+          <div class="usage-sub">
+            输入 {{ fmtTokens(tokenUsage.day.promptTokens) }} · 输出 {{ fmtTokens(tokenUsage.day.completionTokens) }} · {{ tokenUsage.day.calls }} 次
+          </div>
+          <div class="usage-lim">
+            {{ form.tokenLimitDay > 0 ? `日上限 ${fmtTokens(form.tokenLimitDay)}` : '日上限：不限' }}
+          </div>
+        </div>
+        <div class="usage-box" :class="{ over: form.tokenLimitWeek > 0 && tokenUsage.week.totalTokens >= form.tokenLimitWeek }">
+          <div class="usage-title">本周用量</div>
+          <div class="usage-val">{{ fmtTokens(tokenUsage.week.totalTokens) }}</div>
+          <div class="usage-sub">
+            输入 {{ fmtTokens(tokenUsage.week.promptTokens) }} · 输出 {{ fmtTokens(tokenUsage.week.completionTokens) }} · {{ tokenUsage.week.calls }} 次
+          </div>
+          <div class="usage-lim">
+            {{ form.tokenLimitWeek > 0 ? `周上限 ${fmtTokens(form.tokenLimitWeek)}` : '周上限：不限' }}
+          </div>
+        </div>
+        <div class="usage-box" :class="{ over: form.tokenLimitMonth > 0 && tokenUsage.month.totalTokens >= form.tokenLimitMonth }">
+          <div class="usage-title">本月用量</div>
+          <div class="usage-val">{{ fmtTokens(tokenUsage.month.totalTokens) }}</div>
+          <div class="usage-sub">
+            输入 {{ fmtTokens(tokenUsage.month.promptTokens) }} · 输出 {{ fmtTokens(tokenUsage.month.completionTokens) }} · {{ tokenUsage.month.calls }} 次
+          </div>
+          <div class="usage-lim">
+            {{ form.tokenLimitMonth > 0 ? `月上限 ${fmtTokens(form.tokenLimitMonth)}` : '月上限：不限' }}
+          </div>
+        </div>
+      </div>
+
+      <div v-if="webrtcInfo && webrtcInfo.enabled" class="webrtc-box">
+        <div class="usage-title">浏览器 WebRTC 软电话遥测接收端（已启用）</div>
+        <div class="usage-sub" style="margin-top:4px">
+          接收接口：<span class="mono">POST {{ webrtcInfo.endpoint }}</span> ·
+          已配置上报 Token：{{ webrtcInfo.tokenCount }} 个 ·
+          探针示例：<span class="mono">web/examples/siptrace-webrtc-probe.js</span>
+        </div>
+      </div>
+
+      <form class="st-form" @submit.prevent="save">
+        <div v-if="!isGlobal" class="field st-field">
+          <label>保留天数（1–{{ MAX_RETENTION_DAYS }}）</label>
+          <input type="number" v-model.number="form.retentionDays" min="1" :max="MAX_RETENTION_DAYS" style="width:160px" />
+          <span v-if="errors.retentionDays" class="st-err">{{ errors.retentionDays }}</span>
+        </div>
+
+        <!-- ── 分区一：接口（参考主流客户端：地址 + 格式 + 模型 一屏可见） ── -->
+        <div class="st-sep">接口</div>
+        <div class="st-card">
+          <label class="ov-check st-check">
+            <input type="checkbox" v-model="form.enabled" />
+            启用 AI 诊断
+            <span class="pill pill-info">{{ sourceLabel(aiSource, 'enabled', isGlobal ? 'global' : 'project') }}</span>
+          </label>
+          <div class="st-grid">
+            <div class="field st-field st-span2">
+              <label>接口地址（Base URL）<span class="pill pill-info">{{ sourceLabel(aiSource, 'baseUrl', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="text" v-model="form.baseUrl" placeholder="OpenAI: https://host/v1 · Anthropic: https://host（或 host/v1）" />
+              <span v-if="errors.baseUrl" class="st-err">{{ errors.baseUrl }}</span>
+            </div>
+            <div class="field st-field">
+              <label>接口格式<span class="pill pill-info">{{ sourceLabel(aiSource, 'apiFormat', isGlobal ? 'global' : 'project') }}</span></label>
+              <select v-model="form.apiFormat">
+                <option v-for="o in API_FORMAT_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <span v-if="errors.apiFormat" class="st-err">{{ errors.apiFormat }}</span>
+            </div>
+            <div class="field st-field">
+              <label>模型<span class="pill pill-info">{{ sourceLabel(aiSource, 'model', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="text" v-model="form.model" placeholder="如 gpt-4o-mini / claude-sonnet-4-5" />
+              <span v-if="errors.model" class="st-err">{{ errors.model }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- ── 分区二：认证（Key 随表单保存，去掉独立的设置/清除按钮；未配置黄条提示） ── -->
+        <div class="st-sep">认证</div>
+        <div class="st-card">
+          <div class="field st-field">
+            <label>
+              API Key
+              <span class="pill" :class="apiKeySet ? 'pill-ok' : 'pill-warn-k'">{{ apiKeySet ? `已配置 ${apiKeyMasked}` : '未配置' }}</span>
+            </label>
+            <input type="password" v-model="keyInput" autocomplete="off" placeholder="sk-…（输入新 Key 覆盖旧值；留空保持不变）" :disabled="!masterKeyConfigured" />
+            <span v-if="!masterKeyConfigured" class="st-err">服务端未配置 admin.master_key，无法保存 Key</span>
+            <span class="meta st-hint">明文只提交一次不回显；清除请勾选下方「同时清除已保存的 Key」</span>
+            <label v-if="apiKeySet && !keyInput" class="st-clear-check">
+              <input type="checkbox" v-model="clearKeyChecked" /> 同时清除已保存的 Key
+            </label>
+          </div>
+          <p v-if="keyMsg" class="meta" style="margin:0">{{ keyMsg }}</p>
+        </div>
+
+        <!-- ── 分区三：生成参数 ── -->
+        <div class="st-sep">生成参数</div>
+        <div class="st-card">
+          <div class="st-grid">
+            <div class="field st-field">
+              <label>超时（毫秒，1000–300000）<span class="pill pill-info">{{ sourceLabel(aiSource, 'timeoutMs', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="number" v-model.number="form.timeoutMs" min="1000" max="300000" />
+              <span v-if="errors.timeoutMs" class="st-err">{{ errors.timeoutMs }}</span>
+            </div>
+            <div class="field st-field">
+              <label>最大输出 token（0–32000）<span class="pill pill-info">{{ sourceLabel(aiSource, 'maxTokens', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="number" v-model.number="form.maxTokens" min="0" max="32000" />
+              <span v-if="errors.maxTokens" class="st-err">{{ errors.maxTokens }}</span>
+            </div>
+            <div class="field st-field">
+              <label>温度（0–2）<span class="pill pill-info">{{ sourceLabel(aiSource, 'temperature', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="number" v-model.number="form.temperature" min="0" max="2" step="0.1" />
+              <span v-if="errors.temperature" class="st-err">{{ errors.temperature }}</span>
+            </div>
+            <div class="field st-field">
+              <label>自动触发<span class="pill pill-info">{{ sourceLabel(aiSource, 'trigger', isGlobal ? 'global' : 'project') }}</span></label>
+              <select v-model="form.trigger">
+                <option v-for="o in TRIGGER_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <span v-if="errors.trigger" class="st-err">{{ errors.trigger }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="st-sep">Token 用量上限（0 表示不限制；任一周期达上限后自动停用大模型）</div>
+
+        <div class="st-card">
+          <div class="st-grid st-grid3">
+            <div class="field st-field">
+              <label>每日上限<span class="pill pill-info">{{ sourceLabel(aiSource, 'tokenLimitDay', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="number" v-model.number="form.tokenLimitDay" min="0" max="1000000000" />
+              <span class="meta">tokens · 自然日 00:00 重置</span>
+              <span v-if="errors.tokenLimitDay" class="st-err">{{ errors.tokenLimitDay }}</span>
+            </div>
+            <div class="field st-field">
+              <label>每周上限<span class="pill pill-info">{{ sourceLabel(aiSource, 'tokenLimitWeek', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="number" v-model.number="form.tokenLimitWeek" min="0" max="1000000000" />
+              <span class="meta">tokens · 周一 00:00 重置</span>
+              <span v-if="errors.tokenLimitWeek" class="st-err">{{ errors.tokenLimitWeek }}</span>
+            </div>
+            <div class="field st-field">
+              <label>每月上限<span class="pill pill-info">{{ sourceLabel(aiSource, 'tokenLimitMonth', isGlobal ? 'global' : 'project') }}</span></label>
+              <input type="number" v-model.number="form.tokenLimitMonth" min="0" max="1000000000" />
+              <span class="meta">tokens · 1 日 00:00 重置</span>
+              <span v-if="errors.tokenLimitMonth" class="st-err">{{ errors.tokenLimitMonth }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="st-actions">
+          <button class="btn btn-primary" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>
+          <button class="btn" type="button" :disabled="testing || saving" @click="testAI">
+            {{ testing ? '测试中…' : '测试可用性' }}
+          </button>
+          <button v-if="!isGlobal" class="btn btn-ghost" type="button" :disabled="resetting || saving" @click="resetUsage">
+            {{ resetting ? '清零中…' : '清零本项目用量' }}
+          </button>
+          <span v-if="testMsg" :class="testMsg.ok ? 'st-test-ok' : 'st-err'">{{ testMsg.text }}</span>
+        </div>
+      </form>
     </template>
-
-    <form v-if="!loading" class="st-form" @submit.prevent="save">
-      <div v-if="!isGlobal" class="field st-field">
-        <label>保留天数（1–{{ MAX_RETENTION_DAYS }}）</label>
-        <input type="number" v-model.number="form.retentionDays" min="1" :max="MAX_RETENTION_DAYS" style="width:160px" />
-        <span v-if="errors.retentionDays" class="st-err">{{ errors.retentionDays }}</span>
-      </div>
-
-      <div class="st-sep">AI 配置（{{ isGlobal ? '全局默认' : '字段旁标注来源；未覆盖字段继承全局' }}）</div>
-
-      <label class="ov-check st-check">
-        <input type="checkbox" v-model="form.enabled" />
-        启用 AI
-        <span class="pill pill-info">{{ sourceLabel(aiSource, 'enabled', isGlobal ? 'global' : 'project') }}</span>
-      </label>
-
-      <div class="field st-field">
-        <label>接口地址（http(s)）<span class="pill pill-info">{{ sourceLabel(aiSource, 'baseUrl', isGlobal ? 'global' : 'project') }}</span></label>
-        <input type="text" v-model="form.baseUrl" placeholder="OpenAI: https://host/v1 · Anthropic: https://host（或 host/v1）" style="width:360px" />
-        <span v-if="errors.baseUrl" class="st-err">{{ errors.baseUrl }}</span>
-      </div>
-
-      <div class="field st-field">
-        <label>接口格式<span class="pill pill-info">{{ sourceLabel(aiSource, 'apiFormat', isGlobal ? 'global' : 'project') }}</span></label>
-        <select v-model="form.apiFormat" style="width:320px">
-          <option v-for="o in API_FORMAT_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
-        </select>
-        <span v-if="errors.apiFormat" class="st-err">{{ errors.apiFormat }}</span>
-      </div>
-
-      <div class="field st-field">
-        <label>模型<span class="pill pill-info">{{ sourceLabel(aiSource, 'model', isGlobal ? 'global' : 'project') }}</span></label>
-        <input type="text" v-model="form.model" style="width:280px" />
-        <span v-if="errors.model" class="st-err">{{ errors.model }}</span>
-      </div>
-
-      <!-- 模型 Key 与模型一起配置；下方「测试可用性」可直接用现填 Key（不要求先保存）。 -->
-      <div class="field st-field">
-        <label>模型 Key</label>
-        <input type="password" v-model="keyInput" autocomplete="off" style="width:280px"
-          :disabled="!masterKeyConfigured" placeholder="sk-…（明文只提交一次，不回显）" />
-        <button class="btn btn-primary btn-sm" type="button" :disabled="keyBusy || !masterKeyConfigured" @click="saveKey">设置 Key</button>
-        <button class="btn btn-ghost btn-sm" type="button" :disabled="keyBusy || !apiKeySet" @click="clearKey">清除 Key</button>
-        <span class="pill" :class="apiKeySet ? 'pill-ok' : 'pill-problem'">{{ apiKeySet ? '已配置' : '未配置' }}</span>
-        <span v-if="apiKeyMasked" class="mono">{{ apiKeyMasked }}</span>
-      </div>
-      <p v-if="!masterKeyConfigured" class="meta" style="margin:-6px 0 0">
-        <span class="st-err">服务端未配置 admin.master_key，无法保存 Key</span>
-      </p>
-      <p v-if="keyMsg" class="meta" style="margin:-6px 0 0">{{ keyMsg }}</p>
-
-      <div class="field st-field">
-        <label>超时（毫秒，1000–300000）<span class="pill pill-info">{{ sourceLabel(aiSource, 'timeoutMs', isGlobal ? 'global' : 'project') }}</span></label>
-        <input type="number" v-model.number="form.timeoutMs" min="1000" max="300000" style="width:160px" />
-        <span v-if="errors.timeoutMs" class="st-err">{{ errors.timeoutMs }}</span>
-      </div>
-
-      <div class="field st-field">
-        <label>最大输出 token（0–32000）<span class="pill pill-info">{{ sourceLabel(aiSource, 'maxTokens', isGlobal ? 'global' : 'project') }}</span></label>
-        <input type="number" v-model.number="form.maxTokens" min="0" max="32000" style="width:160px" />
-        <span v-if="errors.maxTokens" class="st-err">{{ errors.maxTokens }}</span>
-      </div>
-
-      <div class="field st-field">
-        <label>温度（0–2）<span class="pill pill-info">{{ sourceLabel(aiSource, 'temperature', isGlobal ? 'global' : 'project') }}</span></label>
-        <input type="number" v-model.number="form.temperature" min="0" max="2" step="0.1" style="width:160px" />
-        <span v-if="errors.temperature" class="st-err">{{ errors.temperature }}</span>
-      </div>
-
-      <div class="field st-field">
-        <label>自动触发<span class="pill pill-info">{{ sourceLabel(aiSource, 'trigger', isGlobal ? 'global' : 'project') }}</span></label>
-        <select v-model="form.trigger" style="width:220px">
-          <option v-for="o in TRIGGER_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
-        </select>
-        <span v-if="errors.trigger" class="st-err">{{ errors.trigger }}</span>
-      </div>
-
-      <div class="st-actions">
-        <button class="btn btn-primary" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>
-        <button class="btn" type="button" :disabled="testing || saving" @click="testAI">
-          {{ testing ? '测试中…' : '测试可用性' }}
-        </button>
-        <span v-if="testMsg" :class="testMsg.ok ? 'st-test-ok' : 'st-err'">{{ testMsg.text }}</span>
-      </div>
-    </form>
   </div>
 </template>
 
 <style scoped>
-.st-form { display: flex; flex-direction: column; gap: 12px; max-width: 560px; }
-.st-field label { display: flex; align-items: center; gap: 8px; }
+.st-form { display: flex; flex-direction: column; gap: 12px; max-width: 680px; margin-top: 10px; }
+.st-field label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .st-err { color: var(--danger); font-size: 12.5px; }
 .st-sep { font-weight: 600; font-size: 13.5px; color: var(--text-2); border-bottom: 1px dashed var(--border); padding-bottom: 4px; margin-top: 8px; }
 .st-check { display: flex; align-items: center; gap: 8px; }
 .st-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .st-test-ok { color: var(--ok, #0e9f6e); font-size: 12.5px; }
+/* 分区卡片（M12：参考主流客户端的分组表单布局） */
+.st-card { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.st-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.st-grid3 { grid-template-columns: 1fr 1fr 1fr; }
+.st-span2 { grid-column: span 2; }
+.st-card input[type="text"], .st-card input[type="password"], .st-card input[type="number"], .st-card select { width: 100%; box-sizing: border-box; }
+.st-hint { margin-left: 0; }
+.st-clear-check { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); }
+.pill-warn-k { background: #fef3c7; color: #b45309; }
+.usage-grid { display: grid; grid-template-columns: repeat(3, minmax(160px, 1fr)); gap: 10px; max-width: 680px; margin: 8px 0 4px; }
+.usage-box { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.usage-box.over { background: #fef2f2; border-color: #fca5a5; }
+.usage-title { font-size: 12px; color: var(--text-3); }
+.usage-val { font-size: 20px; font-weight: 700; margin: 2px 0; color: var(--text-1); }
+.usage-box.over .usage-val { color: var(--danger); }
+.usage-sub { font-size: 11.5px; color: var(--text-3); }
+.usage-lim { font-size: 12px; color: var(--text-2); margin-top: 4px; font-weight: 500; }
 </style>

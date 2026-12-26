@@ -62,11 +62,50 @@ func resolveScope(w http.ResponseWriter, r *http.Request, project string) (scope
 func adminUsername(r *http.Request) string   { a, _ := adminFrom(r); return a.Username }
 func adminOf(r *http.Request) store.AdminRow { a, _ := adminFrom(r); return a }
 
-// handleAdminGetSettings 返回项目的有效设置。密钥只返回「是否已录入」与末 4 位掩码：
-// 明文与密文都不进响应。
+// handleAdminGetSettings 返回项目的有效设置（project=__global__ 且超管时返回全局默认设置
+// 与全平台 Token 用量）。密钥只返回「是否已录入」与末 4 位掩码：明文与密文都不进响应。
 func handleAdminGetSettings(st *store.Store, svc *auth.Service, def config.ServerConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		project, ok := resolveProject(w, r, r.URL.Query().Get("project"), true)
+		rawProj := strings.TrimSpace(r.URL.Query().Get("project"))
+		if rawProj == store.GlobalProject {
+			a, _ := adminFrom(r)
+			if a.Role != "super" {
+				adminErr(w, http.StatusNotFound, "not_found")
+				return
+			}
+			ai, err := settings.EffectiveAIGlobal(st, def.AI, svc.DecryptKey)
+			if err != nil {
+				adminErr(w, http.StatusInternalServerError, "读取全局 AI 配置失败")
+				return
+			}
+			usage, err := st.SumProjectAIUsage("", time.Now())
+			if err != nil {
+				adminErr(w, http.StatusInternalServerError, "读取 Token 用量失败")
+				return
+			}
+			keySet, err := settings.APIKeySet(st, store.GlobalProject)
+			if err != nil {
+				adminErr(w, http.StatusInternalServerError, "读取 AI 配置失败")
+				return
+			}
+			adminJSON(w, http.StatusOK, map[string]any{
+				"project": store.GlobalProject, "retentionDays": def.RetentionDays,
+				"ai": map[string]any{"enabled": ai.Enabled, "baseUrl": ai.BaseURL,
+					"apiFormat": ai.APIFormat, "model": ai.Model,
+					"timeoutMs": ai.TimeoutMs, "maxTokens": ai.MaxTokens,
+					"temperature": ai.Temperature, "trigger": ai.Trigger,
+					"tokenLimitDay": ai.TokenLimitDay, "tokenLimitWeek": ai.TokenLimitWeek,
+					"tokenLimitMonth": ai.TokenLimitMonth},
+				"aiSource":            ai.Source,
+				"tokenUsage":          usage,
+					"apiKeySet":           keySet,
+					"apiKeyMasked":        auth.MaskSecret(ai.APIKey),
+					"masterKeyConfigured": svc.MasterKeyConfigured(),
+					"webrtc":              webRTCSettingsView(def.WebRTC),
+				})
+				return
+		}
+		project, ok := resolveProject(w, r, rawProj, true)
 		if !ok {
 			return
 		}
@@ -80,6 +119,11 @@ func handleAdminGetSettings(st *store.Store, svc *auth.Service, def config.Serve
 			adminErr(w, http.StatusInternalServerError, "读取 AI 配置失败")
 			return
 		}
+		usage, err := st.SumProjectAIUsage(project, time.Now())
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "读取 Token 用量失败")
+			return
+		}
 		keySet, err := settings.APIKeySet(st, project)
 		if err != nil {
 			adminErr(w, http.StatusInternalServerError, "读取 AI 配置失败")
@@ -90,12 +134,49 @@ func handleAdminGetSettings(st *store.Store, svc *auth.Service, def config.Serve
 			"ai": map[string]any{"enabled": ai.Enabled, "baseUrl": ai.BaseURL,
 				"apiFormat": ai.APIFormat, "model": ai.Model,
 				"timeoutMs": ai.TimeoutMs, "maxTokens": ai.MaxTokens,
-				"temperature": ai.Temperature, "trigger": ai.Trigger},
+				"temperature": ai.Temperature, "trigger": ai.Trigger,
+				"tokenLimitDay": ai.TokenLimitDay, "tokenLimitWeek": ai.TokenLimitWeek,
+				"tokenLimitMonth": ai.TokenLimitMonth},
 			"aiSource":            ai.Source,
+			"tokenUsage":          usage,
 			"apiKeySet":           keySet,
 			"apiKeyMasked":        auth.MaskSecret(ai.APIKey),
 			"masterKeyConfigured": svc.MasterKeyConfigured(),
+			"webrtc":              webRTCSettingsView(def.WebRTC),
 		})
+	}
+}
+
+// webRTCSettingsView 返回 WebRTC 遥测接收端状态摘要（不暴露任何明文 Token）。
+func webRTCSettingsView(cfg config.WebRTCConfig) map[string]any {
+	return map[string]any{
+		"enabled":        cfg.Enabled,
+		"endpoint":       "/api/ingest/webrtc",
+		"allowedOrigins": cfg.AllowedOrigins,
+		"tokenCount":     len(cfg.Tokens),
+	}
+}
+
+// handleAdminResetAIUsage 清空指定项目的 Token 消耗统计流水（需显式指定项目，仅影响统计计数）。
+func handleAdminResetAIUsage(st *store.Store, svc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Project string `json:"project"`
+		}
+		if !decodeAdminBody(w, r, &body) {
+			return
+		}
+		project, ok := resolveProject(w, r, body.Project, true)
+		if !ok {
+			return
+		}
+		now := time.Now()
+		if err := st.ResetProjectAIUsage(project); err != nil {
+			adminErr(w, http.StatusInternalServerError, "重置用量失败")
+			return
+		}
+		svc.Audit(adminOf(r), project, "settings.ai_usage.reset", project, "{}", clientIP(r), now)
+		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
 }
 
@@ -137,11 +218,14 @@ func handleAdminPutRetention(st *store.Store, svc *auth.Service, onChange func()
 // handleAdminPutAI 保存 AI 覆盖（整体替换）：带 project 写项目 scope，project 为空（仅
 // 超级管理员）写 global。请求必须带 ai 对象——缺少时拒绝，避免把写错位置的请求当成
 // 空覆盖而清掉已有配置；ai:{} 表示清除全部覆盖、恢复继承。
+// M12：apiKey 字段可选——非空时随本请求一并加密录入（表单一键保存，无需单独的
+// 「设置 Key」按钮）；传入 "CLEAR"（前端清除动作的约定值）时删除已存 Key。
 func handleAdminPutAI(st *store.Store, svc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var body struct {
 			Project string               `json:"project"`
+			APIKey  string               `json:"apiKey"`
 			AI      *settings.AIOverride `json:"ai"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -170,6 +254,30 @@ func handleAdminPutAI(st *store.Store, svc *auth.Service) http.HandlerFunc {
 			adminErr(w, http.StatusInternalServerError, "保存失败")
 			return
 		}
+		// 内联 Key 处理（表单一键保存语义）："CLEAR"=清除，非空=加密录入，空=不动。
+		switch key := strings.TrimSpace(body.APIKey); {
+		case key == "CLEAR":
+			if err := st.DeleteSetting(scope, "ai_key"); err != nil {
+				adminErr(w, http.StatusInternalServerError, "清除 Key 失败")
+				return
+			}
+			svc.Audit(adminOf(r), auditProject, "settings.ai_key.clear", scope, `{"api_key_set":false}`, clientIP(r), now)
+		case key != "":
+			enc, err := svc.EncryptKey(key)
+			if errors.Is(err, auth.ErrMasterKeyMissing) {
+				adminErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err != nil {
+				adminErr(w, http.StatusInternalServerError, "加密失败")
+				return
+			}
+			if err := st.PutSetting(scope, "ai_key", enc, adminUsername(r), now.UnixMilli()); err != nil {
+				adminErr(w, http.StatusInternalServerError, "保存失败")
+				return
+			}
+			svc.Audit(adminOf(r), auditProject, "settings.ai_key", scope, `{"api_key_set":true}`, clientIP(r), now)
+		}
 		svc.Audit(adminOf(r), auditProject, "settings.ai", scope, auditAIFields(*body.AI), clientIP(r), now)
 		adminJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
@@ -178,7 +286,7 @@ func handleAdminPutAI(st *store.Store, svc *auth.Service) http.HandlerFunc {
 // auditAIFields 生成 settings.ai 的审计摘要：只记本次设置了哪些字段（JSON 键名）。
 // base_url 等值可能夹带凭据，一律不记。
 func auditAIFields(ov settings.AIOverride) string {
-	fields := make([]string, 0, 8)
+	fields := make([]string, 0, 11)
 	for _, f := range []struct {
 		key string
 		set bool
@@ -187,6 +295,9 @@ func auditAIFields(ov settings.AIOverride) string {
 		{"api_format", ov.APIFormat != nil}, {"model", ov.Model != nil},
 		{"timeout_ms", ov.TimeoutMs != nil}, {"max_tokens", ov.MaxTokens != nil},
 		{"temperature", ov.Temperature != nil}, {"trigger", ov.Trigger != nil},
+		{"token_limit_day", ov.TokenLimitDay != nil},
+		{"token_limit_week", ov.TokenLimitWeek != nil},
+		{"token_limit_month", ov.TokenLimitMonth != nil},
 	} {
 		if f.set {
 			fields = append(fields, f.key)
@@ -326,7 +437,7 @@ func handleAdminTestAI(st *store.Store, svc *auth.Service, def config.ServerConf
 		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		reply, err := cl.Complete(ctx, "你是连通性测试助手。", "这是一次配置可用性测试，请只回复两个字母：OK")
+		res, err := cl.Complete(ctx, "你是连通性测试助手。", "这是一次配置可用性测试，请只回复两个字母：OK")
 		latency := time.Since(start).Milliseconds()
 		auditSummary := `{"ok":false}`
 		resp := map[string]any{"ok": false, "latencyMs": latency}
@@ -336,7 +447,8 @@ func handleAdminTestAI(st *store.Store, svc *auth.Service, def config.ServerConf
 			auditSummary = `{"ok":true}`
 			resp["ok"] = true
 			resp["model"] = cfg.Model
-			resp["sample"] = truncateRunes(reply, 80)
+			resp["sample"] = truncateRunes(res.Content, 80)
+			resp["usage"] = res.Usage
 		}
 		svc.Audit(adminOf(r), project, "settings.ai_test", scopeOf(project), auditSummary, clientIP(r), time.Now())
 		adminJSON(w, http.StatusOK, resp)

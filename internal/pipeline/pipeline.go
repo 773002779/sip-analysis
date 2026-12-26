@@ -243,6 +243,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 		}
 	}()
 
+	linkType := capture.SourceLinkType(src)
 	for {
 		// 取消检查点：live 读超时唤醒后在此收尾退出（replay 的 ctx 仅在
 		// Run 返回后取消，故回放语义不变）。
@@ -272,7 +273,7 @@ func RunWith(ctx context.Context, src gopacket.PacketDataSource, deps Deps) erro
 				// 证据环写失败不阻断分析路径
 			}
 		}
-		pkt := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.NoCopy)
+		pkt := capture.DecodePacket(data, linkType)
 		udpLayer := pkt.Layer(layers.LayerTypeUDP)
 		if udpLayer == nil {
 			metrics.IncPackets("other") // 非 UDP 载荷：既非信令也非媒体

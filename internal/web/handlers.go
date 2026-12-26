@@ -185,27 +185,50 @@ func handleCallDetail(st *store.Store, o Options) http.HandlerFunc {
 			}
 		}
 
-		writeJSON(w, map[string]any{
-			"call": c, "msgs": msgs, "legs": legs,
-			"streams": streams, "findings": findings,
-			"hops":        hopsOfParts(msgs, legs, streams),
-			"diagSummary": c.DiagSummary,
-			"group":       gd,
-			"analysis":    groupAnalysis(st, g, c),
-			"topology":    graph,
-			"sequence":    ladder,
-			"knowledge":   knowledge,
-			"coverage":    coverageView(st, o, project, env, hopsOfParts(msgs, legs, streams)),
-			"aiEnabled":   o.Analyze != nil && aiEnabledFor(o, project),
-			"ai":          aiView(st, c),
-		})
-	}
-}
+			// B2BUA 组详情返回全组合并观测（msgs 已按 Ts 升序、members 已按
+			// StartedAt 升序），保证点开任一条腿都能看到完整的端到端信令与媒体
+			// （发起方 ua-a/ua-b → B2BUA → 对端）；单通话时 gmsgs/glegs/gstreams
+			// 与单腿等价。call/findings/ai 保持当前点开通话的明细。
+			viewMsgs, viewLegs, viewStreams := gmsgs, glegs, gstreams
+			if len(viewMsgs) == 0 && len(msgs) > 0 {
+				viewMsgs = msgs
+			}
+			if len(viewLegs) == 0 && len(legs) > 0 {
+				viewLegs = legs
+			}
+			if len(viewStreams) == 0 && len(streams) > 0 {
+				viewStreams = streams
+			}
+			viewHops := hopsOfParts(viewMsgs, viewLegs, viewStreams)
+			webrtcEvents := []store.EventRow{}
+			if evs, err := st.ListEventsByCall(callID); err == nil {
+				for _, ev := range evs {
+					if ev.Kind == "webrtc_telemetry" {
+						webrtcEvents = append(webrtcEvents, ev)
+					}
+				}
+			}
 
-// coverageView 计算详情页的采集覆盖面：该租户拓扑组件全集 × 本租户已注册
-// agent × 本通话实际观测 hop。按通话租户取清单与 agent 表：其它租户的
-// agent 不计入本通话覆盖度。组件清单或 agent 注册表不可用时返回零值
-// （前端隐藏）。
+			writeJSON(w, map[string]any{
+				"call": c, "msgs": viewMsgs, "legs": viewLegs,
+				"streams": viewStreams, "findings": findings,
+				"hops":         viewHops,
+				"diagSummary":  c.DiagSummary,
+				"group":        gd,
+				"analysis":     groupAnalysis(st, g, c),
+				"topology":     graph,
+				"sequence":     ladder,
+				"knowledge":    knowledge,
+				"webrtcEvents": webrtcEvents,
+				"coverage":     coverageView(st, o, project, env, viewHops),
+				"aiEnabled":    o.Analyze != nil && (aiConfiguredFor(o, project) || aiEnabledFor(o, project)),
+				"ai":           aiView(st, o, project, c),
+			})
+		}
+	}
+
+// coverageView 计算详情页的采集覆盖面：该租户拓扑组件全集 × 本租户在线 Agent 绑定的
+// 组件名（含单 Agent 多组件托管）与同名旧 Agent × 本通话实际观测 hop。
 func coverageView(st *store.Store, o Options, project, env string, hops []string) topology.Coverage {
 	comps := o.Components
 	if o.Inventories != nil {
@@ -214,13 +237,20 @@ func coverageView(st *store.Store, o Options, project, env string, hops []string
 	if len(comps) == 0 {
 		return topology.Coverage{}
 	}
-	agents, err := st.ListAgentsByTenant(project, env)
-	if err != nil || len(agents) == 0 {
+	ids, err := st.CollectingComponentNames(project, env, comps, time.Now().UnixMilli())
+	if err != nil {
 		return topology.Coverage{}
 	}
-	ids := make([]string, 0, len(agents))
-	for _, a := range agents {
-		ids = append(ids, a.AgentID)
+	if len(ids) == 0 {
+		// 兜底兼容：无 agent_components 记录时退回旧口径（直接按 agents.agent_id 比对）。
+		agents, aerr := st.ListAgentsByTenant(project, env)
+		if aerr != nil || len(agents) == 0 {
+			return topology.Coverage{}
+		}
+		ids = make([]string, 0, len(agents))
+		for _, a := range agents {
+			ids = append(ids, a.AgentID)
+		}
 	}
 	return topology.BuildCoverage(comps, ids, hops)
 }
@@ -245,10 +275,10 @@ func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
 			http.Error(w, "查询通话失败", http.StatusInternalServerError)
 			return
 		}
-		if !aiEnabledFor(o, c.Project) {
-			http.Error(w, "该项目的 AI 诊断未启用", http.StatusConflict)
-			return
-		}
+			if !aiConfiguredFor(o, c.Project) {
+				http.Error(w, "该项目的 AI 诊断未启用", http.StatusConflict)
+				return
+			}
 		if o.AnalyzeLimiter != nil && !o.AnalyzeLimiter.Allow(clientIP(r), time.Now()) {
 			http.Error(w, "触发过于频繁，请稍后再试", http.StatusTooManyRequests)
 			return
@@ -266,14 +296,19 @@ func handleAnalyze(st *store.Store, o Options) http.HandlerFunc {
 			http.Error(w, "故障现象过长（≤2000 字符）", http.StatusBadRequest)
 			return
 		}
-		if err := o.Analyze(callID, symptom); err != nil {
-			if errors.Is(err, ai.ErrDisabled) {
-				http.Error(w, "该项目的 AI 诊断未启用", http.StatusConflict)
+			if err := o.Analyze(callID, symptom); err != nil {
+				switch {
+				case errors.Is(err, ai.ErrDisabled):
+					http.Error(w, "该项目的 AI 诊断未启用", http.StatusConflict)
+				case errors.Is(err, ai.ErrTokenLimitExceeded):
+					http.Error(w, err.Error(), http.StatusTooManyRequests)
+				case errors.Is(err, ai.ErrInProgress), errors.Is(err, ai.ErrAlreadyDiagnosed):
+					http.Error(w, err.Error(), http.StatusConflict)
+				default:
+					http.Error(w, "AI 分析入队失败: "+err.Error(), http.StatusInternalServerError)
+				}
 				return
 			}
-			http.Error(w, "AI 分析入队失败: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
 		w.WriteHeader(http.StatusAccepted)
 		writeJSON(w, map[string]any{"status": "queued", "callId": callID})
 	}
@@ -286,6 +321,13 @@ func aiEnabledFor(o Options, project string) bool {
 		return o.AIEnabledFor(project)
 	}
 	return o.AIEnabled
+}
+
+func aiConfiguredFor(o Options, project string) bool {
+	if o.AIConfiguredFor != nil {
+		return o.AIConfiguredFor(project)
+	}
+	return aiEnabledFor(o, project)
 }
 
 func findingRefs(rows []store.FindingRow) []topology.FindingRef {
@@ -367,12 +409,47 @@ func rank(sev string) int {
 	return 0
 }
 
-// aiView 把库里的 AI 结果转成前端可直接用的结构。error 状态带具体报错
-// （ai_jobs.error）：端点 401/TLS/超时等直接展示，用户不用再翻服务端日志。
-func aiView(st *store.Store, c store.CallRow) map[string]any {
-	v := map[string]any{"status": c.AIStatus}
-	if c.AIStatus == "error" {
-		v["error"] = st.AIJobError(c.CallID)
+// aiView 把库里的 AI 结果转成前端可直接用的结构：
+//  - 优先透出 ai_jobs 中活跃状态（queued/running），使前端入队后立即展示“诊断中”；
+//  - error 状态带具体报错（ai_jobs.error）；
+//  - 附带本通话最近一次诊断的 token 用量（usage）、上次现象（lastSymptom）以及项目配额（quota）。
+func aiView(st *store.Store, o Options, project string, c store.CallRow) map[string]any {
+	status := c.AIStatus
+	job, hasJob, _ := st.GetAIJob(c.CallID)
+	if hasJob && (job.Status == "queued" || job.Status == "running") {
+		status = job.Status
+	}
+	v := map[string]any{"status": status}
+	if status == "error" {
+		errMsg := ""
+		if hasJob && job.Error != "" {
+			errMsg = job.Error
+		} else {
+			errMsg = st.AIJobError(c.CallID)
+		}
+		if errMsg != "" {
+			v["error"] = errMsg
+		}
+	}
+	if hasJob && job.Symptom != "" {
+		v["lastSymptom"] = job.Symptom
+	}
+	if hasJob && (job.TotalTokens > 0 || job.PromptTokens > 0 || job.CompletionTokens > 0) {
+		v["usage"] = ai.Usage{
+			PromptTokens:     job.PromptTokens,
+			CompletionTokens: job.CompletionTokens,
+			TotalTokens:      job.TotalTokens,
+		}
+		v["model"] = job.Model
+	}
+	// 原始输出（M12）：截断续写各轮全文，详情页「查看原始输出」展示。
+	if hasJob && job.RawOutput != "" {
+		v["rawOutput"] = job.RawOutput
+	}
+	if o.AIQuotaFor != nil {
+		if q, err := o.AIQuotaFor(project); err == nil {
+			v["quota"] = q
+		}
 	}
 	if c.AIJSON != "" {
 		var raw any

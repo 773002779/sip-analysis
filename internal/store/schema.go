@@ -142,29 +142,86 @@ var migrateM8 = []string{
 	`ALTER TABLE rtp_hop_streams ADD COLUMN src TEXT NOT NULL DEFAULT ''`,
 }
 
-// schemaM9SQL 是组件自动登记（M9，幂等）：
-//   - agents.source 标记采集来源（agent gRPC / hep），迁移后旧行按 'agent' 处理；
-//   - component_candidates 是未登记 IP 的候选组件表：上报时把组件清单外的
-//     观测 IP 自动登记进来（含观测采集点与来源），管理台确认后并入
-//     env_configs 组件清单或忽略。
-const schemaM9SQL = `
-CREATE TABLE IF NOT EXISTS component_candidates (
-    project    TEXT NOT NULL,
-    env        TEXT NOT NULL,
-    ip         TEXT NOT NULL,
-    agent_id   TEXT NOT NULL DEFAULT '',
-    source     TEXT NOT NULL DEFAULT 'agent',
-    first_seen INTEGER,
-    last_seen  INTEGER,
-    status     TEXT NOT NULL DEFAULT 'pending',   -- pending | ignored
-    PRIMARY KEY(project, env, ip)
-);
-`
+// schemaM9SQL 是 M9 建表（幂等）：agents.source 标记采集来源（agent gRPC / hep），
+// 迁移后旧行按 'agent' 处理。
+// M12 起候选组件功能整体移除：component_candidates 不再创建；旧库遗留的该表
+// 由 migrateM12 统一 DROP（数据无下游消费，删除无副作用）。
+const schemaM9SQL = ``
 
 // migrateM9 是 agents 来源列加列（幂等）。agents 主键 (project,env,agent_id)
 // 由 M7 重建保证存在；用独立 var 便于测试逐条断言。
 var migrateM9 = []string{
 	`ALTER TABLE agents ADD COLUMN source TEXT NOT NULL DEFAULT 'agent'`,
+}
+
+// migrateM10 是 M10 列扩展（幂等）：
+//   - ai_jobs 记录单通话最近一次 AI 诊断的 token 用量与模型名；
+//   - agents 记录 agent 心跳上报的运行态（iface/bpf/status/status_detail/local_ips/detected_json/started_at/version）。
+//   （M12：component_candidates 相关加列随功能删除一并移除。）
+var migrateM10 = []string{
+	`ALTER TABLE ai_jobs ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE ai_jobs ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE ai_jobs ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE ai_jobs ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE agents ADD COLUMN iface TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE agents ADD COLUMN bpf TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE agents ADD COLUMN status TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE agents ADD COLUMN status_detail TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE agents ADD COLUMN local_ips TEXT NOT NULL DEFAULT '[]'`,
+	`ALTER TABLE agents ADD COLUMN detected_json TEXT NOT NULL DEFAULT '[]'`,
+	`ALTER TABLE agents ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE agents ADD COLUMN version TEXT NOT NULL DEFAULT ''`,
+}
+
+// schemaM10SQL 是 M10 新表（幂等）：
+//   - ai_token_usage：每次真实大模型调用的 token 流水（支撑按天/按周/按月用量汇总与上限阻断）；
+//   - agent_overrides：控制台修改的 agent 项目/环境归属（优先级高于 agent 本地 YAML，下发热生效）。
+const schemaM10SQL = `
+CREATE TABLE IF NOT EXISTS ai_token_usage (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    project           TEXT NOT NULL,
+    call_id           TEXT NOT NULL,
+    model             TEXT NOT NULL DEFAULT '',
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens      INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_token_usage_proj_ts ON ai_token_usage(project, created_at);
+CREATE TABLE IF NOT EXISTS agent_overrides (
+    agent_id   TEXT PRIMARY KEY,
+    project    TEXT NOT NULL,
+    env        TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+`
+
+// schemaM12SQL 是 M12 新表与加列（幂等）：
+//   - envs：环境登记表。采集侧强制「先建项目/环境再上报」：gRPC/HEP/WebRTC
+//     上报的 (project, env) 未在此登记时一律拒绝，杜绝无主数据自动成租户。
+//   - agents.capture_disabled：控制台停止某 Agent 采集的标记，经心跳下发，
+//     Agent 收到后丢弃抓到的信令与媒体包（真停止，不是仅解绑）。
+const schemaM12SQL = `
+CREATE TABLE IF NOT EXISTS envs (
+    project      TEXT NOT NULL,
+    env          TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER,
+    PRIMARY KEY(project, env)
+);
+`
+
+// migrateM12 是 M12 加列与清理（幂等）：
+//   - agents.capture_disabled：控制台停止某 Agent 采集的标记（心跳下发，Agent 丢包）；
+//   - ai_jobs.raw_output：AI 原始输出（含截断续写各轮）的持久化，详情页「查看
+//     原始输出」直接读库展示；同时落 <data>/ai_output 文件供线下排查；
+//   - DROP 旧库遗留的 component_candidates：候选组件功能 M12 整体移除。
+var migrateM12 = []string{
+	`ALTER TABLE agents ADD COLUMN capture_disabled INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE ai_jobs ADD COLUMN raw_output TEXT NOT NULL DEFAULT ''`,
+	`DROP TABLE IF EXISTS component_candidates`,
 }
 
 const schemaM4SQL = `
@@ -324,7 +381,29 @@ CREATE TABLE IF NOT EXISTS skill_versions (
 );
 `
 
-// GlobalProject 是全局作用域在「项目维度」的保留名：知识库与自定义规则的
+// GlobalProject 是全局作用域在「项目维度」的保留名：规则知识库与自定义规则的
 // 全局默认条目落在这个 project 下，诊断时项目查不到再回落这里。
 // 项目创建校验禁止用户占用该名（ValidateTenantName 之外的第二道防线）。
 const GlobalProject = "__global__"
+
+// schemaM11SQL 是 M11 新增索引与表（在 migrateM11 加列/重建后执行，幂等）：
+//   - idx_kb_proj_builtin：每作用域对同一内置规则至多一条覆盖记录；
+//   - agent_components：物理采集 Agent 与逻辑组件的多对多绑定关系（单主机单 Agent 多组件采集）。
+const schemaM11SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_proj_builtin
+    ON kb_entries(project, builtin_id) WHERE builtin_id <> '';
+CREATE TABLE IF NOT EXISTS agent_components (
+    project        TEXT NOT NULL,
+    env            TEXT NOT NULL,
+    agent_id       TEXT NOT NULL,
+    component_name TEXT NOT NULL,
+    role           TEXT NOT NULL DEFAULT '',
+    ips            TEXT NOT NULL DEFAULT '[]',
+    sip_ports      TEXT NOT NULL DEFAULT '[]',
+    rtp_ports      TEXT NOT NULL DEFAULT '[]',
+    source         TEXT NOT NULL DEFAULT 'console',
+    updated_at     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project, env, agent_id, component_name)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_comp_name ON agent_components(project, env, component_name);
+`

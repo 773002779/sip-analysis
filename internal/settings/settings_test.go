@@ -70,7 +70,8 @@ func TestEffectiveAISource(t *testing.T) {
 	def := config.AIConfig{Enabled: boolPtr(true), BaseURL: "http://yaml/v1", Model: "yaml-model",
 		TimeoutMs: 20000, MaxTokens: 1200, Temperature: 0.2, Trigger: "always"}
 	want := map[string]string{"enabled": "yaml", "baseUrl": "yaml", "apiFormat": "yaml", "model": "yaml", "timeoutMs": "yaml",
-		"maxTokens": "yaml", "temperature": "yaml", "trigger": "yaml"}
+		"maxTokens": "yaml", "temperature": "yaml", "trigger": "yaml",
+		"tokenLimitDay": "yaml", "tokenLimitWeek": "yaml", "tokenLimitMonth": "yaml"}
 	check := func(project string, want map[string]string) {
 		t.Helper()
 		ai, err := EffectiveAI(st, project, def, noopDecrypt)
@@ -87,10 +88,12 @@ func TestEffectiveAISource(t *testing.T) {
 		}
 	}
 	check("demo", want)
-	if err := SaveAIOverride(st, ScopeGlobal(), AIOverride{BaseURL: strPtr("http://global/v1")}, "admin", 1); err != nil {
+	d10000 := int64(10000)
+	if err := SaveAIOverride(st, ScopeGlobal(), AIOverride{BaseURL: strPtr("http://global/v1"), TokenLimitDay: &d10000}, "admin", 1); err != nil {
 		t.Fatal(err)
 	}
 	want["baseUrl"] = SourceGlobal
+	want["tokenLimitDay"] = SourceGlobal
 	check("demo", want)
 	if err := SaveAIOverride(st, ScopeProject("demo"), AIOverride{Model: strPtr("proj-model"),
 		Trigger: strPtr("manual"), Temperature: fpPtr(0)}, "pm", 2); err != nil {

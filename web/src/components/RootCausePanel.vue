@@ -1,32 +1,63 @@
 <script setup>
 // RootCausePanel：根因面板——确定性规则分析（analysis）、AI 深度诊断
-// （ai）、知识库命中（knowledge）三部分。公开页只读展示 + AI 深度诊断按钮
-// （匿名可用）；人工确认/修正根因走管理台「通话反馈」，不再在公开页收集。
-// 展示口径：规则结论只陈述观测确证的定位（现象 + 故障段），根因证据不足时
-// 明确写「待 AI/人工确认」，不为凑诊断率下断言。
-import { computed, ref } from 'vue'
+// （ai）、知识库命中（knowledge）三部分。
+// M10 增强：
+//  - 展示单次 AI 诊断 Token 消耗与项目按天/按周/按月配额状态；
+//  - 达上限时明确告警并禁用触发按钮；
+//  - 诊断排队/分析中禁止重复触发；
+//  - 已成功诊断的通话未提供新故障现象前禁止再次诊断（必须输入非空且与上次不同的新现象）。
+import { computed, ref, watch } from 'vue'
+import { canTriggerDiagnose, fmtTokens } from '../adminModel'
 
 const props = defineProps({
   analysis: { type: Object, default: null },
   ai: { type: Object, default: null },
   aiEnabled: { type: Boolean, default: false },
   knowledge: { type: Array, default: () => [] },
+  analyzeErr: { type: String, default: '' },
+  submitting: { type: Boolean, default: false },
 })
 const emit = defineEmits(['analyze'])
 
-const busy = ref(false)
-const symptom = ref('') // AI 深度诊断附带的现象（症状驱动再诊断，可选）
+const symptom = ref('')
+const showRediagnose = ref(false)
+const showRaw = ref(false)
 
 const primary = computed(() => props.analysis?.primary || null)
 const aiResult = computed(() => props.ai?.result || null)
 const aiStatus = computed(() => props.ai?.status || '')
 const aiError = computed(() => (props.ai?.error || '').trim())
+const aiUsage = computed(() => props.ai?.usage || null)
+const aiQuota = computed(() => props.ai?.quota || null)
+const rawOutput = computed(() => (props.ai?.rawOutput || '').trim())
+const isBusy = computed(() => aiStatus.value === 'queued' || aiStatus.value === 'running' || props.submitting)
+const alreadyDone = computed(() => aiStatus.value === 'done' || !!aiResult.value)
+const gate = computed(() => canTriggerDiagnose(props.ai, props.aiEnabled, symptom.value))
+const hasAnyLimit = computed(() => !!(
+  aiQuota.value && (aiQuota.value.limitDay > 0 || aiQuota.value.limitWeek > 0 || aiQuota.value.limitMonth > 0)
+))
+
+// 切换通话时重置输入与展开态
+watch(() => props.ai?.lastSymptom, () => {
+  symptom.value = ''
+  showRediagnose.value = false
+})
+
+function statusLabel(st) {
+  switch (st) {
+    case 'queued': return '排队中'
+    case 'running': return '诊断中'
+    case 'done': return '已完成'
+    case 'error': return '失败'
+    default: return st
+  }
+}
 
 function analyze() {
-  busy.value = true
+  if (!gate.value.allowed || isBusy.value) return
   emit('analyze', symptom.value.trim())
-  // 父组件入队后自行刷新数据；按钮只做防抖，短超时后恢复可点（可再次触发）。
-  setTimeout(() => { busy.value = false }, 3000)
+  symptom.value = ''
+  showRediagnose.value = false
 }
 </script>
 
@@ -75,18 +106,83 @@ function analyze() {
         <li v-for="(s, i) in aiResult.next_steps" :key="i">{{ s }}</li>
       </ul>
     </section>
+
+    <!-- 诊断中实时状态（排队/分析中禁止重复提交） -->
+    <p v-if="isBusy" class="ai-busy">
+      ⏳ {{ aiStatus === 'running' ? 'AI 正在深度分析中，请等待当前结果完成（期间不允许再次诊断）…' : 'AI 诊断已入队排队中，请等待当前结果完成（期间不允许再次诊断）…' }}
+    </p>
+
+    <!-- 失败报错透传 -->
     <p v-else-if="aiStatus === 'error' && aiError" class="ai-err">
       AI 诊断失败：{{ aiError }}
-      <span class="ai-err-hint">——请检查管理台「项目参数」的接口地址/接口格式/模型/Key 是否与端点匹配</span>
+      <span class="ai-err-hint">——请检查管理台「项目参数」的接口地址/接口格式/模型/Key 或 Token 上限设置</span>
     </p>
-    <p v-else-if="aiStatus" class="empty">AI 状态：{{ aiStatus }}</p>
+    <p v-else-if="aiStatus && !aiResult" class="empty">AI 状态：{{ statusLabel(aiStatus) }}</p>
 
-    <!-- AI 深度诊断触发（匿名可用） -->
-    <section v-if="aiEnabled && !aiResult" class="diag">
-      <textarea v-model="symptom" rows="1" placeholder="用户报告的故障现象（可选），随 AI 诊断一并提交"></textarea>
-      <div class="row">
-        <button class="btn btn-primary" :disabled="busy" @click="analyze">AI 深度诊断</button>
-      </div>
+    <!-- 原始输出（M12）：截断/续写各轮全文，排查「输出在哪断的」 -->
+    <div v-if="rawOutput" class="raw-out">
+      <button class="btn btn-ghost btn-sm" type="button" @click="showRaw = !showRaw">
+        {{ showRaw ? '收起原始输出' : '查看原始输出' }}
+      </button>
+      <pre v-if="showRaw" class="raw-pre">{{ rawOutput }}</pre>
+    </div>
+
+    <!-- 单次诊断 Token 消耗 + 项目配额摘要 -->
+    <div v-if="(aiUsage && aiUsage.totalTokens > 0) || (aiQuota && (hasAnyLimit || aiQuota.exceeded))" class="ai-usage-bar">
+      <span v-if="aiUsage && aiUsage.totalTokens > 0">
+        本次 AI 用量：输入 <b>{{ fmtTokens(aiUsage.promptTokens) }}</b> · 输出 <b>{{ fmtTokens(aiUsage.completionTokens) }}</b> · 合计 <b>{{ fmtTokens(aiUsage.totalTokens) }}</b> tokens
+        <span v-if="ai?.model" class="meta">（{{ ai.model }}）</span>
+      </span>
+      <span v-if="aiQuota && hasAnyLimit" class="quota-inline">
+        <template v-if="aiQuota.limitDay > 0">今日 {{ fmtTokens(aiQuota.day?.totalTokens) }}/{{ fmtTokens(aiQuota.limitDay) }}</template>
+        <template v-if="aiQuota.limitWeek > 0"> · 本周 {{ fmtTokens(aiQuota.week?.totalTokens) }}/{{ fmtTokens(aiQuota.limitWeek) }}</template>
+        <template v-if="aiQuota.limitMonth > 0"> · 本月 {{ fmtTokens(aiQuota.month?.totalTokens) }}/{{ fmtTokens(aiQuota.limitMonth) }}</template>
+      </span>
+    </div>
+
+    <!-- Token 上限超限阻断提示 -->
+    <p v-if="aiQuota && aiQuota.exceeded" class="ai-err">
+      🚫 {{ aiQuota.message || '该项目 AI Token 用量已达上限，已禁止继续使用' }}
+    </p>
+
+    <!-- 后端拦截/失败即时提示 -->
+    <p v-if="analyzeErr" class="ai-err">⚠ {{ analyzeErr }}</p>
+
+    <!-- 未配置 AI：直接提示去管理台配置（M12），不再静默隐藏 -->
+    <p v-if="!aiEnabled && !isBusy && aiStatus !== 'error'" class="ai-not-configured">
+      AI 诊断未配置——请先在管理台「项目参数 → AI 配置」填写接口地址、模型与 Key 并启用后再使用。
+    </p>
+
+    <!-- AI 深度诊断触发区 -->
+    <section v-if="aiEnabled" class="diag">
+      <template v-if="!alreadyDone">
+        <textarea v-model="symptom" rows="2" :disabled="isBusy || gate.mode === 'quota'"
+          placeholder="用户报告的故障现象（可选），随 AI 诊断一并提交"></textarea>
+        <div class="row">
+          <button class="btn btn-primary" :disabled="isBusy || !gate.allowed" @click="analyze">
+            {{ isBusy ? 'AI 诊断中…' : 'AI 深度诊断' }}
+          </button>
+          <span v-if="!gate.allowed && gate.mode !== 'busy'" class="meta">{{ gate.reason }}</span>
+        </div>
+      </template>
+      <template v-else>
+        <div class="rediag-head">
+          <span class="meta">该通话已完成 AI 诊断{{ ai?.lastSymptom ? `（上次现象：${ai.lastSymptom}）` : '' }}，未提供新信息前不允许再次诊断。</span>
+          <button v-if="!aiQuota?.exceeded && !isBusy" class="btn btn-ghost btn-sm" @click="showRediagnose = !showRediagnose">
+            {{ showRediagnose ? '收起' : '补充新信息重新诊断' }}
+          </button>
+        </div>
+        <div v-if="showRediagnose && !aiQuota?.exceeded" class="rediag-box">
+          <textarea v-model="symptom" rows="2" :disabled="isBusy"
+            placeholder="请输入新的故障现象或补充信息（必填，且不能与上次现象相同）"></textarea>
+          <div class="row">
+            <button class="btn btn-primary btn-sm" :disabled="isBusy || !gate.allowed" @click="analyze">
+              提交新现象重新诊断
+            </button>
+            <span v-if="!gate.allowed" class="meta">{{ gate.reason }}</span>
+          </div>
+        </div>
+      </template>
     </section>
   </div>
 </template>
@@ -101,12 +197,21 @@ h4 { margin: 6px 0; color: var(--text-2); font-size: 13px; }
 .chain, .steps { margin: 4px 0 4px 20px; padding: 0; font-size: 13px; color: var(--text-2); }
 .steps li { color: var(--ok); }
 .empty { color: var(--text-3); }
-.ai-err { color: var(--danger); font-size: 13px; }
+.ai-busy { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+.ai-err { color: var(--danger); font-size: 13px; margin: 6px 0; }
+.ai-not-configured { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+.raw-out { margin: 6px 0 10px; }
+.raw-pre { background: #0f172a; color: #e2e8f0; border-radius: 6px; padding: 10px 12px; font-size: 11.5px; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; }
 .ai-err-hint { color: var(--text-3); font-size: 12px; }
+.ai-usage-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12px; color: var(--text-2); margin: 6px 0 10px; }
+.quota-inline { color: var(--text-3); }
 .kb { background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 6px; padding: 8px 12px; }
 .kb-item { margin-bottom: 6px; }
 .meta { color: var(--text-3); font-size: 12px; margin-left: 8px; }
 .notes { color: var(--text-2); font-size: 12px; margin: 2px 0 0; }
 .diag textarea { width: 100%; box-sizing: border-box; margin: 4px 0; resize: vertical; }
-.diag .row { display: flex; gap: 12px; align-items: center; }
+.diag .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.rediag-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.rediag-head .meta { margin-left: 0; }
+.rediag-box { margin-top: 8px; }
 </style>

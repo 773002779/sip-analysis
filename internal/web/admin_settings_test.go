@@ -450,7 +450,8 @@ func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 	srv, _, _, pw := newAdminTestEnv(t, settingsConfig())
 	super := superLogin(t, srv, pw)
 	allYAML := map[string]string{"enabled": "yaml", "baseUrl": "yaml", "apiFormat": "yaml", "model": "yaml", "timeoutMs": "yaml",
-		"maxTokens": "yaml", "temperature": "yaml", "trigger": "yaml"}
+		"maxTokens": "yaml", "temperature": "yaml", "trigger": "yaml",
+		"tokenLimitDay": "yaml", "tokenLimitWeek": "yaml", "tokenLimitMonth": "yaml"}
 	check := func(project string, wantAI map[string]any, wantSrc map[string]string) {
 		t.Helper()
 		got := getSettings(t, srv, super, "/api/admin/settings?project="+project)
@@ -478,7 +479,8 @@ func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 	}
 	// 初始：全部取 YAML 默认值。
 	check("demo", map[string]any{"enabled": false, "baseUrl": "http://yaml/v1", "apiFormat": "openai", "model": "yaml-model",
-		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered"}, allYAML)
+		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered",
+		"tokenLimitDay": float64(0), "tokenLimitWeek": float64(0), "tokenLimitMonth": float64(0)}, allYAML)
 	// 全局覆盖：只改显式给出的字段。
 	if resp, out := doJSON(t, srv, "PUT", "/api/admin/settings/ai", super,
 		map[string]any{"ai": map[string]any{"enabled": true, "base_url": "http://global/v1"}}, true); resp.StatusCode != 200 {
@@ -490,20 +492,24 @@ func TestAdminSettingsAIGlobalAndProject(t *testing.T) {
 	}
 	src["enabled"], src["baseUrl"] = "global", "global"
 	check("demo", map[string]any{"enabled": true, "baseUrl": "http://global/v1", "apiFormat": "openai", "model": "yaml-model",
-		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered"}, src)
+		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered",
+		"tokenLimitDay": float64(0), "tokenLimitWeek": float64(0), "tokenLimitMonth": float64(0)}, src)
 	// 项目覆盖：显式字段取项目值（含显式零值），其余继承全局。
 	if resp, out := doJSON(t, srv, "PUT", "/api/admin/settings/ai", super,
 		map[string]any{"project": "demo", "ai": map[string]any{"model": "proj-model", "timeout_ms": 30000,
-			"max_tokens": 800, "temperature": 0, "trigger": "manual"}}, true); resp.StatusCode != 200 {
+			"max_tokens": 800, "temperature": 0, "trigger": "manual", "token_limit_day": 5000}}, true); resp.StatusCode != 200 {
 		t.Fatalf("保存项目 AI 配置失败: %d %v", resp.StatusCode, out)
 	}
 	want := map[string]any{"enabled": true, "baseUrl": "http://global/v1", "apiFormat": "openai", "model": "proj-model",
-		"timeoutMs": float64(30000), "maxTokens": float64(800), "temperature": float64(0), "trigger": "manual"}
-	src["model"], src["timeoutMs"], src["maxTokens"], src["temperature"], src["trigger"] = "project", "project", "project", "project", "project"
+		"timeoutMs": float64(30000), "maxTokens": float64(800), "temperature": float64(0), "trigger": "manual",
+		"tokenLimitDay": float64(5000), "tokenLimitWeek": float64(0), "tokenLimitMonth": float64(0)}
+	src["model"], src["timeoutMs"], src["maxTokens"], src["temperature"], src["trigger"], src["tokenLimitDay"] =
+		"project", "project", "project", "project", "project", "project"
 	check("demo", want, src)
 	// 其它项目只继承全局。
 	otherAI := map[string]any{"enabled": true, "baseUrl": "http://global/v1", "apiFormat": "openai", "model": "yaml-model",
-		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered"}
+		"timeoutMs": float64(20000), "maxTokens": float64(1200), "temperature": float64(0), "trigger": "uncovered",
+		"tokenLimitDay": float64(0), "tokenLimitWeek": float64(0), "tokenLimitMonth": float64(0)}
 	otherSrc := map[string]string{}
 	for k, v := range allYAML {
 		otherSrc[k] = v

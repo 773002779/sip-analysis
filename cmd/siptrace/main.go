@@ -173,7 +173,15 @@ func openSource(cfg config.AgentConfig) (gopacket.PacketDataSource, func() error
 		}
 		return h, f.Close, nil
 	}
-	return capture.Open(cfg.Iface, cfg.BPF)
+	iface := cfg.Iface
+	if iface == "" || strings.EqualFold(iface, "auto") {
+		resolved, err := capture.AutoDetectIface()
+		if err != nil {
+			return nil, nil, err
+		}
+		iface = resolved
+	}
+	return capture.Open(iface, cfg.BPF)
 }
 
 // runAgent 采集侧：抓包/回放 → agent.Run（解析 + 有界队列 + gRPC 上报）。
@@ -197,7 +205,7 @@ func runAgent(cfg config.AgentConfig) error {
 		return err
 	}
 	defer closeSrc()
-	ring, err := pcapring.New(cfg.RingDir, cfg.RingBytes)
+	ring, err := pcapring.NewWithLinkType(cfg.RingDir, cfg.RingBytes, capture.SourceLinkType(src))
 	if err != nil {
 		return err
 	}
@@ -261,6 +269,11 @@ func runServer(cfg config.ServerConfig) error {
 		return err
 	}
 	defer st.Close()
+	if n, err := st.ResetStaleRunningAIJobs(time.Now().UnixMilli()); err != nil {
+		log.Printf("清理遗留 AI 任务失败: %v", err)
+	} else if n > 0 {
+		log.Printf("服务重启：已将 %d 个遗留 AI 诊断任务重置为 error", n)
+	}
 	adminSvc, _, _, err := setupAdmin(st, cfg.Admin)
 	if err != nil {
 		return err
@@ -311,16 +324,27 @@ func runServer(cfg config.ServerConfig) error {
 
 	var httpSrv *http.Server
 	if cfg.WebEnabled() {
-		opts := web.Options{
-			Components:     cfg.Topology.Components,
-			Inventories:    rt.InventoryProvider(),
-			Admin:          adminSvc,
-			AIEnabled:      cfg.AIEnabled(),
-			AIEnabledFor:   aiq.EnabledFor,
-			Skills:         skills,
-			Analyze:        aiq.Enqueue,
-			AnalyzeLimiter: web.NewAnalyzeLimiter(),
-			ServerConfig:   cfg,
+			opts := web.Options{
+				Components:      cfg.Topology.Components,
+				Inventories:     rt.InventoryProvider(),
+				Admin:           adminSvc,
+				AIEnabled:       cfg.AIEnabled(),
+				AIEnabledFor:    aiq.EnabledFor,
+				AIConfiguredFor: aiq.ConfiguredFor,
+				AIQuotaFor: func(project string) (web.AIQuota, error) {
+					qi, err := aiq.QuotaFor(project)
+					return web.AIQuota{
+						Exceeded: qi.Exceeded, ExceededPeriod: qi.ExceededPeriod, Message: qi.Message,
+						Day: qi.Day, Week: qi.Week, Month: qi.Month, Total: qi.Total,
+						LimitDay: qi.LimitDay, LimitWeek: qi.LimitWeek, LimitMonth: qi.LimitMonth,
+					}, err
+				},
+				Skills:         skills,
+				Analyze:        aiq.Enqueue,
+				AnalyzeLimiter: web.NewAnalyzeLimiter(),
+				IngestWebRTC:   rt.IngestWebRTC,
+				WebRTCLimiter:  web.NewAnalyzeLimiter(),
+				ServerConfig:   cfg,
 			RetentionChanged: func() {
 				select {
 				case retentionNotify <- struct{}{}:
@@ -444,7 +468,7 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 		return err
 	}
 	defer closeSrc()
-	ring, err := pcapring.New(cfg.RingDir, cfg.RingBytes)
+	ring, err := pcapring.NewWithLinkType(cfg.RingDir, cfg.RingBytes, capture.SourceLinkType(src))
 	if err != nil {
 		return err
 	}
@@ -462,6 +486,11 @@ func runStandalone(cfg config.AgentConfig, scfg config.ServerConfig) error {
 		return err
 	}
 	defer st.Close()
+	// standalone（单机）没有跨进程的登记流程：把本机配置的租户自动登记为
+	// 该库的合法环境，否则 M12 采集准入会把本机自己的上报全部拒绝。
+	if err := st.EnsureProjectEnv(cfg.Project, cfg.Env, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("登记 standalone 租户失败: %w", err)
+	}
 	adminSvc, _, _, err := setupAdmin(st, scfg.Admin)
 	if err != nil {
 		return err
@@ -662,7 +691,16 @@ func runMockAI(addr string) error {
 		log.Printf("mockai: 收到请求 model=%s messages=%d（prompt 不落盘）", req.Model, len(req.Messages))
 		content := `{"root_cause":"（mock 推测）规则未覆盖的异常：观测存在网络侧媒体异常但无高置信结论定位到具体链路段，推测为 NAT/防火墙 UDP 会话处理导致入向媒体受损","segment":"","component":"","confidence":0.55,"problem":true,"chain":["症状：内置规则未能准确定位的问题观测","机理：（mock 推理）UDP 会话在中间设备上被改写或限速","影响：可能出现单通、断续或无声"],"evidence":["mock 服务固定输出，仅用于链路验证"],"next_steps":["核对中间设备的 UDP 会话表","在两端 agent 侧对照抓包确认入向 RTP","将人工确认后的根因反馈进知识库"]}`
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q}}]}`, content)
+		promptTok := 420
+		for _, m := range req.Messages {
+			promptTok += len(m.Content) / 4
+		}
+		compTok := len(content) / 4
+		if compTok < 60 {
+			compTok = 60
+		}
+		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":%q}}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`,
+			content, promptTok, compTok, promptTok+compTok)
 	})
 	fmt.Printf("mock OpenAI 服务运行中：http://127.0.0.1%s/v1/chat/completions（Ctrl+C 退出）\n", addr)
 	return http.ListenAndServe(addr, mux)

@@ -11,10 +11,9 @@ import AuditTab from './AuditTab.vue'
 import ChangePassword from './ChangePassword.vue'
 import EnvTab from './EnvTab.vue'
 import FeedbackTab from './FeedbackTab.vue'
-import KBTab from './KBTab.vue'
 import Login from './Login.vue'
 import OverviewTab from './OverviewTab.vue'
-import RulesTab from './RulesTab.vue'
+import RuleKBTab from './RuleKBTab.vue'
 import SettingsTab from './SettingsTab.vue'
 import SkillTab from './SkillTab.vue'
 
@@ -24,8 +23,7 @@ const TAB_COMPONENTS = {
   env: EnvTab,
   admins: AdminsTab,
   feedback: FeedbackTab,
-  kb: KBTab,
-  rules: RulesTab,
+  rulekb: RuleKBTab,
   skill: SkillTab,
   audit: AuditTab,
 }

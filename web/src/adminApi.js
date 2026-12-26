@@ -78,12 +78,13 @@ export const adminApi = {
   createProject: (name, displayName) => request('POST', '/api/admin/projects', { name, displayName }),
   updateProject: (name, patch) => request('PUT', `/api/admin/projects/${enc(name)}`, patch),
 
-  // project 为空串表示全局（仅超级管理员）。
+  // project 为空串表示全局（仅超级管理员）；读取全局传 '__global__'。
   settings: (project) => request('GET', '/api/admin/settings' + qs({ project })),
   putRetention: (project, days) => request('PUT', '/api/admin/settings/retention', { project, days }),
-  putAI: (project, ai) => request('PUT', '/api/admin/settings/ai', { project, ai }),
+  putAI: (project, ai, apiKey) => request('PUT', '/api/admin/settings/ai', { project, ai, apiKey }),
   // 测试 AI 配置可用性：cfg 是表单当前值（baseUrl/apiFormat/model/apiKey/maxTokens）。
   testAI: (project, cfg) => request('POST', '/api/admin/settings/ai-test', { project, ...cfg }),
+  resetAIUsage: (project) => request('POST', '/api/admin/settings/ai-usage/reset', { project }),
   putAIKey: (project, apiKey) => request('PUT', '/api/admin/settings/ai-key', { project, apiKey }),
   clearAIKey: (project) => request('DELETE', '/api/admin/settings/ai-key' + qs({ project })),
 
@@ -91,15 +92,24 @@ export const adminApi = {
   putEnvComponents: (project, env, components) => request('PUT', envBase(project, env), { components }),
   deleteEnvComponents: (project, env) => request('DELETE', envBase(project, env)),
 
-  // 组件自动登记（M9）：采集点列表（含 agent/HEP 来源）与候选组件。
+  // 环境登记（M12）：采集准入「先建项目/环境再上报」；采集点运行态与停采管理。
+  envs: (project) => request('GET', '/api/admin/envs' + qs({ project })),
+  createEnv: (project, env, displayName) =>
+    request('POST', '/api/admin/envs', { project, env, displayName }),
+  setEnvEnabled: (project, env, enabled) =>
+    request('PUT', `/api/admin/envs/${enc(project)}/${enc(env)}/enabled`, { project, env, enabled }),
+
+  // 组件自动登记与采集点管理（M9/M10/M11/M12）：采集点运行态、全平台列表、改归属、
+  // Agent↔组件绑定与停止/恢复采集。
+  allAgents: () => request('GET', '/api/admin/agents'),
+  reassignAgent: (agentId, project, env) =>
+    request('PUT', `/api/admin/agents/${enc(agentId)}/tenant`, { project, env }),
   envAgents: (project, env) =>
     request('GET', `/api/admin/envs/${enc(project)}/${enc(env)}/agents`),
-  candidates: (project, env, status) =>
-    request('GET', `/api/admin/envs/${enc(project)}/${enc(env)}/candidates` + qs({ status })),
-  confirmCandidate: (project, env, ip, name, role) =>
-    request('POST', `/api/admin/envs/${enc(project)}/${enc(env)}/candidates/confirm`, { ip, name, role }),
-  ignoreCandidate: (project, env, ip) =>
-    request('POST', `/api/admin/envs/${enc(project)}/${enc(env)}/candidates/ignore` + qs({ ip }), {}),
+  putAgentComponents: (project, env, agentId, components) =>
+    request('PUT', `/api/admin/envs/${enc(project)}/${enc(env)}/agents/${enc(agentId)}/components`, { components }),
+  setAgentCapture: (project, env, agentId, stop) =>
+    request('POST', `/api/admin/envs/${enc(project)}/${enc(env)}/agents/${enc(agentId)}/${stop ? 'capture-stop' : 'capture-resume'}`, {}),
 
   admins: () => request('GET', '/api/admin/admins'),
   createAdmin: (username, project, password) =>
@@ -113,6 +123,18 @@ export const adminApi = {
   calls: (params) => request('GET', '/api/admin/calls' + qs(params)),
   callDetail: (id) => request('GET', `/api/calls/${enc(id)}`),
   feedback: (callId, payload) => request('POST', `/api/admin/calls/${enc(callId)}/feedback`, payload),
+
+  // M11 统一「诊断规则知识库」接口（全局默认继承 + 项目覆盖/启停/恢复继承/单独新增）
+  ruleKB: (project, params = {}) =>
+    request('GET', '/api/admin/rule-kb' + qs({ project, ...params })),
+  createRuleKB: (project, entry) =>
+    request('POST', '/api/admin/rule-kb' + qs({ project }), entry),
+  updateRuleKB: (project, id, entry) =>
+    request('PUT', `/api/admin/rule-kb/${id}` + qs({ project }), entry),
+  deleteRuleKB: (project, id) =>
+    request('DELETE', `/api/admin/rule-kb/${id}` + qs({ project })),
+  overrideRuleKB: (project, entry) =>
+    request('POST', '/api/admin/rule-kb/override' + qs({ project }), entry),
 
   kb: (project, q) => request('GET', '/api/admin/kb' + qs({ project, q })),
   createKB: (project, entry) => request('POST', '/api/admin/kb' + qs({ project }), entry),

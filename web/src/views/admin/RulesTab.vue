@@ -1,104 +1,75 @@
 <script setup>
-// RulesTab：自定义规则管理（M9 全局两层）——作用域（全局默认 / 项目）切换；
-// 全局条目只读（可「复制为项目自定义」预填新建表单，超管可「发布到项目」）；
-// 项目条目全功能 CRUD。诊断回落：项目启用规则 + 全局默认中未被同触发键
-// 遮蔽的规则；同键项目规则覆盖全局。
+// RulesTab：诊断规则（M10）——纯自然语言展示全部内置诊断规则（21 条）与历史已沉淀
+// 自定义规则；彻底移除新增/编辑规则功能（仅保留已有历史自定义规则的启停与删除维护）。
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
-import { fmtTime, rulePayload, ruleToForm, validateRuleForm } from '../../adminModel'
 
 const props = defineProps({
   me: { type: Object, required: true },
 })
 
 const isSuper = computed(() => props.me.role === 'super')
-const GLOBAL = '__global__' // 全局默认作用域（与服务端 store.GlobalProject 一致）
-const project = ref(isSuper.value ? '' : (props.me.project || ''))
+const project = ref(isSuper.value ? 'default' : (props.me.project || ''))
 const projectOptions = ref([])
 
-const rules = ref([])
+const builtinRules = ref([])
+const customRules = ref([])
 const loading = ref(false)
 const error = ref('')
-const msg = ref('')
 
-const isGlobal = computed(() => project.value === GLOBAL)
+// 筛选条件：按分类与关键字快速定位规则
+const category = ref('全部')
+const keyword = ref('')
 
-const editing = ref(null)   // null=关闭；{id: string|null}
-const form = ref(ruleToForm(null))
-const formErrs = ref({})
-const saving = ref(false)
+const categories = computed(() => {
+  const set = new Set(['全部'])
+  for (const r of builtinRules.value) {
+    if (r.category) set.add(r.category)
+  }
+  return [...set]
+})
+
+const filteredBuiltin = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  return builtinRules.value.filter((r) => {
+    if (category.value !== '全部' && r.category !== category.value) return false
+    if (!kw) return true
+    return [r.id, r.name, r.category, r.condition, r.explanation, r.advice]
+      .some((v) => String(v || '').toLowerCase().includes(kw))
+  })
+})
+
+function sevClass(sev) {
+  if (sev === '严重') return 'pill-problem'
+  if (sev === '重要') return 'pill-warn'
+  return 'pill-info'
+}
 
 async function loadProjects() {
   if (!isSuper.value) return
   try {
     const out = await adminApi.projects()
     projectOptions.value = Array.isArray(out.projects) ? out.projects : []
-    if (!project.value && projectOptions.value.length) project.value = projectOptions.value[0].name
+    if (projectOptions.value.length && !projectOptions.value.some((p) => p.name === project.value)) {
+      project.value = projectOptions.value[0].name
+    }
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : `加载项目失败：${e.message}`
   }
 }
 
 async function load() {
-  if (!project.value) {
-    rules.value = []
-    return
-  }
+  if (!project.value) return
   loading.value = true
   error.value = ''
-  msg.value = ''
   try {
     const out = await adminApi.rules(project.value)
-    rules.value = Array.isArray(out.rules) ? out.rules : []
+    builtinRules.value = Array.isArray(out.builtinRules) ? out.builtinRules : []
+    customRules.value = Array.isArray(out.rules) ? out.rules : []
   } catch (e) {
-    error.value = e instanceof ApiError ? e.message : `查询规则失败：${e.message}`
+    error.value = e instanceof ApiError ? e.message : `查询诊断规则失败：${e.message}`
   } finally {
     loading.value = false
-  }
-}
-
-function startCreate() {
-  editing.value = { id: null }
-  form.value = ruleToForm(null)
-  formErrs.value = {}
-}
-
-// 从现有条目预填新建表单（全局只读条目的「复制为项目自定义」）。
-function startCopy(r) {
-  editing.value = { id: null }
-  form.value = ruleToForm(r)
-  formErrs.value = {}
-}
-
-function startEdit(r) {
-  editing.value = { id: r.id }
-  form.value = ruleToForm(r)
-  formErrs.value = {}
-}
-
-function cancelEdit() {
-  editing.value = null
-  formErrs.value = {}
-}
-
-async function save() {
-  const errs = validateRuleForm(form.value)
-  formErrs.value = errs
-  if (Object.keys(errs).length) return
-  saving.value = true
-  error.value = ''
-  try {
-    if (editing.value.id == null) {
-      await adminApi.createRule(project.value, rulePayload(form.value))
-    } else {
-      await adminApi.updateRule(project.value, editing.value.id, rulePayload(form.value))
-    }
-    editing.value = null
-    await load()
-  } catch (e) {
-    error.value = e instanceof ApiError ? e.message : `保存失败：${e.message}`
-  } finally {
-    saving.value = false
   }
 }
 
@@ -113,28 +84,13 @@ async function toggle(r) {
 }
 
 async function remove(r) {
-  if (!window.confirm(`确认删除规则 ${r.id}（${r.title}）？`)) return
+  if (!window.confirm(`确认删除历史规则 ${r.id}（${r.title}）？`)) return
   error.value = ''
   try {
     await adminApi.deleteRule(project.value, r.id)
     await load()
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : `删除失败：${e.message}`
-  }
-}
-
-// 发布到项目：超管把当前条目复制到指定项目（目标项目重新取号；同触发键
-// 冲突时服务端 409 并提示）。
-async function publish(r) {
-  const target = window.prompt('发布（复制）到项目（项目英文标识）：')
-  if (!target) return
-  error.value = ''
-  msg.value = ''
-  try {
-    const out = await adminApi.publishRule(r.id, target.trim())
-    msg.value = `已发布规则 ${r.id} 到项目 ${target.trim()}（新 ID ${out.id}）`
-  } catch (e) {
-    error.value = e instanceof ApiError ? e.message : `发布失败：${e.message}`
   }
 }
 
@@ -147,125 +103,95 @@ onMounted(async () => {
 
 <template>
   <div class="card">
-    <h3>自定义规则<span class="meta" style="margin-left:12px">{{ loading ? '加载中…' : `共 ${rules.length} 条` }}</span></h3>
+    <h3>诊断规则
+      <span class="meta" style="margin-left:12px">
+        {{ loading ? '加载中…' : `内置 ${builtinRules.length} 条 · 历史自定义 ${customRules.length} 条` }}
+      </span>
+    </h3>
+    <p class="meta" style="margin:0 0 10px">
+      以下为系统当前运行的全部内置诊断规则（以自然语言描述触发条件、故障含义与排查建议）。
+    </p>
 
     <div class="filters">
-      <div v-if="isSuper" class="field">
-        <label>作用范围</label>
-        <select v-model="project" style="min-width:220px">
-          <option :value="GLOBAL">全局默认（只读，项目未覆盖时生效）</option>
+      <div class="field">
+        <label>规则分类</label>
+        <div class="cat-tabs">
+          <button v-for="c in categories" :key="c" class="btn btn-sm"
+            :class="category === c ? 'btn-primary' : 'btn-ghost'" @click="category = c">
+            {{ c }}
+          </button>
+        </div>
+      </div>
+      <div class="field">
+        <label>搜索</label>
+        <input type="text" v-model="keyword" placeholder="编号 / 名称 / 关键词" style="width:200px" />
+      </div>
+      <div v-if="isSuper && projectOptions.length" class="field">
+        <label>项目（查看历史自定义规则）</label>
+        <select v-model="project" style="min-width:160px">
           <option v-for="p in projectOptions" :key="p.name" :value="p.name">{{ p.displayName || p.name }}（{{ p.name }}）</option>
         </select>
       </div>
-      <div v-else class="field">
-        <label>项目</label>
-        <input type="text" :value="project" disabled style="min-width:160px" />
-      </div>
-      <div class="actions">
-        <button v-if="!isGlobal" class="btn btn-primary btn-sm" @click="startCreate" :disabled="!project">新增规则</button>
-      </div>
     </div>
-    <p v-if="isGlobal" class="note">全局默认规则只读：所有项目的诊断都会评估这里启用中的规则（项目内同触发键规则会覆盖）。修改请在具体项目下「复制为项目自定义」。</p>
+
     <p v-if="error" class="note">{{ error }}</p>
-    <p v-else-if="msg" class="banner">{{ msg }}</p>
 
-    <div v-if="editing" class="card" style="margin-bottom:12px">
-      <h3>{{ editing.id == null ? (form.title ? '复制为项目自定义' : '新增自定义规则') : `编辑规则 ${editing.id}` }}</h3>
-      <div class="kb-grid">
-        <div class="field">
-          <label>标题（必填）</label>
-          <input type="text" v-model="form.title" />
-          <span v-if="formErrs.title" class="st-err">{{ formErrs.title }}</span>
+    <!-- 内置诊断规则（21 条自然语言展示） -->
+    <div v-if="filteredBuiltin.length" class="rule-list">
+      <div v-for="r in filteredBuiltin" :key="r.id" class="rule-card">
+        <div class="rule-head">
+          <span class="mono rule-id">{{ r.id }}</span>
+          <b class="rule-name">{{ r.name }}</b>
+          <span class="pill" :class="sevClass(r.severity)">{{ r.severity }}</span>
+          <span class="pill" :class="r.problem ? 'pill-problem' : 'pill-info'">
+            {{ r.problem ? '判定为故障' : '过程观察' }}
+          </span>
+          <span class="meta">{{ r.category }} · 置信度 {{ r.confidence }}</span>
         </div>
-        <div class="field">
-          <label>级别</label>
-          <select v-model="form.severity">
-            <option value="严重">严重</option>
-            <option value="重要">重要</option>
-            <option value="提示">提示</option>
-          </select>
+        <div class="rule-body">
+          <p><b>触发条件：</b>{{ r.condition }}</p>
+          <p><b>影响说明：</b>{{ r.explanation }}</p>
+          <p><b>排查建议：</b>{{ r.advice }}</p>
         </div>
-        <div class="field">
-          <label>置信度（0–1）</label>
-          <input type="number" v-model.number="form.confidence" min="0" max="1" step="0.1" style="width:120px" />
-          <span v-if="formErrs.confidence" class="st-err">{{ formErrs.confidence }}</span>
-        </div>
-        <label class="rule-check">
-          <input type="checkbox" v-model="form.problem" /> 作为问题结论
-        </label>
-        <div class="field" style="grid-column: 1 / -1">
-          <label>需命中的内置规则 ID（多个用逗号分隔）</label>
-          <input type="text" v-model="form.ruleIds" placeholder="R-MEDIA-03, R-SIG-01" />
-          <span v-if="formErrs.ruleIds" class="st-err">{{ formErrs.ruleIds }}</span>
-        </div>
-        <div class="field">
-          <label>组件段（精确匹配，空=不限）</label>
-          <input type="text" v-model="form.segment" placeholder="如 natsim→ua-b" />
-        </div>
-        <div class="field">
-          <label>最终响应码（空=不限）</label>
-          <input type="text" v-model="form.sipCode" placeholder="如 486" style="width:120px" />
-          <span v-if="formErrs.sipCode" class="st-err">{{ formErrs.sipCode }}</span>
-        </div>
-        <div class="field" style="grid-column: 1 / -1">
-          <label>结论文本（必填）</label>
-          <textarea v-model="form.text" rows="2"></textarea>
-          <span v-if="formErrs.text" class="st-err">{{ formErrs.text }}</span>
-        </div>
-        <div class="field" style="grid-column: 1 / -1">
-          <label>根因说明</label>
-          <textarea v-model="form.cause" rows="2"></textarea>
-        </div>
-        <label class="rule-check" style="grid-column: 1 / -1">
-          <input type="checkbox" v-model="form.enabled" /> 启用该规则
-        </label>
-      </div>
-      <div class="env-actions">
-        <button class="btn btn-primary btn-sm" :disabled="saving" @click="save">保存</button>
-        <button class="btn btn-ghost btn-sm" @click="cancelEdit">取消</button>
       </div>
     </div>
+    <p v-else-if="!loading" class="empty">没有匹配的诊断规则。</p>
 
-    <table class="tb" v-if="rules.length">
-      <thead>
-        <tr>
-          <th>ID</th><th>标题</th><th>级别</th><th>置信度</th><th>组件段</th>
-          <th>响应码</th><th>状态</th><th>创建时间</th><th style="width:230px">操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="r in rules" :key="r.id">
-          <td class="mono">{{ r.id }}</td>
-          <td class="ellip" style="max-width:220px" :title="r.title">{{ r.title }}</td>
-          <td>{{ r.severity }}</td>
-          <td>{{ r.confidence }}</td>
-          <td class="mono ellip" style="max-width:140px">{{ r.segment || '—' }}</td>
-          <td class="mono">{{ r.sipCode || '—' }}</td>
-          <td>
+    <!-- 历史已沉淀的自定义规则（自然语言只读展示，无新增入口） -->
+    <template v-if="customRules.length">
+      <h4 class="sec-title">历史自定义规则（{{ customRules.length }}）</h4>
+      <div class="rule-list">
+        <div v-for="r in customRules" :key="r.id" class="rule-card custom">
+          <div class="rule-head">
+            <span class="mono rule-id">{{ r.id }}</span>
+            <b class="rule-name">{{ r.title }}</b>
+            <span class="pill" :class="sevClass(r.severity)">{{ r.severity }}</span>
             <span class="pill" :class="r.enabled ? 'pill-ok' : 'pill-problem'">{{ r.enabled ? '启用' : '停用' }}</span>
-          </td>
-          <td class="mono">{{ fmtTime(r.createdAt) }}</td>
-          <td>
-            <template v-if="isGlobal">
-              <button class="btn btn-ghost btn-sm" @click="startCopy(r)">复制为项目自定义</button>
-              <button v-if="isSuper" class="btn btn-ghost btn-sm" style="margin-left:4px" @click="publish(r)">发布到项目</button>
-            </template>
-            <template v-else>
-              <button class="btn btn-ghost btn-sm" @click="startEdit(r)">编辑</button>
-              <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="toggle(r)">{{ r.enabled ? '停用' : '启用' }}</button>
-              <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="remove(r)">删除</button>
-            </template>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-    <p v-else-if="!loading" class="empty">暂无自定义规则。</p>
+            <div class="custom-ops">
+              <button class="btn btn-ghost btn-sm" @click="toggle(r)">{{ r.enabled ? '停用' : '启用' }}</button>
+              <button class="btn btn-ghost btn-sm" @click="remove(r)">删除</button>
+            </div>
+          </div>
+          <div class="rule-body">
+            <p>{{ r.naturalText }}</p>
+          </div>
+        </div>
+      </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
-.kb-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.st-err { color: var(--danger); font-size: 12px; }
-.rule-check { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-.env-actions { display: flex; gap: 8px; margin-top: 12px; }
+.cat-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.rule-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.rule-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; background: #fff; }
+.rule-card.custom { background: #f8fafc; }
+.rule-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.rule-id { color: var(--primary); font-weight: 600; font-size: 12.5px; }
+.rule-name { font-size: 14px; color: var(--text-1); }
+.rule-body p { margin: 3px 0; font-size: 13px; color: var(--text-2); line-height: 1.55; }
+.rule-body b { color: var(--text-1); font-weight: 600; }
+.custom-ops { margin-left: auto; display: flex; gap: 6px; }
+.sec-title { margin: 18px 0 8px; font-size: 13.5px; color: var(--text-2); border-bottom: 1px dashed var(--border); padding-bottom: 4px; }
+.pill-warn { background: #fef3c7; color: #b45309; }
 </style>

@@ -41,8 +41,14 @@ func (b ruleBody) toRule(project, id string, createdAt int64) rules.CustomRule {
 	}
 }
 
-// handleAdminListRules 自定义规则列表（管理台），只查当前管理员可管理的项目；
-// project=__global__（仅超管）读全局默认规则。
+// customRuleView 在已有自定义规则上附加自然语言描述（naturalText），便于管理台直观阅读。
+type customRuleView struct {
+	rules.CustomRule
+	NaturalText string `json:"naturalText"`
+}
+
+// handleAdminListRules 返回当前作用域的规则列表：包含全部 21 条内置诊断规则
+// （builtinRules，自然语言描述）与当前作用域已有自定义规则（rules，附自然语言翻译）。
 func handleAdminListRules(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		project, ok := resolveKBProject(w, r, r.URL.Query().Get("project"))
@@ -55,10 +61,17 @@ func handleAdminListRules(st *store.Store) http.HandlerFunc {
 			adminErr(w, http.StatusInternalServerError, "查询规则失败")
 			return
 		}
-		if rs == nil {
-			rs = []rules.CustomRule{}
+		items := make([]customRuleView, 0, len(rs))
+		for _, rule := range rs {
+			items = append(items, customRuleView{
+				CustomRule:  rule,
+				NaturalText: rules.DescribeCustomRule(rule),
+			})
 		}
-		adminJSON(w, http.StatusOK, map[string]any{"rules": rs})
+		adminJSON(w, http.StatusOK, map[string]any{
+			"builtinRules": rules.Catalog(),
+			"rules":        items,
+		})
 	}
 }
 

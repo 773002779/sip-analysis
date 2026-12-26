@@ -128,20 +128,17 @@ func (r *Runtime) correlate(callID string) error {
 		return nil
 	}
 	hops := append([]string(nil), self.Hops...)
-	if ags, aerr := r.st.ListAgentsByTenant(project, env); aerr == nil {
-		seen := map[string]bool{}
-		for _, h := range hops {
+	hops = append(hops, r.collectingHopsForTenant(project, env)...)
+	seen := map[string]bool{}
+	uniqHops := make([]string, 0, len(hops))
+	for _, h := range hops {
+		if h != "" && !seen[h] {
 			seen[h] = true
-		}
-		for _, a := range ags {
-			if a.AgentID != "" && !seen[a.AgentID] {
-				seen[a.AgentID] = true
-				hops = append(hops, a.AgentID)
-			}
+			uniqHops = append(uniqHops, h)
 		}
 	}
-	sort.Strings(hops)
-	ids, err := r.st.ListCallIDsByHopsTime(project, env, hops, self.StartedAt-r.cfg.B2BUAWindowMs, self.StartedAt+r.cfg.B2BUAWindowMs)
+	sort.Strings(uniqHops)
+	ids, err := r.st.ListCallIDsByHopsTime(project, env, uniqHops, self.StartedAt-r.cfg.B2BUAWindowMs, self.StartedAt+r.cfg.B2BUAWindowMs)
 	if err != nil {
 		return err
 	}
@@ -361,83 +358,97 @@ func (r *Runtime) buildViews(callID string) ([]hopView, error) {
 // 只在本通话所属租户内找中继 hop，避免其他环境的同名 agent 混入。
 // 返回值必须被使用：可能追加了新的视图（切片扩容后是新的头）。
 func (r *Runtime) appendRelayViews(callID, project, env string, views []hopView) ([]hopView, error) {
-	have := map[string]bool{}
-	var legs []media.LegRow
-	var winLo, winHi time.Time // 本通话的活跃时间窗，pending 判定用
-	for _, v := range views {
-		have[v.hop] = true
-		legs = append(legs, v.ruleLegs...)
-		if v.call != nil && !v.call.StartedAt.IsZero() {
-			winLo = v.call.StartedAt
-			if !v.call.EndedAt.IsZero() {
-				winHi = v.call.EndedAt
+		have := map[string]bool{}
+		var legs []media.LegRow
+		var winLo, winHi time.Time // 本通话的活跃时间窗，跨通话旧流过滤与 pending 判定用
+		for _, v := range views {
+			have[v.hop] = true
+			legs = append(legs, v.ruleLegs...)
+			if v.call != nil && !v.call.StartedAt.IsZero() {
+				if winLo.IsZero() || v.call.StartedAt.Before(winLo) {
+					winLo = v.call.StartedAt
+				}
+				if !v.call.EndedAt.IsZero() && v.call.EndedAt.After(winHi) {
+					winHi = v.call.EndedAt
+				}
 			}
 		}
-	}
-	if len(legs) == 0 {
-		return views, nil
-	}
-	// 中继流“待到齐”窗口：通话开始前 B2BUA 窗口到收尾后 2 分钟（覆盖 RTCP
-	// 上报周期 + flush 延迟 + 收尾竞态）。
-	pendingWindowLo := winLo.UnixMilli() - r.cfg.B2BUAWindowMs - 5000
-	pendingWindowHi := winHi.UnixMilli() + 120_000
-	if pendingWindowHi < pendingWindowLo {
-		pendingWindowHi = pendingWindowLo + 60_000
-	}
-	agents, err := r.st.ListAgentsByTenant(project, env)
-	if err != nil {
-		return views, err
-	}
-	inv := r.inv.For(project, env)
-	for _, a := range agents {
-		if a.AgentID == "" || have[a.AgentID] {
-			continue
+		if len(legs) == 0 {
+			return views, nil
 		}
-		role := inv.Role(a.AgentID)
-		if role != config.RoleMediaRelay && role != config.RoleNAT {
-			continue
+		// 中继流“待到齐”窗口：通话开始前 B2BUA 窗口到收尾后 2 分钟（覆盖 RTCP
+		// 上报周期 + flush 延迟 + 收尾竞态）。
+		pendingWindowLo := winLo.UnixMilli() - r.cfg.B2BUAWindowMs - 5000
+		pendingWindowHi := winHi.UnixMilli() + 120_000
+		if pendingWindowHi < pendingWindowLo {
+			pendingWindowHi = pendingWindowLo + 60_000
 		}
-		stats, err := hopStatsOf(r.st, project, env, a.AgentID)
-		if err != nil {
-			return views, err
-		}
-		rows := []store.StreamRow{}
-		relayPending := false
-		for _, s := range stats {
-			if s.Packets <= 0 {
+		inv := r.inv.For(project, env)
+		for _, hopName := range r.collectingHopsForTenant(project, env) {
+			if hopName == "" || have[hopName] {
 				continue
 			}
-			if touchesLegs(s, legs) || touchesLegsRelaxed(s, legs) {
-				rows = append(rows, toStreamRow(callID, a.AgentID, s))
+			role := inv.Role(hopName)
+			if role != config.RoleMediaRelay && role != config.RoleNAT {
+				continue
+			}
+			stats, err := hopStatsOf(r.st, project, env, hopName)
+			if err != nil {
+				return views, err
+			}
+			rows := []store.StreamRow{}
+			relayPending := false
+			for _, s := range stats {
+				if s.Packets <= 0 {
+					continue
+				}
+				// 时间窗过滤：rtpengine 等中继会跨通话复用端口，必须确认流与本
+				// 通话活跃时间窗重叠，避免把几小时前的历史流挂进本通话。
+				if !winLo.IsZero() && s.LastTs > 0 && s.LastTs < pendingWindowLo {
+					continue
+				}
+				if !winHi.IsZero() && s.FirstTs > 0 && s.FirstTs > pendingWindowHi {
+					continue
+				}
+				if touchesLegs(s, legs) || touchesLegsRelaxed(s, legs, inv) {
+					rows = append(rows, toStreamRow(callID, hopName, s))
+				}
+			}
+			// RTCP 上报周期（rtpengine 数秒一报，最后一包常在 BYE 之后才到）+
+			// 攒批 flush 与 idle 收尾存在秒级竞态：matched=0 且该 hop 近期活跃
+			// （last_ts 在通话窗内或更晚）时，按固定延迟重试一次收尾——幂等。
+			maxLast := int64(0)
+			for _, s := range stats {
+				if s.LastTs > maxLast {
+					maxLast = s.LastTs
+				}
+			}
+			if len(rows) == 0 && maxLast >= pendingWindowLo {
+				relayPending = true
+			}
+			log.Printf("relay view: call=%s hop=%s stats=%d matched=%d pending=%v", callID, hopName, len(stats), len(rows), relayPending)
+			if relayPending {
+				r.markDirtyAt(callID, time.Now().Add(relayRetryDelay))
+			}
+			if len(rows) > 0 {
+				views = append(views, hopView{hop: hopName, dbStreams: rows})
 			}
 		}
-		// RTCP 上报周期（rtpengine 数秒一报，最后一包常在 BYE 之后才到）+
-		// 攒批 flush 与 idle 收尾存在秒级竞态：matched=0 且该 hop 近期活跃
-		// （last_ts 在通话窗内或更晚）时，按固定延迟重试一次收尾——幂等。
-		maxLast := int64(0)
-		for _, s := range stats {
-			if s.LastTs > maxLast {
-				maxLast = s.LastTs
-			}
-		}
-		if len(rows) == 0 && maxLast >= pendingWindowLo {
-			relayPending = true
-		}
-		log.Printf("relay view: call=%s hop=%s stats=%d matched=%d pending=%v", callID, a.AgentID, len(stats), len(rows), relayPending)
-		if relayPending {
-			r.markDirtyAt(callID, time.Now().Add(relayRetryDelay))
-		}
-		if len(rows) > 0 {
-			views = append(views, hopView{hop: a.AgentID, dbStreams: rows})
-		}
-	}
 	return views, nil
 }
 
-// touchesLegs 判断流是否触碰任一腿端点（ip:port 精确匹配）。
+// touchesLegs 判断流是否匹配任一腿端点：腿双端齐全时要求流的两端（正向或反向）
+// 精确匹配，避免只凭单端命中把其它通话流拉进来；仅单端已协商（无 answer SDP）时
+// 退回单端精确匹配。
 func touchesLegs(s rtp.StreamStats, legs []media.LegRow) bool {
 	src, dst := s.SrcIP+":"+strconv.Itoa(s.SrcPort), s.DstIP+":"+strconv.Itoa(s.DstPort)
 	for _, l := range legs {
+		if l.LocalEP != "" && l.RemoteEP != "" {
+			if (src == l.LocalEP && dst == l.RemoteEP) || (src == l.RemoteEP && dst == l.LocalEP) {
+				return true
+			}
+			continue
+		}
 		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
 			if ep != "" && (src == ep || dst == ep) {
 				return true
@@ -447,25 +458,82 @@ func touchesLegs(s rtp.StreamStats, legs []media.LegRow) bool {
 	return false
 }
 
-// touchesLegsRelaxed 是中继 hop 的宽容匹配：IP 相等且端口差 ≤2（rtpengine
-// RTCP 报告端口的奇偶错位）。只用于 appendRelayViews 的展示行，不参与规则。
-func touchesLegsRelaxed(s rtp.StreamStats, legs []media.LegRow) bool {
+// touchesLegsRelaxed 是中继 hop 的宽容匹配（用于 RTCP 端口 +1 偏移及 NAT 地址
+// 改写）：双端齐全时要求流的两端同时满足端口差 ≤2，且至少一端主机 IP 精确相等，
+// 另一端若为 NAT/中继/B2BUA 组件 IP（如 natsim 伪装对端地址）也允许匹配；
+// 绝不再用单端 `||` 放行无关通话的流。只用于 appendRelayViews 的展示行。
+func touchesLegsRelaxed(s rtp.StreamStats, legs []media.LegRow, inv *topology.Inventory) bool {
+	if s.SrcPort <= 0 || s.DstPort <= 0 {
+		return false
+	}
 	for _, l := range legs {
-		for _, ep := range []string{l.LocalEP, l.RemoteEP} {
-			host, portStr, ok := strings.Cut(ep, ":")
-			if !ok || host != s.SrcIP && host != s.DstIP {
+		lHost, lPort, lok := splitHostPort(l.LocalEP)
+		rHost, rPort, rok := splitHostPort(l.RemoteEP)
+		if lok && rok {
+			if matchEndpointPair(s.SrcIP, s.SrcPort, s.DstIP, s.DstPort, lHost, lPort, rHost, rPort, inv) ||
+				matchEndpointPair(s.SrcIP, s.SrcPort, s.DstIP, s.DstPort, rHost, rPort, lHost, lPort, inv) {
+				return true
+			}
+			continue
+		}
+		// 仅单端已知（无 answer SDP）：要求该单端 IP 精确相等且端口差 ≤2。
+		for _, ep := range []struct {
+			host string
+			port int
+			ok   bool
+		}{{lHost, lPort, lok}, {rHost, rPort, rok}} {
+			if !ep.ok {
 				continue
 			}
-			port, perr := strconv.Atoi(portStr)
-			if perr != nil {
-				continue
-			}
-			if abs(s.SrcPort-port) <= 2 || abs(s.DstPort-port) <= 2 {
+			if (s.SrcIP == ep.host && abs(s.SrcPort-ep.port) <= 2) ||
+				(s.DstIP == ep.host && abs(s.DstPort-ep.port) <= 2) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// matchEndpointPair 检查流的 (src, dst) 是否按宽容规则匹配 (h1:p1, h2:p2)。
+func matchEndpointPair(srcIP string, srcPort int, dstIP string, dstPort int,
+	h1 string, p1 int, h2 string, p2 int, inv *topology.Inventory) bool {
+	if abs(srcPort-p1) > 2 || abs(dstPort-p2) > 2 {
+		return false
+	}
+	m1 := srcIP == h1
+	m2 := dstIP == h2
+	if m1 && m2 {
+		return true
+	}
+	// 一端精确匹配，另一端是清单中的 NAT/中继/B2BUA 组件（例如 natsim 把被叫
+	// 172.21.0.3:5645 伪装为 172.20.0.50:5645，端口仍差 ≤2）。
+	if m1 && !m2 && isNATOrRelayIP(inv, dstIP) {
+		return true
+	}
+	if m2 && !m1 && isNATOrRelayIP(inv, srcIP) {
+		return true
+	}
+	return false
+}
+
+func isNATOrRelayIP(inv *topology.Inventory, ip string) bool {
+	if inv == nil || ip == "" {
+		return false
+	}
+	role := inv.Role(inv.NodeID(ip))
+	return role == config.RoleNAT || role == config.RoleMediaRelay || role == config.RoleB2BUA
+}
+
+func splitHostPort(ep string) (string, int, bool) {
+	host, portStr, ok := strings.Cut(ep, ":")
+	if !ok || host == "" {
+		return "", 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return "", 0, false
+	}
+	return host, port, true
 }
 
 func abs(n int) int {
@@ -533,16 +601,18 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 		allStreams = append(allStreams, v.streams...)
 	}
 
+	builtinOvs, _ := r.st.EffectiveBuiltinOverrides(project)
 	inp := rules.Input{
-		Call:         merged,
-		Legs:         allRuleLegs,
-		Streams:      allStreams,
-		Msgs:         merged.Msgs,
-		SDPOfferAddr: offerAddr,
-		StreamIPs:    rules.StreamIPs(allStreams),
-		Hops:         groupViews,
-		MediaHops:    r.mediaHops(project, env),
-		RelayIPs:     r.relayIPs(project, env),
+		Call:             merged,
+		Legs:             allRuleLegs,
+		Streams:          allStreams,
+		Msgs:             merged.Msgs,
+		SDPOfferAddr:     offerAddr,
+		StreamIPs:        rules.StreamIPs(allStreams),
+		Hops:             groupViews,
+		MediaHops:        r.mediaHops(project, env),
+		RelayIPs:         r.relayIPs(project, env),
+		BuiltinOverrides: builtinOvs,
 	}
 	findings := rules.Evaluate(inp)
 	// 自定义规则（知识库反馈「写入规则」生成）：按通话项目加载，条件命中
@@ -625,8 +695,12 @@ func (r *Runtime) finalizeMember(callID, gid string, views []hopView, groupViews
 	}
 	// 覆盖度评估：规则已精准定位（Problem 且置信度达标）或知识库命中
 	// 已知根因时不再送 AI；未覆盖的问题通话按 ai.trigger 策略自动入队。
-	// 知识库匹配按通话项目隔离：命中该项目已确认的根因才算已覆盖。
-	r.autoEnqueueAI(callID, project, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(rows))
+	// 知识库指纹按与详情/反馈一致的 B2BUA 全组结论计算（避免双腿收尾期漏命中）。
+	fpRows := rows
+	if gd, _, _, _, err := r.st.LoadGroup(callID); err == nil && len(gd.Findings) > 0 {
+		fpRows = gd.Findings
+	}
+	r.autoEnqueueAI(callID, project, hasProblem, analysis.CoveredByRules(findings), store.Fingerprint(fpRows))
 	return nil
 }
 
@@ -650,22 +724,16 @@ func (r *Runtime) autoEnqueueAI(callID, project string, hasProblem, covered bool
 	r.aiq.AutoEnqueue(callID, project, hasProblem, covered)
 }
 
-// coverageOf 计算本次诊断的采集覆盖面（该租户拓扑组件全集 × 本租户已注册
-// agent × 组内实际观测 hop）。按租户取组件清单与 agent 表：其它租户的
-// agent 不计入本通话覆盖度。组件清单或 agent 注册表不可用时返回 nil
-// （无覆盖信息时不附加说明，保持旧行为）。
+// coverageOf 计算本次诊断的采集覆盖面（该租户拓扑组件全集 × 本租户所有在线 Agent
+// 绑定的组件名与同名旧 Agent × 组内实际观测 hop）。
 func (r *Runtime) coverageOf(project, env string, groupViews []rules.HopView) *topology.Coverage {
 	comps := r.inv.For(project, env).Components()
 	if len(comps) == 0 {
 		return nil
 	}
-	agents, err := r.st.ListAgentsByTenant(project, env)
-	if err != nil || len(agents) == 0 {
+	ids := r.collectingComponentNames(project, env, comps)
+	if len(ids) == 0 {
 		return nil
-	}
-	ids := make([]string, 0, len(agents))
-	for _, a := range agents {
-		ids = append(ids, a.AgentID)
 	}
 	hops := make([]string, 0, len(groupViews))
 	for _, v := range groupViews {
@@ -675,18 +743,50 @@ func (r *Runtime) coverageOf(project, env string, groupViews []rules.HopView) *t
 	return &cov
 }
 
-// mediaHops 标记本租户每个已登记 agent 是否应看到媒体（信令代理为 false）。
+// mediaHops 标记本租户每个采集 hop（含单 Agent 托管的各组件）是否应看到媒体（信令代理为 false）。
 func (r *Runtime) mediaHops(project, env string) map[string]bool {
-	agents, err := r.st.ListAgentsByTenant(project, env)
-	if err != nil || len(agents) == 0 {
+	hops := r.collectingHopsForTenant(project, env)
+	if len(hops) == 0 {
 		return nil // 无拓扑信息：保持旧行为（所有 hop 都参与 R-HOP-02）
 	}
 	inv := r.inv.For(project, env)
-	m := make(map[string]bool, len(agents))
-	for _, a := range agents {
-		m[a.AgentID] = inv.MediaCapable(a.AgentID)
+	m := make(map[string]bool, len(hops))
+	for _, h := range hops {
+		m[h] = inv.MediaCapable(h)
 	}
 	return m
+}
+
+// collectingComponentNames 返回本租户所有在线采集组件名（单 Agent 托管多组件 ∪ 同名 HEP/旧 Agent）。
+func (r *Runtime) collectingComponentNames(project, env string, comps []config.Component) []string {
+	names, _ := r.st.CollectingComponentNames(project, env, comps, time.Now().UnixMilli())
+	return names
+}
+
+// collectingHopsForTenant 返回本租户全部可观测 hop（已绑定组件名 ∪ 已登记 agent_id），去重升序。
+func (r *Runtime) collectingHopsForTenant(project, env string) []string {
+	comps := r.inv.For(project, env).Components()
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if names, err := r.st.CollectingComponentNames(project, env, comps, time.Now().UnixMilli()); err == nil {
+		for _, n := range names {
+			add(n)
+		}
+	}
+	if ags, err := r.st.ListAgentsByTenant(project, env); err == nil {
+		for _, a := range ags {
+			add(a.AgentID)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // relayIPs 返回媒体中继/B2BUA 的地址集合（R-NAT-01 白名单），

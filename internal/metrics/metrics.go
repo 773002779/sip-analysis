@@ -66,6 +66,13 @@ var (
 		},
 		[]string{"status"},
 	)
+	aiTokensTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "siptrace_ai_tokens_total",
+			Help: "AI 大模型 Token 消耗累计（project × type: prompt|completion）",
+		},
+		[]string{"project", "type"},
+	)
 	// ---- M8：HEP 入口 / 包上送 / 服务端证据 ----
 	hepDgramTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -99,13 +106,24 @@ var (
 
 func init() {
 	prometheus.MustRegister(packetsTotal, ruleHitsTotal, activeStreams, flushBatchSize,
-		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors, aiRequests,
+		agentQueueDepth, agentBatches, agentDroppedBatches, agentSendErrors, aiRequests, aiTokensTotal,
 		hepDgramTotal, agentPacketsTotal, evidenceWrittenBytes, evidenceRateLimited)
 }
 
 // IncAIRequests 递增 siptrace_ai_requests_total{status}（ok|error）。
 func IncAIRequests(status string) {
 	aiRequests.WithLabelValues(status).Inc()
+}
+
+// AddAITokens 累加某项目的大模型 Token 消耗（type: prompt|completion）。
+func AddAITokens(project, kind string, n int64) {
+	if n <= 0 {
+		return
+	}
+	if project == "" {
+		project = "default"
+	}
+	aiTokensTotal.WithLabelValues(project, kind).Add(float64(n))
 }
 
 // IncPackets 递增 siptrace_packets_total{kind}（kind: sip|rtp|other|dropped_parse）。

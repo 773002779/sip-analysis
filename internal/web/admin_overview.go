@@ -41,6 +41,22 @@ func handleAdminOverview(st *store.Store, svc *auth.Service, def config.ServerCo
 			adminErr(w, http.StatusInternalServerError, "查询项目环境失败")
 			return
 		}
+		// 环境登记（M12）：登记过但尚无采集点上报的环境也要出现在概览卡片里
+		//（空卡片），否则管理员建完环境看不到，无法确认「先建后报」生效。
+		registered, err := st.ListEnvs("")
+		if err != nil {
+			adminErr(w, http.StatusInternalServerError, "查询环境登记失败")
+			return
+		}
+		seenEnvs := map[string]bool{}
+		for _, e := range envs {
+			seenEnvs[e.Project+"/"+e.Env] = true
+		}
+		for _, reg := range registered {
+			if !seenEnvs[reg.Project+"/"+reg.Env] {
+				envs = append(envs, store.ProjectEnv{Project: reg.Project, Env: reg.Env})
+			}
+		}
 		byProject := map[string][]envCard{}
 		for _, e := range envs {
 			byProject[e.Project] = append(byProject[e.Project], envCard{
@@ -80,12 +96,27 @@ func projectCard(st *store.Store, svc *auth.Service, def config.ServerConfig, p 
 	if err != nil {
 		log.Printf("概览：读取项目 %s 密钥状态失败: %v", p.Name, err)
 	}
+	usage, uerr := st.SumProjectAIUsage(p.Name, time.Now())
+	if uerr != nil {
+		log.Printf("概览：读取项目 %s Token 用量失败: %v", p.Name, uerr)
+	}
+	exceeded := false
+	exceededPeriod := ""
+	if ai.TokenLimitDay > 0 && usage.Day.TotalTokens >= ai.TokenLimitDay {
+		exceeded, exceededPeriod = true, "day"
+	} else if ai.TokenLimitWeek > 0 && usage.Week.TotalTokens >= ai.TokenLimitWeek {
+		exceeded, exceededPeriod = true, "week"
+	} else if ai.TokenLimitMonth > 0 && usage.Month.TotalTokens >= ai.TokenLimitMonth {
+		exceeded, exceededPeriod = true, "month"
+	}
 	return map[string]any{
 		"name": p.Name, "displayName": p.DisplayName, "enabled": p.Enabled, "createdAt": p.CreatedAt,
 		"envs": envs, "retentionDays": days, "apiKeySet": keySet,
+		"tokenUsage": usage, "tokenLimitExceeded": exceeded, "tokenLimitPeriod": exceededPeriod,
 		"ai": map[string]any{"enabled": ai.Enabled, "baseUrl": ai.BaseURL, "model": ai.Model,
 			"timeoutMs": ai.TimeoutMs, "maxTokens": ai.MaxTokens, "temperature": ai.Temperature,
-			"trigger": ai.Trigger, "source": ai.Source},
+			"trigger": ai.Trigger, "tokenLimitDay": ai.TokenLimitDay, "tokenLimitWeek": ai.TokenLimitWeek,
+			"tokenLimitMonth": ai.TokenLimitMonth, "source": ai.Source},
 	}
 }
 

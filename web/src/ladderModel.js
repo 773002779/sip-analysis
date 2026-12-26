@@ -76,54 +76,46 @@ export function statusColor(label) {
 }
 export function msgColor(m) { return m.IsRequest ? methodColor(m.Method) : statusColor(m.Status) }
 
-// deriveColumns 确定 ladder 的列，顺序 = 发起方 → 接收方（M9.1）：
-//   1. 清单 order 为基线（保持运维认知的链路次序），但**只保留本通话用到的
-//      组件**——清单 IP 没出现在任何消息/流的源或目的里就不展示（M9.2：
-//      避免「未使用的组件」把图撑宽、制造无箭头的空泳道）；
-//   2. 取首条信令 SrcIP→DstIP 的方向：若基线与之相反，整体反转；
-//   3. 消息/流里出现但不在清单的 IP 追加在尾部（保持首次出现序）。
+// deriveColumns 确定 ladder 的列，顺序 = 发起方 → 接收方（M9.3）：
+//   1. 只保留本图实际观测到的组件——信令图（msgs 非空）**只看 msgs**，不看
+//      streams：未参与信令的组件（如纯媒体中继 rtpengine）绝不展示在信令图上；
+//   2. 按消息（或流）的时间先后，每条先发送方（SrcIP）后接收方（DstIP）的首次
+//      出现顺序排列——发起方自然在最左侧，途径组件按真实经过顺序展开，接收方在
+//      最右侧，不受清单静态顺序或旧时间戳干扰；
+//   3. 未在清单登记的 IP 直接以 IP 自成列。
 // 返回 [{id, ips}]；id 即组件名或裸 IP。
 export function deriveColumns(topo, msgs, streams) {
-  const order = ((topo && topo.order) || []).slice()
   const nodes = ((topo && topo.nodes) || [])
   const ipToNode = {}
   for (const nd of nodes) for (const ip of nd.ips || []) ipToNode[ip] = nd.id
 
-  // 本通话实际观测到的地址全集（信令两端 + 媒体两端）。
-  const addrs = []
-  for (const m of msgs || []) {
-    if (m.SrcIP) addrs.push(m.SrcIP)
-    if (m.DstIP) addrs.push(m.DstIP)
-  }
-  for (const s of streams || []) {
-    if (s.SrcIP) addrs.push(s.SrcIP)
-    if (s.DstIP) addrs.push(s.DstIP)
-  }
-  const observed = new Set(addrs)
-
+  const usingMsgs = !!(msgs && msgs.length)
+  const source = usingMsgs ? msgs : (streams || [])
   const cols = []
   const seen = new Set()
-  const push = (id, ip) => {
+  const pushAddr = (ip) => {
+    if (!ip) return
+    const id = ipToNode[ip] || ip
     if (seen.has(id)) return
     seen.add(id)
-    cols.push({ id, ips: ip ? [ip] : (nd(nodes, id) || {}).ips || [] })
+    const ips = ipToNode[ip] ? ((nd(nodes, id) || {}).ips || [ip]) : [ip]
+    cols.push({ id, ips })
   }
-  for (const id of order) {
-    const ips = (nd(nodes, id) || {}).ips || []
-    if (!ips.some((ip) => observed.has(ip))) continue // 未使用的组件不展示
-    push(id)
+  // pushHop：在信令图中，L3 透明转发/旁路抓包的 NAT 组件（如 natsim）不会把自身 IP
+  // 写进 SIP 报文的 SrcIP/DstIP，但它的采集点（m.Hop）确实捕获了该通话的 SIP 报文。
+  // 将这类实际参与了信令抓包的 NAT 节点纳入列（纯媒体中继 rtpengine 无任何 SIP
+  // 消息采集，仍被彻底排除）。
+  const pushMsgHop = (hop) => {
+    if (!usingMsgs || !hop) return
+    const nd2 = nd(nodes, hop)
+    if (!nd2 || nd2.role !== 'nat' || seen.has(nd2.id)) return
+    seen.add(nd2.id)
+    cols.push({ id: nd2.id, ips: nd2.ips || [] })
   }
-  for (const ip of addrs) push(ipToNode[ip] || ip) // 未知 IP 自成一列
-
-  // 发起方 → 接收方：首条信令的方向。清单命中两端时比较位置决定是否反转；
-  // 只命中一端或两端都在清单外时不动（未知列本来就按首现序排在尾部）。
-  const firstMsg = (msgs || []).find((m) => m.SrcIP && m.DstIP)
-  if (firstMsg) {
-    const from = ipToNode[firstMsg.SrcIP] || firstMsg.SrcIP
-    const to = ipToNode[firstMsg.DstIP] || firstMsg.DstIP
-    const fi = cols.findIndex((c) => c.id === from)
-    const ti = cols.findIndex((c) => c.id === to)
-    if (fi >= 0 && ti >= 0 && fi > ti) cols.reverse()
+  for (const item of source) {
+    pushAddr(item.SrcIP)
+    if (usingMsgs) pushMsgHop(item.Hop)
+    pushAddr(item.DstIP)
   }
   return cols
 }
@@ -159,26 +151,28 @@ function addrCol(ipToCol, ip) {
 // 过滤发生在模型之前（msgs 已按要求筛好）；过滤后列不折叠——列轴稳定。
 export function buildLadder(topo, msgs, streams, opts = {}) {
   const compact = !!opts.compact
+  const members = (opts.group && opts.group.members) || null
   const rowH = compact ? ROW_H_COMPACT : ROW_H
 
-  const cols = deriveColumns(topo, msgs, streams)
+  // 信令图严格只从 msgs 推导列：未参与信令的纯媒体组件（如 rtpengine）绝不进入
+  // 信令泳道（M9.3）。
+  const cols = deriveColumns(topo, msgs, [])
   const n = cols.length
   const colX = {}
   cols.forEach((c, i) => { colX[c.id] = i })
   const positions = cols.map((_, i) => PAD_X + i * COL_GAP) // 列中心：等距
   const width = n > 1 ? positions[n - 1] + PAD_X : PAD_X * 2
 
-  const ipToNode = {}
-  for (const c of cols) for (const ip of c.ips || []) ipToNode[ip] = c.id
   const ipToCol = new Map()
   for (const nd2 of (topo && topo.nodes) || []) {
     for (const ip of nd2.ips || []) if (colX[nd2.id] !== undefined) ipToCol.set(ip, nd2.id)
   }
   for (const c of cols) if (c.ips && c.ips.length === 1 && colX[c.id] !== undefined) ipToCol.set(c.ips[0], c.id)
 
-  // ---- 信令行（媒体不在此图，行号即 y 布局）----
+  // ---- 信令行（多采集点抓到的同一条 SIP 报文合并为单箭头）----
   // 首行从 HEADER_H 之下起步：组件卡片占 y 6..50，行箭头不得穿进卡片（M9.2）。
   const sigEvents = []
+  const dedup = new Map()
   let lastTs = null
   const t0 = (msgs && msgs.length && msgs[0].Ts) || 0
   for (const m of msgs || []) {
@@ -187,23 +181,37 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
     if (!from || !to) continue
     const fi = colX[from]; const ti = colX[to]
     if (fi === undefined || ti === undefined) continue
+    const label = m.Method || m.Status || '—'
+    const cid = m.CallID || callIdOf(m.Raw)
+    const dk = msgDedupKey(m, cid, label)
+    if (dk && dedup.has(dk)) {
+      const prev = sigEvents[dedup.get(dk)]
+      if (m.Hop && !prev.hops.includes(m.Hop)) prev.hops.push(m.Hop)
+      continue
+    }
     const dt = lastTs === null ? 0 : Math.max(0, (m.Ts || 0) - lastTs)
     lastTs = m.Ts
-    sigEvents.push({
+    const leg = legOf(cid, members)
+    const ev = {
       y: HEADER_H + sigEvents.length * rowH + 10,
       x1: positions[fi], x2: positions[ti],
       selfLoop: fi === ti,
       color: msgColor(m),
-      label: m.Method || m.Status || '—',
+      label,
+      displayLabel: leg ? `${leg}腿 · ${label}` : label,
+      leg,
       isReq: !!m.IsRequest,
       dstPort: m.DstPort || 0,
       dtMs: dt,
       relMs: (m.Ts || 0) - t0,
       raw: m.Raw || '',
       hop: m.Hop || '',
+      hops: m.Hop ? [m.Hop] : [],
       src: m.SrcIP, dst: m.DstIP,
-      callId: callIdOf(m.Raw),
-    })
+      callId: cid,
+    }
+    if (dk) dedup.set(dk, sigEvents.length)
+    sigEvents.push(ev)
   }
 
   const height = Math.max(HEADER_H + Math.max(sigEvents.length * rowH, 0) + 56, 120)
@@ -213,6 +221,23 @@ export function buildLadder(topo, msgs, streams, opts = {}) {
     sigEvents,
     colInfo: colInfoFor(topo, cols, positions),
   }
+}
+
+// msgDedupKey 识别同一 SIP 报文被多个采集点（如发端 sidecar + 收端 HEP）重复
+// 捕获的情况，保留不同 branch/CSeq 的真实重传，不误并不同消息。无 Raw 时按
+// (CallID, Src, Dst, 方向, 标签, Ts) 兜底。
+function msgDedupKey(m, callId, label) {
+  const raw = m.Raw || ''
+  const cseq = (/\r?\nCSeq:\s*([^\r\n]+)/i.exec(raw) || [])[1]
+  const branch = (/\r?\nVia:[^\r\n]*?branch=([^;\r\n\s]+)/i.exec(raw) || [])[1]
+  const fromTag = (/\r?\nFrom:[^\r\n]*?tag=([^;\r\n\s]+)/i.exec(raw) || [])[1]
+  const toTag = (/\r?\nTo:[^\r\n]*?tag=([^;\r\n\s]+)/i.exec(raw) || [])[1]
+  const dir = m.IsRequest ? 'Q' : 'R'
+  if (cseq || branch) {
+    return `${callId}|${m.SrcIP}>${m.DstIP}|${dir}|${label}|${(cseq || '').trim()}|${(branch || '').trim()}|${(fromTag || '').trim()}|${(toTag || '').trim()}`
+  }
+  if (!callId && !m.SrcIP) return ''
+  return `${callId}|${m.SrcIP}>${m.DstIP}|${dir}|${label}|${m.Ts || 0}`
 }
 
 // buildMediaLanes 产出媒体页签区（M9.1 独立展示）的视图模型：

@@ -19,16 +19,16 @@ func Parse(raw []byte) (*Message, error) {
 	}
 	m := &Message{Raw: s}
 	first := lines[0]
-	if strings.HasPrefix(first, "SIP/2.0 ") {
-		m.Status = strings.TrimSpace(first[len("SIP/2.0 "):])
-	} else {
-		parts := strings.SplitN(first, " ", 2)
-		if len(parts) < 2 {
-			return nil, errors.New("首行无法解析: " + first)
+		if strings.HasPrefix(first, "SIP/2.0 ") {
+			m.Status = strings.TrimSpace(first[len("SIP/2.0 "):])
+		} else {
+			parts := strings.SplitN(first, " ", 2)
+			if len(parts) < 2 || !isValidSIPMethod(parts[0]) {
+				return nil, errors.New("首行无法解析: " + first)
+			}
+			m.Method = parts[0]
+			m.IsRequest = true
 		}
-		m.Method = parts[0]
-		m.IsRequest = true
-	}
 	for _, ln := range lines[1:] {
 		name, val, ok := strings.Cut(ln, ":")
 		if !ok {
@@ -55,6 +55,19 @@ func Parse(raw []byte) (*Message, error) {
 		return nil, errors.New("缺少 Call-ID")
 	}
 	return m, nil
+}
+
+func isValidSIPMethod(m string) bool {
+	if len(m) < 3 || len(m) > 16 {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		c := m[i]
+		if !((c >= 'A' && c <= 'Z') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func extractTag(h string) string {

@@ -38,16 +38,22 @@ const (
 // 写入口与 EffectiveRetention 都按这个上限拒绝。
 const MaxRetentionDays = 36500
 
+// MaxTokenLimit 是按天/按周/按月 Token 上限允许配置的最大值（防误填溢出）。
+const MaxTokenLimit int64 = 1_000_000_000
+
 // AIOverride 是可持久化的 AI 配置覆盖（指针字段：nil=继承）。
 type AIOverride struct {
-	Enabled     *bool    `json:"enabled,omitempty"`
-	BaseURL     *string  `json:"base_url,omitempty"`
-	APIFormat   *string  `json:"api_format,omitempty"` // openai | anthropic
-	Model       *string  `json:"model,omitempty"`
-	TimeoutMs   *int     `json:"timeout_ms,omitempty"`
-	MaxTokens   *int     `json:"max_tokens,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	Trigger     *string  `json:"trigger,omitempty"`
+	Enabled         *bool    `json:"enabled,omitempty"`
+	BaseURL         *string  `json:"base_url,omitempty"`
+	APIFormat       *string  `json:"api_format,omitempty"` // openai | anthropic
+	Model           *string  `json:"model,omitempty"`
+	TimeoutMs       *int     `json:"timeout_ms,omitempty"`
+	MaxTokens       *int     `json:"max_tokens,omitempty"`
+	Temperature     *float64 `json:"temperature,omitempty"`
+	Trigger         *string  `json:"trigger,omitempty"`
+	TokenLimitDay   *int64   `json:"token_limit_day,omitempty"`
+	TokenLimitWeek  *int64   `json:"token_limit_week,omitempty"`
+	TokenLimitMonth *int64   `json:"token_limit_month,omitempty"`
 }
 
 // Validate 校验 AI 覆盖值（只检查已设置的字段）；非法值在保存时拒绝，
@@ -85,27 +91,42 @@ func (ov AIOverride) Validate() error {
 			return errors.New("trigger 须为 manual、uncovered 或 always")
 		}
 	}
+	for name, v := range map[string]*int64{
+		"token_limit_day":   ov.TokenLimitDay,
+		"token_limit_week":  ov.TokenLimitWeek,
+		"token_limit_month": ov.TokenLimitMonth,
+	} {
+		if v != nil && (*v < 0 || *v > MaxTokenLimit) {
+			return errors.New(name + " 须在 0 到 1000000000 之间")
+		}
+	}
 	return nil
 }
 
 // AI 是合并后的有效配置。
 type AI struct {
-	Enabled     bool
-	BaseURL     string
-	APIFormat   string // openai（默认）| anthropic
-	Model       string
-	APIKey      string // 解密后的有效明文：只用于构造 AI 客户端，不得写入响应/日志/审计
-	TimeoutMs   int
-	MaxTokens   int
-	Temperature float64
-	Trigger     string
+	Enabled         bool
+	BaseURL         string
+	APIFormat       string // openai（默认）| anthropic
+	Model           string
+	APIKey          string // 解密后的有效明文：只用于构造 AI 客户端，不得写入响应/日志/审计
+	TimeoutMs       int
+	MaxTokens       int
+	Temperature     float64
+	Trigger         string
+	TokenLimitDay   int64
+	TokenLimitWeek  int64
+	TokenLimitMonth int64
 	// Source 记录除 APIKey 外每个字段取自哪一层（SourceYAML/SourceGlobal/SourceProject），
 	// 键与 GET /api/admin/settings 响应里 ai 对象的键一致。
 	Source map[string]string
 }
 
 // aiSourceKeys 固定 Source 的键集合与顺序。
-var aiSourceKeys = []string{"enabled", "baseUrl", "apiFormat", "model", "timeoutMs", "maxTokens", "temperature", "trigger"}
+var aiSourceKeys = []string{
+	"enabled", "baseUrl", "apiFormat", "model", "timeoutMs", "maxTokens", "temperature", "trigger",
+	"tokenLimitDay", "tokenLimitWeek", "tokenLimitMonth",
+}
 
 func ScopeGlobal() string                { return "global" }
 func ScopeProject(project string) string { return "project:" + project }
@@ -155,15 +176,18 @@ type aiLayer struct{ scope, src string }
 
 func effectiveAIIn(st *store.Store, def config.AIConfig, decrypt func(string) (string, error), layers ...aiLayer) (AI, error) {
 	out := AI{
-		Enabled:     def.Enabled != nil && *def.Enabled,
-		BaseURL:     def.BaseURL,
-		APIFormat:   ai.NormalizeFormat(def.APIFormat),
-		Model:       def.Model,
-		TimeoutMs:   def.TimeoutMs,
-		MaxTokens:   def.MaxTokens,
-		Temperature: def.Temperature,
-		Trigger:     def.Trigger,
-		Source:      make(map[string]string, len(aiSourceKeys)),
+		Enabled:         def.Enabled != nil && *def.Enabled,
+		BaseURL:         def.BaseURL,
+		APIFormat:       ai.NormalizeFormat(def.APIFormat),
+		Model:           def.Model,
+		TimeoutMs:       def.TimeoutMs,
+		MaxTokens:       def.MaxTokens,
+		Temperature:     def.Temperature,
+		Trigger:         def.Trigger,
+		TokenLimitDay:   def.TokenLimitDay,
+		TokenLimitWeek:  def.TokenLimitWeek,
+		TokenLimitMonth: def.TokenLimitMonth,
+		Source:          make(map[string]string, len(aiSourceKeys)),
 	}
 	for _, k := range aiSourceKeys {
 		out.Source[k] = SourceYAML
@@ -200,7 +224,8 @@ func (a AI) ClientConfig() (config.AIConfig, string) {
 	on := a.Enabled
 	return config.AIConfig{Enabled: &on, BaseURL: a.BaseURL, APIFormat: a.APIFormat, Model: a.Model,
 		TimeoutMs: a.TimeoutMs, MaxTokens: a.MaxTokens, Temperature: a.Temperature,
-		Trigger: a.Trigger}, a.APIKey
+		Trigger: a.Trigger, TokenLimitDay: a.TokenLimitDay, TokenLimitWeek: a.TokenLimitWeek,
+		TokenLimitMonth: a.TokenLimitMonth}, a.APIKey
 }
 
 // Validate 检查启用状态下的有效配置是否足够调用模型。
@@ -242,6 +267,15 @@ func apply(out *AI, ov AIOverride, src string) {
 	}
 	if ov.Trigger != nil {
 		out.Trigger, out.Source["trigger"] = *ov.Trigger, src
+	}
+	if ov.TokenLimitDay != nil {
+		out.TokenLimitDay, out.Source["tokenLimitDay"] = *ov.TokenLimitDay, src
+	}
+	if ov.TokenLimitWeek != nil {
+		out.TokenLimitWeek, out.Source["tokenLimitWeek"] = *ov.TokenLimitWeek, src
+	}
+	if ov.TokenLimitMonth != nil {
+		out.TokenLimitMonth, out.Source["tokenLimitMonth"] = *ov.TokenLimitMonth, src
 	}
 }
 

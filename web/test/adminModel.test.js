@@ -1,18 +1,22 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  actionLabel, aiOverridePayload, canSeeTab, componentsToRows, feedbackPayload, isIP, kbPayload,
+  actionLabel, aiOverridePayload, canSeeTab, canTriggerDiagnose, checkTokenQuota,
+  componentsToRows, feedbackPayload, fmtTokens, isIP, kbPayload,
   kbToForm, rulePayload, ruleToForm, rowsToComponents, settingsToForm, sourceLabel, tabsFor,
   validateComponentRows, validateKbForm, validatePassword, validateRuleForm, validateSettingsForm,
   validateUsername,
 } from '../src/adminModel.js'
 
-test('标签页按角色可见：项目管理员没有「管理员」', () => {
+test('标签页按角色可见：项目管理员没有「管理员」，规则与知识库合并为 rulekb', () => {
   const superTabs = tabsFor({ role: 'super' }).map((t) => t.id)
   const pmTabs = tabsFor({ role: 'project' }).map((t) => t.id)
-  assert.equal(superTabs.length, 9)
+  assert.equal(superTabs.length, 8)
   assert.ok(superTabs.includes('admins'))
-  assert.equal(pmTabs.length, 8)
+  assert.ok(superTabs.includes('rulekb'))
+  assert.ok(!superTabs.includes('kb'))
+  assert.ok(!superTabs.includes('rules'))
+  assert.equal(pmTabs.length, 7)
   assert.ok(!pmTabs.includes('admins'))
   assert.ok(canSeeTab({ role: 'super' }, 'admins'))
   assert.ok(!canSeeTab({ role: 'project' }, 'admins'))
@@ -31,6 +35,7 @@ test('settingsToForm：缺省值兜底，不会把 undefined 带进表单', () =
   assert.deepEqual(settingsToForm(null), {
     retentionDays: 0, enabled: false, baseUrl: '', apiFormat: 'openai', model: '', timeoutMs: 20000,
     maxTokens: 2048, temperature: 0, trigger: 'uncovered',
+    tokenLimitDay: 0, tokenLimitWeek: 0, tokenLimitMonth: 0,
   })
   assert.equal(loaded.baseUrl, 'http://yaml/v1')
 })
@@ -76,11 +81,14 @@ test('validateSettingsForm：启用 AI 必须有地址与模型；数值有范�
   assert.deepEqual(validateSettingsForm(loaded), {})
 })
 
-test('组件清单：行与请求体互转（支持中英文逗号、分号、换行、空格）', () => {
-  const rows = componentsToRows([{ name: 'kam', role: 'sip-proxy', ips: ['10.0.0.1', '10.0.0.2'] }])
-  assert.deepEqual(rows, [{ name: 'kam', role: 'sip-proxy', ips: '10.0.0.1, 10.0.0.2' }])
-  assert.deepEqual(rowsToComponents([{ name: ' kam ', role: 'nat', ips: '10.0.0.1，10.0.0.2;\n10.0.0.3' }, { name: 'x', ips: '' }]), [
-    { name: 'kam', role: 'nat', ips: ['10.0.0.1', '10.0.0.2', '10.0.0.3'] },
+test('组件清单：行与请求体互转（支持中英文逗号、SIP端口与绑定Agent）', () => {
+  const rows = componentsToRows([{ name: 'kam', role: 'sip-proxy', ips: ['10.0.0.1', '10.0.0.2'], sipPorts: [5060], agentId: 'host-1' }])
+  assert.deepEqual(rows, [{ name: 'kam', role: 'sip-proxy', ips: '10.0.0.1, 10.0.0.2', sipPorts: '5060', agentId: 'host-1' }])
+  assert.deepEqual(rowsToComponents([
+    { name: ' kam ', role: 'nat', ips: '10.0.0.1，10.0.0.2;\n10.0.0.3', sipPorts: '5060, 5080', agentId: 'edge-1' },
+    { name: 'x', ips: '' },
+  ]), [
+    { name: 'kam', role: 'nat', ips: ['10.0.0.1', '10.0.0.2', '10.0.0.3'], sipPorts: [5060, 5080], agentId: 'edge-1' },
     { name: 'x', role: 'endpoint', ips: [] },
   ])
   assert.deepEqual(componentsToRows(null), [])
@@ -133,8 +141,32 @@ test('知识库与反馈：表单互转', () => {
     fingerprint: '症状指纹不能为空', rootCause: '根因不能为空',
   })
   assert.deepEqual(validateKbForm(kbToForm(entry), { requireFingerprint: false }), {})
-  assert.deepEqual(feedbackPayload({ rootCause: ' r ', component: ' c', notes: '', writeRule: 1 }),
-    { rootCause: 'r', component: 'c', notes: '', writeRule: true })
+  assert.deepEqual(feedbackPayload({ rootCause: ' r ', component: ' c', notes: ' n ' }),
+    { rootCause: 'r', component: 'c', notes: 'n' })
+})
+
+test('M10：Token 配额校验（按天/按周/按月）与诊断防重门控', () => {
+  assert.equal(fmtTokens(12345), '12,345')
+  assert.equal(checkTokenQuota({ day: { totalTokens: 1000 }, week: { totalTokens: 2000 }, month: { totalTokens: 3000 } },
+    { tokenLimitDay: 5000, tokenLimitWeek: 2000, tokenLimitMonth: 10000 }).period, 'week')
+  assert.equal(checkTokenQuota({ day: { totalTokens: 500 }, week: { totalTokens: 500 }, month: { totalTokens: 500 } },
+    { tokenLimitDay: 1000, tokenLimitWeek: 2000, tokenLimitMonth: 5000 }).exceeded, false)
+
+  // 未启用 / 超限 / 诊断中（queued/running）一律不允许触发
+  assert.equal(canTriggerDiagnose(null, false, '').allowed, false)
+  assert.equal(canTriggerDiagnose({ quota: { exceeded: true, message: '达日上限' } }, true, '新现象').mode, 'quota')
+  assert.equal(canTriggerDiagnose({ status: 'queued' }, true, '').mode, 'busy')
+  assert.equal(canTriggerDiagnose({ status: 'running' }, true, '新现象').mode, 'busy')
+
+  // 已诊断过：未提供新现象 / 相同现象 → 禁止；提供新现象 → 允许重新诊断
+  assert.equal(canTriggerDiagnose({ status: 'done', lastSymptom: '单通' }, true, '').mode, 'need_info')
+  assert.equal(canTriggerDiagnose({ status: 'done', lastSymptom: '单通' }, true, '单通').mode, 'same_info')
+  assert.equal(canTriggerDiagnose({ status: 'done', lastSymptom: '单通' }, true, '被叫听不到杂音').allowed, true)
+
+  // 上次失败（error）允许直接重试
+  assert.equal(canTriggerDiagnose({ status: 'error', error: '500' }, true, '').allowed, true)
+  // 首次诊断允许空现象触发
+  assert.equal(canTriggerDiagnose({ status: '' }, true, '').allowed, true)
 })
 
 test('账号校验与服务端口径一致', () => {

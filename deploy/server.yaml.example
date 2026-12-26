@@ -13,6 +13,10 @@ admin:
   session_hours: 12
   master_key: ""
 
+# M12 采集准入：所有采集入口（gRPC / HEP / WebRTC）只接受已登记的
+# (project, env)——先在管理台「概览」创建项目并「+ 新增环境」，采集侧
+# 上报未登记租户一律拒绝（agent 心跳报错、HEP/Webrtc 返回 403）。
+
 # M8 HEP3 采集入口（可选）：接收 kamailio siptrace / rtpengine Homer 的
 # HEP3/UDP 上报，SIP 转信令、RTCP 转媒体统计，与抓包 agent 汇到同一管线。
 # 单组件二选一（同一组件不要既跑 agent 又开 HEP，防双计）。

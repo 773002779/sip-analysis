@@ -91,7 +91,7 @@ func TestAdminEnvComponents(t *testing.T) {
 	if c := listOf(got, "components"); len(c) != 0 {
 		t.Fatalf("未配置时 components 应为空数组: %v", c)
 	}
-	if g := listOf(got, "globalComponents"); len(g) != 1 || g[0].(map[string]any)["Name"] != "kam" {
+	if g := listOf(got, "globalComponents"); len(g) != 1 || g[0].(map[string]any)["name"] != "kam" {
 		t.Fatalf("globalComponents 应为全局清单: %v", g)
 	}
 	if _, ok := inv.For("demo", "lab").ComponentByName("kam-stage"); ok {
@@ -163,12 +163,12 @@ func TestAdminEnvComponents(t *testing.T) {
 		t.Fatalf("保存后应读到 1 个组件: %v", c)
 	}
 	cp := c[0].(map[string]any)
-	ips, _ := cp["IPs"].([]any)
-	if cp["Name"] != "kam-stage" || cp["Role"] != "sip-proxy" || len(ips) != 1 || ips[0] != "172.30.0.10" {
+	ips, _ := cp["ips"].([]any)
+	if cp["name"] != "kam-stage" || cp["role"] != "sip-proxy" || len(ips) != 1 || ips[0] != "172.30.0.10" {
 		t.Fatalf("读回的组件内容错误: %v", cp)
 	}
 	// globalComponents 始终是全局清单，不随环境覆盖变化。
-	if g := listOf(got, "globalComponents"); len(g) != 1 || g[0].(map[string]any)["Name"] != "kam" {
+	if g := listOf(got, "globalComponents"); len(g) != 1 || g[0].(map[string]any)["name"] != "kam" {
 		t.Fatalf("有覆盖时 globalComponents 仍应是全局清单: %v", g)
 	}
 	if cp, ok := inv.For("demo", "lab").ComponentByName("kam-stage"); !ok || cp.Role != "sip-proxy" ||

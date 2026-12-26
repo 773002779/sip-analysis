@@ -43,26 +43,40 @@ func DialSink(addr string) (*GRPCSink, error) {
 // Ingest 上报一个批次；仅在两次尝试之间退避，最后一次失败立即返回，
 // 等待期间响应 ctx 取消（调用方停机时无需等满退避）。
 func (s *GRPCSink) Ingest(ctx context.Context, b *ingestpb.Batch) error {
+	_, err := s.SendBatch(ctx, b)
+	return err
+}
+
+// SendBatch 上报一个批次并返回服务端 Ack（含控制台覆盖后的生效 project/env）。
+func (s *GRPCSink) SendBatch(ctx context.Context, b *ingestpb.Batch) (*ingestpb.Ack, error) {
+	var ack *ingestpb.Ack
 	var err error
 	backoff := sinkBaseBackoff
 	for attempt := 0; attempt < sinkAttempts; attempt++ {
 		actx, cancel := context.WithTimeout(ctx, sinkAttemptTimeout)
-		_, err = s.cli.Send(actx, b)
+		ack, err = s.cli.Send(actx, b)
 		cancel()
 		if err == nil {
-			return nil
+			return ack, nil
 		}
 		if attempt == sinkAttempts-1 {
 			break // 最后一次失败：不再退避，直接交给调用方
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(backoff):
 		}
 		backoff *= 2
 	}
-	return fmt.Errorf("上报失败（%d 次重试）: %w", sinkAttempts, err)
+	return nil, fmt.Errorf("上报失败（%d 次重试）: %w", sinkAttempts, err)
+}
+
+// Heartbeat 上报一次 agent 状态与本机自识别结果，并返回服务端生效的 (project, env)。
+func (s *GRPCSink) Heartbeat(ctx context.Context, req *ingestpb.HeartbeatReq) (*ingestpb.HeartbeatAck, error) {
+	hctx, cancel := context.WithTimeout(ctx, sinkAttemptTimeout)
+	defer cancel()
+	return s.cli.Heartbeat(hctx, req)
 }
 
 // Close 关闭底层连接。

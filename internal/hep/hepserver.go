@@ -11,6 +11,7 @@ package hep
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
 	"strconv"
@@ -83,6 +84,7 @@ type Server struct {
 	mu      sync.Mutex
 	pend    map[string]*pendingBuf // 键 = agentID|project|env
 	lastLog time.Time
+	unregLog map[string]time.Time // 未登记租户的限频日志（键=租户键）
 }
 
 // NewServer 构造 HEP 入口（不监听）。ingest 是落库出口。
@@ -326,6 +328,11 @@ func (s *Server) flushKey(key string) {
 	}
 	if err := s.ingest(parts[0], parts[1], parts[2],
 		pbSIPToRows(sipRecs), pbDeltasToRows(deltas), time.Now()); err != nil {
+		// 未登记租户（M12）属于永久性错误：重试无意义，直接丢弃该批并限频提示。
+		if errors.Is(err, store.ErrTenantNotRegistered) {
+			s.logUnregistered(parts[0] + "/" + parts[1] + "/" + parts[2])
+			return
+		}
 		log.Printf("hep: 批次入库失败（丢弃 %d 条 SIP / %d 条流增量）: %v", len(sipRecs), len(deltas), err)
 	}
 }
@@ -361,6 +368,22 @@ func (s *Server) logLimited(now time.Time) {
 		s.lastLog = now
 		log.Printf("hep: 报文超限丢弃（限速 %d/s）", s.cfg.MaxMsgsPerSec)
 	}
+}
+
+// logUnregistered 限频打印未登记租户提示（每租户键 10s 一次）：capture-id
+// 映射的 (project, env) 未在服务端登记，数据无法落库。
+func (s *Server) logUnregistered(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unregLog == nil {
+		s.unregLog = map[string]time.Time{}
+	}
+	now := time.Now()
+	if t, ok := s.unregLog[key]; ok && now.Sub(t) < 10*time.Second {
+		return
+	}
+	s.unregLog[key] = now
+	log.Printf("hep: 租户 %s 未在服务端登记（先在管理台创建项目与环境，或将 capture-id 指到已登记租户），本批数据已丢弃", key)
 }
 
 // toValidUTF8 与 agent 同口径：HEP 打破「wire 生产侧是 agent」的前提，

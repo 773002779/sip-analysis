@@ -9,6 +9,7 @@ import (
 
 	"siptrace/internal/config"
 	"siptrace/internal/dialog"
+	"siptrace/internal/media"
 	"siptrace/internal/rules"
 	"siptrace/internal/store"
 )
@@ -854,8 +855,80 @@ func TestAppendRelayViewsReturnsViews(t *testing.T) {
 			found = true
 		}
 	}
-	if !found {
-		t.Fatalf("返回的视图应包含 relay 中继视图（M9 修复）：hops=%v", hopNames(out))
+		if !found {
+			t.Fatalf("返回的视图应包含 relay 中继视图（M9 修复）：hops=%v", hopNames(out))
+		}
+	}
+
+// TestAppendRelayViewsFiltersUnrelatedAndStaleStreams M9.3 回归：
+// appendRelayViews 必须要求两端端口同时匹配且时间窗重叠，防止 rtpengine
+// 复用端口把其它通话或几小时前的历史流混入本通话；同时保留本通话的精确
+// RTCP 流（两端 +1）与 NAT 伪装 RTCP 流（NAT 组件 IP + 端口 +1）。
+func TestAppendRelayViewsFiltersUnrelatedAndStaleStreams(t *testing.T) {
+	st := openTestStore(t)
+	cfg := testServerConfig()
+	rt := NewRuntime(st, cfg)
+	now := time.UnixMilli(1_798_215_000_000)
+
+	// 通话时间窗：[1_798_214_984_000 .. 1_798_215_012_000]
+	tStart := int64(1_798_214_984_000)
+	tEnd := int64(1_798_215_012_000)
+	views := []hopView{{
+		hop: "ua-b",
+		call: &dialog.Call{
+			CallID:    "b-leg",
+			StartedAt: time.UnixMilli(tStart),
+			EndedAt:   time.UnixMilli(tEnd),
+		},
+		ruleLegs: []media.LegRow{{
+			LocalEP:  "172.20.0.30:30036",
+			RemoteEP: "172.21.0.3:5644",
+			Codec:    "PCMU/8000",
+		}},
+	}}
+	if err := st.TouchAgentSrc("default", "default", "rtpengine", store.AgentSrcHEP, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutEnvConfig("default", "default", []config.Component{
+		{Name: "rtpengine", Role: config.RoleMediaRelay, IPs: []string{"172.20.0.30"}},
+		{Name: "natsim", Role: config.RoleNAT, IPs: []string{"172.20.0.50"}},
+		{Name: "ua-a", Role: config.RoleEndpoint, IPs: []string{"172.20.0.101"}},
+		{Name: "ua-b", Role: config.RoleEndpoint, IPs: []string{"172.21.0.3"}},
+	}, "t", now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	rt.InventoryProvider().Invalidate("default", "default")
+
+	deltas := []store.HopStreamRow{
+		// 1) 本通话 NAT 伪装 RTCP（.50:5645 -> .30:30037，端口均 +1 且时间窗重叠）：应保留
+		{SrcIP: "172.20.0.50", SrcPort: 5645, DstIP: "172.20.0.30", DstPort: 30037,
+			SSRC: 1, Packets: 2501, FirstTs: tStart + 1000, LastTs: tEnd - 500},
+		// 2) 无关通话单端误命中（ua-a .101:15931 -> .30:30053，30053 离 30036 差 17；
+		// 即使离 30054 差 1，另一端 .101:15931 也不匹配）：应拒绝
+		{SrcIP: "172.20.0.101", SrcPort: 15931, DstIP: "172.20.0.30", DstPort: 30053,
+			SSRC: 2, Packets: 3754, FirstTs: tStart + 1000, LastTs: tEnd - 500},
+		// 3) 几小时前旧通话复用同端口（两端端口完全相同但时间窗早 2 天）：应拒绝
+		{SrcIP: "172.21.0.3", SrcPort: 5645, DstIP: "172.20.0.30", DstPort: 30037,
+			SSRC: 3, Packets: 9999, FirstTs: tStart - 48*3600*1000, LastTs: tStart - 47*3600*1000},
+	}
+	if err := rt.IngestHEP("rtpengine", "default", "default", nil, deltas, now); err != nil {
+		t.Fatal(err)
+	}
+	out, err := rt.appendRelayViews("b-leg", "default", "default", views)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []store.StreamRow
+	for _, v := range out {
+		if v.hop == "rtpengine" {
+			got = v.dbStreams
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("应只保留 1 条本通话 NAT-RTCP 流，实际 %d 条: %+v", len(got), got)
+	}
+	if got[0].SrcIP != "172.20.0.50" || got[0].SrcPort != 5645 || got[0].DstPort != 30037 {
+		t.Fatalf("保留流不符: %+v", got[0])
 	}
 }
 

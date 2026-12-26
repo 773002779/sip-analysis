@@ -11,110 +11,128 @@ import (
 	"siptrace/internal/rules"
 )
 
-// KBEntry 是知识库案例：人工反馈确认的根因。新通话症状指纹命中时
-// 直接展示已知根因（并计为已覆盖，不再送 AI）。按项目隔离：写入空
-// project 落 default，读写都只在本项目内（spec §8：只按项目、不按环境）。
+// KBEntry 是诊断规则知识库条目（含经验案例与内置规则覆盖记录）。
+// 新通话症状指纹命中时直接展示已知根因（并计为已覆盖，不再送 AI）。
+// 按项目隔离：写入空 project 落 default，全局默认落 __global__。
 type KBEntry struct {
-	ID          int64    `json:"id"`
-	Project     string   `json:"project"`
-	Fingerprint string   `json:"fingerprint"`
-	RuleIDs     []string `json:"ruleIds"`
-	Segment     string   `json:"segment,omitempty"`
-	RootCause   string   `json:"rootCause"`
-	Component   string   `json:"component,omitempty"`
-	Notes       string   `json:"notes,omitempty"`
-	SourceCall  string   `json:"sourceCall,omitempty"`
-	HitCount    int      `json:"hitCount"`
-	CreatedAt   int64    `json:"createdAt"`
+	ID            int64    `json:"id"`
+	Project       string   `json:"project"`
+	BuiltinID     string   `json:"builtinId,omitempty"`
+	Title         string   `json:"title,omitempty"`
+	Category      string   `json:"category,omitempty"`
+	Severity      string   `json:"severity,omitempty"`
+	Problem       bool     `json:"problem,omitempty"`
+	Enabled       bool     `json:"enabled"`
+	Fingerprint   string   `json:"fingerprint"`
+	RuleIDs       []string `json:"ruleIds"`
+	Segment       string   `json:"segment,omitempty"`
+	ConditionText string   `json:"conditionText,omitempty"`
+	Explanation   string   `json:"explanation,omitempty"`
+	RootCause     string   `json:"rootCause"`
+	Component     string   `json:"component,omitempty"`
+	Advice        string   `json:"advice,omitempty"`
+	Notes         string   `json:"notes,omitempty"`
+	SourceCall    string   `json:"sourceCall,omitempty"`
+	HitCount      int      `json:"hitCount"`
+	CreatedAt     int64    `json:"createdAt"`
+	UpdatedAt     int64    `json:"updatedAt,omitempty"`
 }
 
-// InsertKB 写入一条人工确认的根因案例（空 project 落 default）。
+// InsertKB 写入一条人工确认的根因案例（空 project 落 default，默认启用）。
 func (s *Store) InsertKB(e KBEntry) (int64, error) {
 	if e.Fingerprint == "" {
 		return 0, errors.New("知识库案例需要非空症状指纹")
 	}
 	ids, _ := json.Marshal(e.RuleIDs)
-	res, err := s.db.Exec(`INSERT INTO kb_entries(project,fingerprint,rule_ids,segment,root_cause,component,notes,source_call,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
-		defaultTenant(e.Project), e.Fingerprint, string(ids), e.Segment, e.RootCause, e.Component, e.Notes, e.SourceCall, e.CreatedAt)
+	res, err := s.db.Exec(`INSERT INTO kb_entries(project,fingerprint,rule_ids,segment,root_cause,component,notes,source_call,created_at,
+		builtin_id,title,category,severity,problem,enabled,condition_text,explanation,advice,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		defaultTenant(e.Project), e.Fingerprint, string(ids), e.Segment, e.RootCause, e.Component, e.Notes, e.SourceCall, e.CreatedAt,
+		e.BuiltinID, e.Title, e.Category, e.Severity, boolInt(e.Problem), 1,
+		e.ConditionText, e.Explanation, e.Advice, e.UpdatedAt)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
-// ListKB 返回某项目的知识库案例（时间倒序）。project 为空表示不过滤
-// （过渡期管理页未带项目参数；M7.4 接口收口后按登录项目取）。
+// ListKB 返回某项目的知识库案例（时间倒序）。project 为空表示不过滤。
 func (s *Store) ListKB(project string) ([]KBEntry, error) {
-	q := `SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
-		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries`
+	q := `SELECT ` + kbSelectCols + ` FROM kb_entries`
 	args := []any{}
 	if project != "" {
 		q += " WHERE project=?"
 		args = append(args, project)
 	}
 	q += " ORDER BY id DESC"
-	return s.scanKB(s.db.Query(q, args...))
+	return scanKBWithEnabled(s.db.Query(q, args...))
 }
 
-// KBByFingerprint 按项目查症状指纹命中的案例（只读，页面展示用）。
-// 传入空 project 视为 default（与写入口径一致）。指纹为空不查询：
-// 无问题结论的通话不参与知识库匹配。
+// KBByFingerprint 按项目查症状指纹命中的非内置案例（包含 enabled 标记，用于支持项目停用遮蔽全局）。
 func (s *Store) KBByFingerprint(project, fp string) ([]KBEntry, error) {
 	if fp == "" {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
-		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries WHERE project=? AND fingerprint=? ORDER BY id`,
+	rows, err := s.db.Query(`SELECT `+kbSelectCols+` FROM kb_entries WHERE project=? AND builtin_id='' AND fingerprint=? ORDER BY id`,
 		defaultTenant(project), fp)
 	if err != nil {
 		return nil, err
 	}
-	return s.scanKB(rows, err)
+	return scanKBWithEnabled(rows, err)
 }
 
-// KBByFingerprintEffective 诊断/展示用的有效知识库匹配：先项目后全局
-// （M9 全局两层）。项目命中直接返回；未命中回落 __global__ 的匹配条目。
-// 全局条目只读展示，命中计数仍只累计到项目层。
+// KBByFingerprintEffective 诊断/展示用的有效规则知识库案例匹配（全量两层继承）：
+//   - 若本项目存在同指纹案例：以本项目为准（若本项目条目全部被停用 enabled=0，则主动屏蔽，不再回落全局）；
+//   - 若本项目无同指纹案例：回落 __global__ 中 enabled=1 的全局默认案例。
 func (s *Store) KBByFingerprintEffective(project, fp string) ([]KBEntry, error) {
-	hits, err := s.KBByFingerprint(project, fp)
-	if err != nil || len(hits) > 0 {
-		return hits, err
+	if fp == "" {
+		return nil, nil
 	}
-	return s.KBByFingerprint(GlobalProject, fp)
-}
-
-// scanKB 把查询结果行解析为 KBEntry 切片（err 非 nil 时原样返回）。
-func (s *Store) scanKB(rows *sql.Rows, err error) ([]KBEntry, error) {
+	local, err := s.KBByFingerprint(project, fp)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []KBEntry
-	for rows.Next() {
-		var e KBEntry
-		var ids string
-		if err := rows.Scan(&e.Project, &e.ID, &e.Fingerprint, &ids, &e.Segment, &e.RootCause,
-			&e.Component, &e.Notes, &e.SourceCall, &e.HitCount, &e.CreatedAt); err != nil {
-			return nil, err
+	if len(local) > 0 {
+		var active []KBEntry
+		for _, e := range local {
+			if e.Enabled {
+				active = append(active, e)
+			}
 		}
-		_ = json.Unmarshal([]byte(ids), &e.RuleIDs)
-		out = append(out, e)
+		return active, nil
 	}
-	return out, rows.Err()
+	globalHits, err := s.KBByFingerprint(GlobalProject, fp)
+	if err != nil {
+		return nil, err
+	}
+	var active []KBEntry
+	for _, e := range globalHits {
+		if e.Enabled {
+			active = append(active, e)
+		}
+	}
+	return active, nil
 }
 
-// BumpKBHits 给本项目指纹命中的全部案例累加命中计数（收尾覆盖度判定
-// 真正“用上”知识库时才计，页面浏览不计数）。
+// BumpKBHits 给有效命中的知识库案例累加命中计数（收尾覆盖度判定
+// 真正“用上”知识库时才计，页面浏览不计数）。与 KBByFingerprintEffective 口径一致：
+// 优先累加项目层命中的条目；项目未命中回落到全局 __global__ 时，累加命中的全局条目
+// （全局条目内容仍保持只读，仅统计命中次数）。
 func (s *Store) BumpKBHits(project, fp string) error {
 	if fp == "" {
 		return nil
 	}
-	_, err := s.db.Exec("UPDATE kb_entries SET hit_count=hit_count+1 WHERE project=? AND fingerprint=?",
-		defaultTenant(project), fp)
-	return err
+	hits, err := s.KBByFingerprintEffective(project, fp)
+	if err != nil || len(hits) == 0 {
+		return err
+	}
+	for _, h := range hits {
+		if _, err := s.db.Exec("UPDATE kb_entries SET hit_count=hit_count+1 WHERE project=? AND id=?",
+			defaultTenant(h.Project), h.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteKB 删除某项目一条知识库案例（带项目条件，避免跨项目越权删除）。
@@ -211,9 +229,7 @@ func (s *Store) DeleteCustomRule(project, id string) error {
 
 // GetKB 读取本项目一条知识库案例；id 不存在或属于其它项目时 ok=false。
 func (s *Store) GetKB(project string, id int64) (KBEntry, bool, error) {
-	out, err := s.scanKB(s.db.Query(`SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
-		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries WHERE project=? AND id=?`, defaultTenant(project), id))
+	out, err := scanKBWithEnabled(s.db.Query(`SELECT `+kbSelectCols+` FROM kb_entries WHERE project=? AND id=?`, defaultTenant(project), id))
 	if err != nil || len(out) == 0 {
 		return KBEntry{}, false, err
 	}
@@ -223,9 +239,7 @@ func (s *Store) GetKB(project string, id int64) (KBEntry, bool, error) {
 // GetKBAny 跨作用域读取一条知识库案例（发布/复制用，仅管理台超管路径）；
 // id 不存在时 ok=false。
 func (s *Store) GetKBAny(id int64) (KBEntry, bool, error) {
-	out, err := s.scanKB(s.db.Query(`SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
-		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries WHERE id=?`, id))
+	out, err := scanKBWithEnabled(s.db.Query(`SELECT `+kbSelectCols+` FROM kb_entries WHERE id=?`, id))
 	if err != nil || len(out) == 0 {
 		return KBEntry{}, false, err
 	}
@@ -233,12 +247,14 @@ func (s *Store) GetKBAny(id int64) (KBEntry, bool, error) {
 }
 
 // UpdateKB 编辑知识库案例的人工字段：命中的规则集合、组件段、根因、责任
-// 组件、备注。指纹与来源通话不可改——指纹决定「同类症状」的匹配，改指纹
-// 等于另建案例。id 不存在或属于其它项目时 ok=false。
+// 组件、备注（及扩展自然语言/启停字段）。指纹与来源通话不可改。
 func (s *Store) UpdateKB(e KBEntry) (bool, error) {
 	ids, _ := json.Marshal(e.RuleIDs)
-	res, err := s.db.Exec(`UPDATE kb_entries SET rule_ids=?,segment=?,root_cause=?,component=?,notes=?
+	res, err := s.db.Exec(`UPDATE kb_entries SET rule_ids=?,segment=?,root_cause=?,component=?,notes=?,
+		title=?,category=?,severity=?,problem=?,enabled=?,condition_text=?,explanation=?,advice=?,updated_at=?
 		WHERE project=? AND id=?`, string(ids), e.Segment, e.RootCause, e.Component, e.Notes,
+		e.Title, e.Category, e.Severity, boolInt(e.Problem), boolInt(e.Enabled),
+		e.ConditionText, e.Explanation, e.Advice, e.UpdatedAt,
 		defaultTenant(e.Project), e.ID)
 	if err != nil {
 		return false, err
@@ -247,19 +263,17 @@ func (s *Store) UpdateKB(e KBEntry) (bool, error) {
 	return n > 0, nil
 }
 
-// SearchKB 按关键字检索本项目知识库案例（指纹/根因/责任组件/备注的子串，
+// SearchKB 按关键字检索本项目知识库案例（指纹/标题/根因/责任组件/备注的子串，
 // 时间倒序）；q 为空时即全部案例。
 func (s *Store) SearchKB(project, q string) ([]KBEntry, error) {
-	query := `SELECT project,id,fingerprint,rule_ids,COALESCE(segment,''),root_cause,
-		COALESCE(component,''),COALESCE(notes,''),COALESCE(source_call,''),hit_count,created_at
-		FROM kb_entries WHERE project=?`
+	query := `SELECT ` + kbSelectCols + ` FROM kb_entries WHERE project=?`
 	args := []any{defaultTenant(project)}
 	if q = strings.TrimSpace(q); q != "" {
 		pat := "%" + q + "%"
-		query += ` AND (fingerprint LIKE ? OR root_cause LIKE ? OR component LIKE ? OR notes LIKE ?)`
-		args = append(args, pat, pat, pat, pat)
+		query += ` AND (fingerprint LIKE ? OR title LIKE ? OR builtin_id LIKE ? OR root_cause LIKE ? OR component LIKE ? OR notes LIKE ? OR advice LIKE ?)`
+		args = append(args, pat, pat, pat, pat, pat, pat, pat)
 	}
-	return s.scanKB(s.db.Query(query+" ORDER BY id DESC", args...))
+	return scanKBWithEnabled(s.db.Query(query+" ORDER BY id DESC", args...))
 }
 
 // GetCustomRule 读取本项目一条自定义规则；不存在或属于其它项目时 ok=false。
@@ -319,7 +333,7 @@ func (s *Store) TakeAIJob(now int64) (string, string, bool, error) {
 	if err != nil {
 		return "", "", false, err
 	}
-	res, err := s.db.Exec("UPDATE ai_jobs SET status='running', updated_at=? WHERE call_id=? AND status='queued'", now, callID)
+	res, err := s.db.Exec("UPDATE ai_jobs SET status='running', attempts=attempts+1, updated_at=? WHERE call_id=? AND status='queued'", now, callID)
 	if err != nil {
 		return "", "", false, err
 	}
@@ -327,6 +341,7 @@ func (s *Store) TakeAIJob(now int64) (string, string, bool, error) {
 	if n == 0 { // 被并发抢走：放弃本轮
 		return "", "", false, nil
 	}
+	_, _ = s.db.Exec("UPDATE calls SET ai_status='running' WHERE call_id=?", callID)
 	return callID, symptom, true, nil
 }
 
@@ -386,6 +401,22 @@ func (s *Store) LoadGroup(callID string) (GroupData, []MsgRow, []LegRow, []Strea
 			g.Findings = append(g.Findings, f)
 		}
 	}
+	// g.Calls 为空时保持原 g.Members（单条未入库通话退回自身）。
+	if len(g.Calls) > 0 {
+		sort.SliceStable(g.Calls, func(i, j int) bool {
+			if g.Calls[i].StartedAt != g.Calls[j].StartedAt {
+				return g.Calls[i].StartedAt < g.Calls[j].StartedAt
+			}
+			return g.Calls[i].CallID < g.Calls[j].CallID
+		})
+		g.Members = make([]string, len(g.Calls))
+		for i, c := range g.Calls {
+			g.Members[i] = c.CallID
+		}
+	}
+	sort.SliceStable(msgs, func(i, j int) bool {
+		return msgs[i].Ts < msgs[j].Ts
+	})
 	return g, msgs, legs, streams, nil
 }
 

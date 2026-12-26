@@ -21,6 +21,7 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 
+	"siptrace/internal/capture"
 	"siptrace/internal/config"
 	"siptrace/internal/server"
 	"siptrace/internal/store"
@@ -226,6 +227,7 @@ func handleAdminEvidenceCall(ev *EvidenceSource, st *store.Store) http.HandlerFu
 		// 设置（Go 的响应头在首次 Write 时提交）。单通话命中包通常很小，
 		// 内存缓冲可控；flush 到响应仍是一次 pcapgo 写。
 		var matched []matchedPacket
+		outLinkType := layers.LinkTypeEthernet
 		for _, ref := range refs {
 			if ref.Project != project || ref.Env != env {
 				continue
@@ -238,14 +240,17 @@ func handleAdminEvidenceCall(ev *EvidenceSource, st *store.Store) http.HandlerFu
 				if err != nil {
 					continue
 				}
-				mp, _ := collectMatchingPackets(f, winLoUs, winHiUs, epIPs)
+				mp, lt, _ := collectMatchingPackets(f, winLoUs, winHiUs, epIPs)
 				f.Close()
+				if len(mp) > 0 && lt != 0 {
+					outLinkType = lt
+				}
 				matched = append(matched, mp...)
 			}
 		}
 		w.Header().Set("X-Siptrace-Matched", strconv.Itoa(len(matched)))
 		pw := pcapgo.NewWriter(w)
-		pw.WriteFileHeader(65536, 1) // Ethernet
+		pw.WriteFileHeader(65536, outLinkType)
 		for _, m := range matched {
 			pw.WritePacket(m.ci, m.data)
 		}
@@ -303,25 +308,26 @@ type matchedPacket struct {
 
 // collectMatchingPackets 读一个 pcap 分片，收集时间窗内且端点 IP 命中的包。
 // pcap 包时间戳单调（抓包环保证），超出上界即停。
-func collectMatchingPackets(f *os.File, winLo, winHiUs int64, eps map[string]bool) ([]matchedPacket, error) {
+func collectMatchingPackets(f *os.File, winLo, winHiUs int64, eps map[string]bool) ([]matchedPacket, layers.LinkType, error) {
 	rd, err := pcapgo.NewReader(f)
 	if err != nil {
-		return nil, err // 头损坏/半写分片：跳过（轮转中被读到的可能性极低）
+		return nil, layers.LinkTypeEthernet, err // 头损坏/半写分片：跳过（轮转中被读到的可能性极低）
 	}
+	decLT := rd.LinkType()
 	var out []matchedPacket
 	for {
 		data, ci, err := rd.ReadPacketData()
 		if err != nil {
-			return out, nil // EOF 或损坏尾包：以已读为准
+			return out, decLT, nil // EOF 或损坏尾包：以已读为准
 		}
 		tsUs := ci.Timestamp.UnixMicro()
 		if tsUs < winLo {
 			continue
 		}
 		if tsUs > winHiUs {
-			return out, nil // 分片按时间滚动：后续只会更晚
+			return out, decLT, nil // 分片按时间滚动：后续只会更晚
 		}
-		if !packetTouches(data, eps) {
+		if !packetTouches(data, decLT, eps) {
 			continue
 		}
 		d := make([]byte, len(data))
@@ -330,12 +336,12 @@ func collectMatchingPackets(f *os.File, winLo, winHiUs int64, eps map[string]boo
 	}
 }
 
-// packetTouches 判断以太网帧的 IPv4/IPv6 源或目的是否在端点集合中。
-func packetTouches(data []byte, eps map[string]bool) bool {
+// packetTouches 判断原始帧（Ethernet 或 Linux SLL）的 IPv4/IPv6 源或目的是否在端点集合中。
+func packetTouches(data []byte, linkType layers.LinkType, eps map[string]bool) bool {
 	if len(eps) == 0 {
 		return true // 无端点信息（如纯回放旧库）：时间窗命中即导出
 	}
-	p := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.NoCopy)
+	p := capture.DecodePacket(data, linkType)
 	if nl := p.NetworkLayer(); nl != nil {
 		f := nl.NetworkFlow()
 		if eps[f.Src().String()] || eps[f.Dst().String()] {

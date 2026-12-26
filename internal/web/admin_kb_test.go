@@ -151,23 +151,22 @@ func TestPublicKBRetired(t *testing.T) {
 	}
 }
 
-// TestAdminKBGlobalScope M9 全局两层（管理台）：__global__ 仅超管可读、
-// 写操作 400；publish 复制到目标项目。
+// TestAdminKBGlobalScope M11 全局两层（管理台）：超管可直接 CRUD 全局默认规则知识库，
+// 项目管理员访问全局仍严格 404 隔离；publish 复制到目标项目。
 func TestAdminKBGlobalScope(t *testing.T) {
 	srv, st, _, pw := newAdminTestEnv(t, config.ServerConfig{})
 	super := superLogin(t, srv, pw)
 	pm := newProjectAdmin(t, srv, super, "pm", "demo")
 	entry := map[string]any{"fingerprint": "R-MEDIA-03@natsim→ua-b", "rootCause": "NAT 会话过期"}
-	// 全局写入（创建/更新/删除）400 只读。
-	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb?project=__global__", super, entry, true); resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("全局创建应 400: %d", resp.StatusCode)
+	// M11：超管可直接创建/更新/删除全局默认条目；项目管理员一律 404。
+	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb?project=__global__", pm, entry, true); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("项目管理员全局创建应 404: %d", resp.StatusCode)
 	}
-	// 超管创建全局条目走 store（发布测试的来源）。
-	id, err := st.InsertKB(store.KBEntry{Project: store.GlobalProject,
-		Fingerprint: entry["fingerprint"].(string), RootCause: "全局根因", CreatedAt: 1})
-	if err != nil {
-		t.Fatal(err)
+	resp, createdOut := doJSON(t, srv, "POST", "/api/admin/kb?project=__global__", super, entry, true)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("超管全局创建应 201: %d", resp.StatusCode)
 	}
+	id := int64(createdOut["id"].(float64))
 	// 全局读：超管 200，项目管理员 404。
 	if resp, _ := doJSON(t, srv, "GET", "/api/admin/kb?project=__global__", super, nil, false); resp.StatusCode != 200 {
 		t.Fatalf("超管读全局应 200: %d", resp.StatusCode)
@@ -175,11 +174,9 @@ func TestAdminKBGlobalScope(t *testing.T) {
 	if resp, _ := doJSON(t, srv, "GET", "/api/admin/kb?project=__global__", pm, nil, false); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("项目管理员读全局应 404: %d", resp.StatusCode)
 	}
-	if resp, _ := doJSON(t, srv, "PUT", "/api/admin/kb/"+fmtInt(id)+"?project=__global__", super, entry, true); resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("全局更新应 400: %d", resp.StatusCode)
-	}
-	if resp, _ := doJSON(t, srv, "DELETE", "/api/admin/kb/"+fmtInt(id)+"?project=__global__", super, nil, true); resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("全局删除应 400: %d", resp.StatusCode)
+	updatedEntry := map[string]any{"fingerprint": "R-MEDIA-03@natsim→ua-b", "rootCause": "全局根因"}
+	if resp, _ := doJSON(t, srv, "PUT", "/api/admin/kb/"+fmtInt(id)+"?project=__global__", super, updatedEntry, true); resp.StatusCode != 200 {
+		t.Fatalf("超管全局更新应 200: %d", resp.StatusCode)
 	}
 	// 发布到项目 demo：目标没有同指纹 → 新建。
 	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb/"+fmtInt(id)+"/publish", super,
@@ -194,6 +191,10 @@ func TestAdminKBGlobalScope(t *testing.T) {
 	if resp, _ := doJSON(t, srv, "POST", "/api/admin/kb/"+fmtInt(id)+"/publish", pm,
 		map[string]string{"project": "demo"}, true); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("项目管理员发布应 404: %d", resp.StatusCode)
+	}
+	// 超管删除全局条目应 200。
+	if resp, _ := doJSON(t, srv, "DELETE", "/api/admin/kb/"+fmtInt(id)+"?project=__global__", super, nil, true); resp.StatusCode != 200 {
+		t.Fatalf("超管全局删除应 200: %d", resp.StatusCode)
 	}
 }
 

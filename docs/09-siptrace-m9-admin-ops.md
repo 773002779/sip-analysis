@@ -14,6 +14,9 @@ M9.1（验收追加）在 M9 基础上补三件事：**AI 接口双格式（Open
 M9.2（验收二轮）修五件：**AI 输出截断报可读错**、**模型 Key 与模型一起配置
 + 一键可用性测试**、**媒体图补组件泳道**、**信令图卡片堆叠与未用组件**、
 **通话列表去 AI 列**（见 §9）。
+M9.3（拓扑专项）修四件：**B2BUA 组详情合并端到端信令/媒体**、**中继流两端
+精确匹配与时间窗过滤**、**信令图排除纯媒体组件与同报文去重**、**分层双向
+媒体拓扑图（FS bridge / rtpengine 媒体对 / NAT 映射 / 双向流量走向）**（见 §10）。
 
 ## 1. 管理台大模型 Key（无代码改动，配置解锁）
 
@@ -254,3 +257,49 @@ JSON 交给 Parse 报出晦涩的 EOF。修复三层：
 
 列表最后一列 `AI`（状态）移除（M9 已去掉按钮，状态列冗余）；AI 状态与
 诊断入口统一在详情页「根因与诊断」面板（页脚提示同步改）。
+
+## 10. M9.3：拓扑深度修复（B2BUA 合并视图、中继防污染、信令纯净列、分层双向媒体图）
+
+以实验室 B2BUA 通话 `7098c4b4-7b20-1240-0496-0242ac140014`（B 腿）与
+`e75ca8f53fa2d854`（A 腿）为例，定位并根治四类拓扑问题：
+
+### 10.1 B2BUA 组详情返回端到端合并视图
+
+- 此前 `GET /api/calls/{id}` 仅把 `LoadGroup` 用于 `topology`，返回给前端的
+  `msgs`/`legs`/`streams` 仍是单腿数据——点开 B 腿时首条 INVITE 变成
+  `freeswitch`，`ua-a` 全程没有请求；
+- 修复：`store.LoadGroup` 将 `g.Calls`/`g.Members` 按 `StartedAt` 升序（A 腿
+  在前、B 腿在后）、合并 `msgs` 按 `Ts` 稳定排序；`handleCallDetail` 返回
+  全组合并后的 `msgs`/`legs`/`streams` 与 `hops`，无论点开哪条腿都呈现完整
+  `ua-a → kamailio → freeswitch → kamailio → natsim → ua-b` 链路。
+
+### 10.2 中继流精准匹配（防跨通话旧流污染）
+
+- 此前 `appendRelayViews` 的 `touchesLegsRelaxed` 用单端 `||` 匹配端口差 ≤2 且
+  未检查通话时间窗，rtpengine 复用端口（30000/30001 等）导致历史通话的数百万
+  包旧流和其它通话的 `ua-a → rtpengine` 流混入本通话，连带污染 `topology.order`；
+- 修复：双端齐全时要求流的两端端口同时满足差 ≤2，至少一端 IP 精确匹配，另一端
+  允许 NAT/中继/B2BUA 组件 IP（精准保留 `natsim` 伪装 RTCP 流）；同时强制要求流
+  时间窗 `[FirstTs, LastTs]` 与通话活跃窗重叠。
+
+### 10.3 信令时间流排除纯媒体组件 + 多采集点去重
+
+- 信令图 `buildLadder` 不再将 `streams` 传入 `deriveColumns`，仅依据实际信令
+  消息（含 L3 透明抓包的 NAT `m.Hop`）按首次出现序出列——纯媒体中继 `rtpengine`
+  彻底不显示在信令图，发起方永远在最左；
+- 同一 SIP 报文被多个采集点（sidecar + HEP）重复捕获时，按 `(CallID, SrcIP, DstIP,
+  方向, 标签, CSeq, Via branch, tags)` 合并为单箭头并汇总采集点，真实重传（不同
+  branch）完整保留；B2BUA 组标签带 `A腿`/`B腿` 前缀，箭头跨越整段起止泳道。
+
+### 10.4 分层双向媒体拓扑图（`MediaTopology.vue` + `mediaTopologyModel.js`）
+
+- 自动识别 RTP 与 RTCP 流（端口 +1 偏移与 NAT 伪装映射），按节点对与腿归属配对
+  成**双向通道**，统一配色：`A→B` 正向流绿、`B→A` 反向流紫、任一方向丢包标红；
+- B2BUA + Media Relay 场景采用双翼分层架构：
+  - 顶层 **FreeSWITCH**（A-leg / B-leg 端点 RTP/RTCP 端口 + 内部 `bridge` 双向虚线）；
+  - 中层 **RTPENGINE**（A-leg / B-leg 媒体对 RTP/RTCP 端口 + 内部选路转发虚线）；
+  - 底层 **A 端点**与 **NAT（MASQUERADE 映射）→ B 端点**；
+  - 每段通道平行绘制正反两条实心箭头（端口、包数、丢包、抖动）及独立 RTCP 胶囊，
+    点击任意流向展开五元组、SSRC、各采集点观测包数与 RTCP 明细；
+- 单腿直连 / 无中继场景回落通用链式分层模式，兼容所有通话形态。
+

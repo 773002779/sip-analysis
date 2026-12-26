@@ -183,6 +183,34 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schemaM9SQL); err != nil {
 		return nil, fmt.Errorf("建表M9: %w", err)
 	}
+	// M10：AI token 用量与流水、agents 心跳运行态、候选建议字段与归属覆盖表。
+	for _, m := range migrateM10 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M10: %w", err)
+		}
+	}
+	if _, err := db.Exec(schemaM10SQL); err != nil {
+		return nil, fmt.Errorf("建表M10: %w", err)
+	}
+	// M11：统一诊断规则知识库、同 IP 多组件候选与 Agent↔组件绑定关系。
+	if err := migrateM11(db); err != nil {
+		return nil, fmt.Errorf("迁移M11: %w", err)
+	}
+	// M12：环境登记表（采集侧先建项目/环境再上报的准入数据面）+ 停采标记列。
+	for _, m := range migrateM12 {
+		if _, err := db.Exec(m); err != nil {
+			if strings.Contains(err.Error(), "duplicate column") {
+				continue
+			}
+			return nil, fmt.Errorf("迁移M12: %w", err)
+		}
+	}
+	if _, err := db.Exec(schemaM12SQL); err != nil {
+		return nil, fmt.Errorf("建表M12: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -821,12 +849,13 @@ func (s *Store) GroupHasProblem(groupID string) (bool, error) {
 }
 
 // UpsertAIJob 入队一次 AI 分析（按 call_id 去重）。相同内容哈希已完成时不重复
-// 入队，由调用方先查 AIJobStatus。symptom 是用户报告的故障现象（可为空），
+// 入队，由调用方先查 GetAIJob / AIJobStatus。symptom 是用户报告的故障现象（可为空），
 // 参与内容哈希——同一通话补充/更换现象会重新入队再诊断。
+// 同步把 calls.ai_status 置为 queued（保留既有 ai_json，避免重诊断期间清空历史结论）。
 func (s *Store) UpsertAIJob(callID, hash, symptom string, now int64) error {
 	// project/env 从 calls 行带入（任务只对已收尾通话入队），供按项目清理/
 	// 统计使用；通话不存在时回落 default/default，避免 NULL。
-	_, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,project,env,hash,status,attempts,error,symptom,created_at,updated_at)
+	if _, err := s.db.Exec(`INSERT INTO ai_jobs(call_id,project,env,hash,status,attempts,error,symptom,created_at,updated_at)
 		VALUES(?,
 			COALESCE((SELECT project FROM calls WHERE call_id=?),'default'),
 			COALESCE((SELECT env FROM calls WHERE call_id=?),'default'),
@@ -834,8 +863,26 @@ func (s *Store) UpsertAIJob(callID, hash, symptom string, now int64) error {
 		ON CONFLICT(call_id) DO UPDATE SET project=excluded.project,env=excluded.env,
 		hash=excluded.hash,status='queued',
 		attempts=0,error='',symptom=excluded.symptom,updated_at=excluded.updated_at`,
-		callID, callID, callID, hash, symptom, now, now)
+		callID, callID, callID, hash, symptom, now, now); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE calls SET ai_status='queued' WHERE call_id=?`, callID)
 	return err
+}
+
+// AIJobInfo 是 ai_jobs 表单通话任务详情（含防重哈希、现象、错误、token 消耗与原始输出）。
+type AIJobInfo struct {
+	CallID           string
+	Hash             string
+	Status           string
+	Symptom          string
+	Error            string
+	PromptTokens     int64
+	CompletionTokens int64
+	TotalTokens      int64
+	Model            string
+	RawOutput        string // 原始输出（截断续写各轮拼接的全文 + 轮次标记），页面展示用
+	UpdatedAt        int64
 }
 
 // AIJobStatus 返回任务内容哈希与状态；无任务时返回空串。
@@ -846,6 +893,49 @@ func (s *Store) AIJobStatus(callID string) (hash, status string, err error) {
 		return "", "", nil
 	}
 	return hash, status, err
+}
+
+// GetAIJob 读取单通话完整 AI 任务记录（不存在时 ok=false）。
+func (s *Store) GetAIJob(callID string) (AIJobInfo, bool, error) {
+	var info AIJobInfo
+	info.CallID = callID
+	err := s.db.QueryRow(`SELECT COALESCE(hash,''),COALESCE(status,''),COALESCE(symptom,''),
+		COALESCE(error,''),COALESCE(prompt_tokens,0),COALESCE(completion_tokens,0),
+		COALESCE(total_tokens,0),COALESCE(model,''),COALESCE(raw_output,''),COALESCE(updated_at,0)
+		FROM ai_jobs WHERE call_id=?`, callID).
+		Scan(&info.Hash, &info.Status, &info.Symptom, &info.Error,
+			&info.PromptTokens, &info.CompletionTokens, &info.TotalTokens, &info.Model, &info.RawOutput, &info.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AIJobInfo{}, false, nil
+	}
+	if err != nil {
+		return AIJobInfo{}, false, err
+	}
+	return info, true, nil
+}
+
+// SetAIJobRawOutput 持久化一次诊断的原始输出（M12）：含截断续写各轮标记的
+// 全文。页面「查看原始输出」与线下排查（<data>/ai_output 文件）共用同一份内容。
+func (s *Store) SetAIJobRawOutput(callID, raw string, now int64) error {
+	_, err := s.db.Exec(`UPDATE ai_jobs SET raw_output=?, updated_at=? WHERE call_id=?`, raw, now, callID)
+	return err
+}
+
+// ResetStaleRunningAIJobs 在服务端启动时清理上次进程退出遗留的 queued/running 任务，
+// 避免重启后通话永久停留在“诊断中”无法再次触发。
+func (s *Store) ResetStaleRunningAIJobs(now int64) (int64, error) {
+	const msg = "服务重启中断，请重新发起诊断"
+	res, err := s.db.Exec(`UPDATE ai_jobs SET status='error', error=?, updated_at=?
+		WHERE status IN ('queued','running')`, msg, now)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := s.db.Exec(`UPDATE calls SET ai_status='error'
+		WHERE ai_status IN ('queued','running')`); err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // SetAIJobStatus 更新任务状态（running/done/error）与错误信息。
@@ -965,14 +1055,16 @@ func (s *Store) listFindings(callID string) ([]FindingRow, error) {
 // 与 HEP RTCP 统计两个来源，单组件二选一切换窗口内两者并存。StreamSrcAgent
 // 是 agent 包级统计（默认、旧行为），StreamSrcHEP 是 RTCP-HEP 统计。
 const (
-	StreamSrcAgent = "agent"
-	StreamSrcHEP   = "hep"
+	StreamSrcAgent  = "agent"
+	StreamSrcHEP    = "hep"
+	StreamSrcWebRTC = "webrtc"
 )
 
-// HopStreamRow 是 agent 上报的跳级 RTP 增量（server 侧累加）。
-// Src 是来源标记：HEP 批次填 StreamSrcHEP；agent 批次填 StreamSrcAgent
-// 或空（空按 agent 处理，兼容 M8 之前的调用方）。
+// HopStreamRow 是 agent/HEP/WebRTC 上报的跳级 RTP 增量（server 侧累加）。
+// Hop 可选：单 Agent 多组件分流时携带目标逻辑组件名，空则由服务端回落 agent_id。
+// Src 是来源标记：HEP 批次填 StreamSrcHEP；WebRTC 填 StreamSrcWebRTC；agent 填 StreamSrcAgent 或空。
 type HopStreamRow struct {
+	Hop              string
 	SrcIP, DstIP     string
 	SrcPort, DstPort int
 	SSRC             uint32
@@ -984,18 +1076,47 @@ type HopStreamRow struct {
 	Src              string
 }
 
-// AgentRow 是已登记 agent 的元信息（含所属租户）。
+// ListEventsByCall 查询通话关联的事件（时间升序）。
+func (s *Store) ListEventsByCall(callID string) ([]EventRow, error) {
+	rows, err := s.db.Query(`SELECT call_id,COALESCE(kind,''),COALESCE(ts,0),COALESCE(detail,''),COALESCE(ref_json,'{}')
+		FROM events WHERE call_id=? ORDER BY ts, id`, callID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EventRow
+	for rows.Next() {
+		var r EventRow
+		if err := rows.Scan(&r.CallID, &r.Kind, &r.Ts, &r.Detail, &r.RefJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// AgentRow 是已登记 agent 的元信息（含所属租户与 M10 心跳运行态）。
 type AgentRow struct {
 	Project, Env  string
 	AgentID, Host string
 	LastSeen      int64
 	Source        string // 采集来源：agent（gRPC sidecar）| hep（HEP3 直报）；M9 前旧行为空
+	Iface         string
+	BPF           string
+	Status        string // capturing | error | ""
+	StatusDetail  string
+	LocalIPs      string // JSON string[]
+	DetectedJSON  string // JSON []DetectedComponent
+	StartedAt     int64
+	Version       string
+	CaptureDisabled bool // M12：控制台停止采集标记（心跳下发，Agent 收到后丢包不落库）
 }
 
 // 采集来源常量：与流来源标记（StreamSrcAgent/StreamSrcHEP）同一套词汇。
 const (
-	AgentSrcGRPC = "agent"
-	AgentSrcHEP  = "hep"
+	AgentSrcGRPC   = "agent"
+	AgentSrcHEP    = "hep"
+	AgentSrcWebRTC = "webrtc"
 )
 
 // UpsertHopStreams 按 (project,env,hop,src_ip,src_port,dst_ip,dst_port,ssrc)
@@ -1119,14 +1240,31 @@ func (s *Store) SetAgentSource(project, env, agentID, source string) error {
 	return err
 }
 
+const agentSelectCols = `project,env,agent_id,COALESCE(host,''),last_seen,COALESCE(source,'agent'),
+	COALESCE(iface,''),COALESCE(bpf,''),COALESCE(status,''),COALESCE(status_detail,''),
+	COALESCE(local_ips,'[]'),COALESCE(detected_json,'[]'),COALESCE(started_at,0),COALESCE(version,''),COALESCE(capture_disabled,0)`
+
 // ListAgents 返回全部租户的全部 agent，按 (project, env, agent_id) 排序。
 func (s *Store) ListAgents() ([]AgentRow, error) {
-	return s.listAgents("SELECT project,env,agent_id,COALESCE(host,''),last_seen,COALESCE(source,'agent') FROM agents ORDER BY project,env,agent_id")
+	return s.listAgents("SELECT " + agentSelectCols + " FROM agents ORDER BY project,env,agent_id")
 }
 
 // ListAgentsByTenant 返回指定租户的 agent，按 agent_id 排序。
 func (s *Store) ListAgentsByTenant(project, env string) ([]AgentRow, error) {
-	return s.listAgents("SELECT project,env,agent_id,COALESCE(host,''),last_seen,COALESCE(source,'agent') FROM agents WHERE project=? AND env=? ORDER BY agent_id", project, env)
+	return s.listAgents("SELECT "+agentSelectCols+" FROM agents WHERE project=? AND env=? ORDER BY agent_id", project, env)
+}
+
+// ListAgentsByProject 返回指定项目下全部环境的 agent，按 (env, agent_id) 排序。
+func (s *Store) ListAgentsByProject(project string) ([]AgentRow, error) {
+	return s.listAgents("SELECT "+agentSelectCols+" FROM agents WHERE project=? ORDER BY env,agent_id", project)
+}
+
+func scanAgentRow(scan func(dest ...any) error) (AgentRow, error) {
+	var a AgentRow
+	err := scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen, &a.Source,
+		&a.Iface, &a.BPF, &a.Status, &a.StatusDetail,
+		&a.LocalIPs, &a.DetectedJSON, &a.StartedAt, &a.Version, &a.CaptureDisabled)
+	return a, err
 }
 
 func (s *Store) listAgents(q string, args ...any) ([]AgentRow, error) {
@@ -1137,8 +1275,8 @@ func (s *Store) listAgents(q string, args ...any) ([]AgentRow, error) {
 	defer rows.Close()
 	var out []AgentRow
 	for rows.Next() {
-		var a AgentRow
-		if err := rows.Scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen, &a.Source); err != nil {
+		a, err := scanAgentRow(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, a)

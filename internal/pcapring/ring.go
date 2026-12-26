@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 )
 
@@ -17,6 +18,7 @@ type Ring struct {
 	mu       sync.Mutex
 	dir      string
 	maxPer   int64
+	linkType layers.LinkType
 	idx      int // 当前分片下标 0/1
 	f        *os.File
 	w        *pcapgo.Writer
@@ -24,10 +26,18 @@ type Ring struct {
 }
 
 func New(dir string, maxBytes int64) (*Ring, error) {
+	return NewWithLinkType(dir, maxBytes, layers.LinkTypeEthernet)
+}
+
+// NewWithLinkType 按指定链路类型（如 Ethernet 或 Linux "any" 的 LinkTypeLinuxSLL）创建证据环。
+func NewWithLinkType(dir string, maxBytes int64, linkType layers.LinkType) (*Ring, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	r := &Ring{dir: dir, maxPer: maxBytes / 2}
+	if linkType == 0 {
+		linkType = layers.LinkTypeEthernet
+	}
+	r := &Ring{dir: dir, maxPer: maxBytes / 2, linkType: linkType}
 	if err := r.openShard(); err != nil {
 		return nil, err
 	}
@@ -49,7 +59,11 @@ func (r *Ring) openShard() error {
 		return err
 	}
 	w := pcapgo.NewWriter(f)
-	if err := w.WriteFileHeader(65536, 1 /*Ethernet*/); err != nil {
+	lt := r.linkType
+	if lt == 0 {
+		lt = layers.LinkTypeEthernet
+	}
+	if err := w.WriteFileHeader(65536, lt); err != nil {
 		f.Close()
 		return err
 	}

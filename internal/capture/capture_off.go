@@ -16,3 +16,8 @@ var ErrReadTimeout = errors.New("read timeout")
 func Open(iface, bpf string) (gopacket.PacketDataSource, func() error, error) {
 	return nil, nil, errors.New("需要 libpcap/Npcap（当前构建不支持 live 抓包）")
 }
+
+// AutoDetectIface 在非 linux 构建上返回不支持错误。
+func AutoDetectIface() (string, error) {
+	return "", errors.New("当前平台不支持自动识别 Linux 网卡（请显式指定 iface）")
+}

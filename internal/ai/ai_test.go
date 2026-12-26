@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -71,12 +72,12 @@ func TestClientCompleteOKAndRetry(t *testing.T) {
 	cfg := config.AIConfig{Enabled: &enabled, BaseURL: srv.URL + "/v1",
 		Model: "m", TimeoutMs: 5000, MaxTokens: 64, Temperature: 0}
 	c := NewClient(cfg)
-	content, err := c.Complete(context.Background(), "sys", "user")
+	res, err := c.Complete(context.Background(), "sys", "user")
 	if err != nil {
 		t.Fatalf("重试后应成功: %v", err)
 	}
-	if !strings.Contains(content, "root_cause") {
-		t.Fatalf("返回内容异常: %q", content)
+	if !strings.Contains(res.Content, "root_cause") {
+		t.Fatalf("返回内容异常: %q", res.Content)
 	}
 	if calls != 2 {
 		t.Fatalf("应恰好重试一次, 实际 %d 次调用", calls)
@@ -112,13 +113,13 @@ func TestClientAnthropicFormat(t *testing.T) {
 		gotVer = r.Header.Get("anthropic-version")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
-		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"ok\",\"confidence\":0.9,\"problem\":true}"}]}`))
+		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"ok\",\"confidence\":0.9,\"problem\":true}"}],"usage":{"input_tokens":321,"output_tokens":89}}`))
 	}))
 	defer srv.Close()
 	on := true
 	c := NewClientWithKey(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
 		APIFormat: "anthropic", Model: "claude-x", TimeoutMs: 5000, MaxTokens: 77}, "sk-key")
-	content, err := c.Complete(context.Background(), "系统提示", "用户数据")
+	res, err := c.Complete(context.Background(), "系统提示", "用户数据")
 	if err != nil {
 		t.Fatalf("anthropic 格式请求失败: %v", err)
 	}
@@ -141,8 +142,11 @@ func TestClientAnthropicFormat(t *testing.T) {
 	if req["max_tokens"] != float64(77) {
 		t.Fatalf("max_tokens 应透传: %v", req["max_tokens"])
 	}
-	if !strings.Contains(content, "root_cause") {
-		t.Fatalf("应返回 content[].text: %q", content)
+	if !strings.Contains(res.Content, "root_cause") {
+		t.Fatalf("应返回 content[].text: %q", res.Content)
+	}
+	if res.Usage.PromptTokens != 321 || res.Usage.CompletionTokens != 89 || res.Usage.TotalTokens != 410 {
+		t.Fatalf("anthropic usage 解析错误: %+v", res.Usage)
 	}
 }
 
@@ -394,5 +398,82 @@ func TestParseTruncatedHint(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "max_tokens") {
 		t.Fatalf("报错应提示调大 max_tokens: %v", err)
+	}
+}
+
+// TestCompleteWithContinuation 输出在 max_tokens 处被截断时自动续写（M12）：
+// 首轮返回半截 JSON（finish_reason=length），续写轮返回剩余部分，拼接后应为
+// 完整 JSON 且 usage 是两轮合计。
+func TestCompleteWithContinuation(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		if calls == 1 {
+			// 首轮：截断（半截 JSON）
+			w.Write([]byte(`{"choices":[{"message":{"content":"{\"root_cause\":\"网关不可达\","},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}`))
+			return
+		}
+		// 续写轮：请求里应带 assistant 已生成内容
+		hasAssistant := false
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if mm["role"] == "assistant" {
+				hasAssistant = true
+			}
+		}
+		if !hasAssistant {
+			t.Errorf("续写轮请求应携带 assistant 已生成内容")
+		}
+		w.Write([]byte(`{"choices":[{"message":{"content":"\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":10,"total_tokens":160}}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	content, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("续写后应成功: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("应调用 2 轮，got %d", calls)
+	}
+	if len(rounds) != 2 {
+		t.Fatalf("应记录 2 轮原始输出, got %d", len(rounds))
+	}
+	d, perr := Parse(content)
+	if perr != nil {
+		t.Fatalf("拼接后的输出应是完整 JSON: %v\n%s", perr, content)
+	}
+	if d.RootCause != "网关不可达" || d.Segment != "a→b" {
+		t.Fatalf("拼接内容不完整: %+v", d)
+	}
+	if usage.TotalTokens != 280 {
+		t.Fatalf("usage 应为两轮合计 280, got %d", usage.TotalTokens)
+	}
+}
+
+// TestCompleteWithContinuationExhausted 持续截断超过最大轮数后应报截断错误，
+// 且 Partial 携带已拼接内容。
+func TestCompleteWithContinuationExhausted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"片段"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		Model: "m", TimeoutMs: 5000, MaxTokens: 16})
+	_, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	var terr *TruncatedError
+	if !errors.As(err, &terr) {
+		t.Fatalf("超轮数后应报 TruncatedError, got %v", err)
+	}
+	if len(rounds) != MaxContinuationRounds+1 {
+		t.Fatalf("应有 %d 轮, got %d", MaxContinuationRounds+1, len(rounds))
+	}
+	if usage.TotalTokens != 15*(MaxContinuationRounds+1) {
+		t.Fatalf("usage 应为全部轮次合计, got %d", usage.TotalTokens)
 	}
 }

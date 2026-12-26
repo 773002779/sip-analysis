@@ -194,6 +194,7 @@ type SipRecord struct {
 	Raw           string                 `protobuf:"bytes,7,opt,name=raw,proto3" json:"raw,omitempty"`                         // SIP 原文（server 侧据此解析 SDP）
 	DstIp         string                 `protobuf:"bytes,8,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`        // 目的 IP：时间线展示「源 → 目的」
 	DstPort       int32                  `protobuf:"varint,9,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"` // 目的端口（信令通常 5060）
+	Component     string                 `protobuf:"bytes,10,opt,name=component,proto3" json:"component,omitempty"`            // M11：单 agent 多组件分流时该条信令归属的组件名（hop），空则回落 agent_id
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -291,6 +292,13 @@ func (x *SipRecord) GetDstPort() int32 {
 	return 0
 }
 
+func (x *SipRecord) GetComponent() string {
+	if x != nil {
+		return x.Component
+	}
+	return ""
+}
+
 type StreamDelta struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SrcIp         string                 `protobuf:"bytes,1,opt,name=src_ip,json=srcIp,proto3" json:"src_ip,omitempty"`
@@ -305,6 +313,7 @@ type StreamDelta struct {
 	AvgJitterMs   float64                `protobuf:"fixed64,10,opt,name=avg_jitter_ms,json=avgJitterMs,proto3" json:"avg_jitter_ms,omitempty"`
 	FirstTsMs     int64                  `protobuf:"varint,11,opt,name=first_ts_ms,json=firstTsMs,proto3" json:"first_ts_ms,omitempty"`
 	LastTsMs      int64                  `protobuf:"varint,12,opt,name=last_ts_ms,json=lastTsMs,proto3" json:"last_ts_ms,omitempty"`
+	Component     string                 `protobuf:"bytes,13,opt,name=component,proto3" json:"component,omitempty"` // M11：单 agent 多组件分流时该条流归属的组件名（hop），空则回落 agent_id
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -423,9 +432,18 @@ func (x *StreamDelta) GetLastTsMs() int64 {
 	return 0
 }
 
+func (x *StreamDelta) GetComponent() string {
+	if x != nil {
+		return x.Component
+	}
+	return ""
+}
+
 type Ack struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Accepted      int64                  `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"` // 本次被接受的记录数（去重后仍按收到数计）
+	Project       string                 `protobuf:"bytes,2,opt,name=project,proto3" json:"project,omitempty"`    // 生效的项目（控制台改归属后下发给 agent 热更新）
+	Env           string                 `protobuf:"bytes,3,opt,name=env,proto3" json:"env,omitempty"`            // 生效的环境
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -467,6 +485,394 @@ func (x *Ack) GetAccepted() int64 {
 	return 0
 }
 
+func (x *Ack) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *Ack) GetEnv() string {
+	if x != nil {
+		return x.Env
+	}
+	return ""
+}
+
+// DetectedComponent 是 agent 在当前主机/容器 netns 内自动识别到的组件候选。
+type DetectedComponent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ip            string                 `protobuf:"bytes,1,opt,name=ip,proto3" json:"ip,omitempty"`                                      // 主网卡 IP（向后兼容字段）
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`                                  // 推测组件名（如 freeswitch / kamailio / rtpengine）
+	Role          string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`                                  // 推测角色（sip-proxy / b2bua / media-relay / nat / endpoint）
+	Ports         []int32                `protobuf:"varint,4,rep,packed,name=ports,proto3" json:"ports,omitempty"`                        // 发现的监听端口（如 5060, 5080）
+	Evidence      string                 `protobuf:"bytes,5,opt,name=evidence,proto3" json:"evidence,omitempty"`                          // 识别依据（如 进程 freeswitch / UDP 5060 监听）
+	ComponentId   string                 `protobuf:"bytes,6,opt,name=component_id,json=componentId,proto3" json:"component_id,omitempty"` // M11：稳定组件标识（用于区分同 IP 不同端口的多组件）
+	Ips           []string               `protobuf:"bytes,7,rep,name=ips,proto3" json:"ips,omitempty"`                                    // M11：该组件绑定的全部 IP 列表
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DetectedComponent) Reset() {
+	*x = DetectedComponent{}
+	mi := &file_ingest_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DetectedComponent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DetectedComponent) ProtoMessage() {}
+
+func (x *DetectedComponent) ProtoReflect() protoreflect.Message {
+	mi := &file_ingest_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DetectedComponent.ProtoReflect.Descriptor instead.
+func (*DetectedComponent) Descriptor() ([]byte, []int) {
+	return file_ingest_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *DetectedComponent) GetIp() string {
+	if x != nil {
+		return x.Ip
+	}
+	return ""
+}
+
+func (x *DetectedComponent) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DetectedComponent) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *DetectedComponent) GetPorts() []int32 {
+	if x != nil {
+		return x.Ports
+	}
+	return nil
+}
+
+func (x *DetectedComponent) GetEvidence() string {
+	if x != nil {
+		return x.Evidence
+	}
+	return ""
+}
+
+func (x *DetectedComponent) GetComponentId() string {
+	if x != nil {
+		return x.ComponentId
+	}
+	return ""
+}
+
+func (x *DetectedComponent) GetIps() []string {
+	if x != nil {
+		return x.Ips
+	}
+	return nil
+}
+
+// ComponentRule 是服务端经 HeartbeatAck 下发给 agent 的按组件分流采集规则（热生效）。
+type ComponentRule struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Role          string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
+	Ips           []string               `protobuf:"bytes,3,rep,name=ips,proto3" json:"ips,omitempty"`
+	SipPorts      []int32                `protobuf:"varint,4,rep,packed,name=sip_ports,json=sipPorts,proto3" json:"sip_ports,omitempty"`
+	RtpPorts      []int32                `protobuf:"varint,5,rep,packed,name=rtp_ports,json=rtpPorts,proto3" json:"rtp_ports,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ComponentRule) Reset() {
+	*x = ComponentRule{}
+	mi := &file_ingest_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ComponentRule) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ComponentRule) ProtoMessage() {}
+
+func (x *ComponentRule) ProtoReflect() protoreflect.Message {
+	mi := &file_ingest_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ComponentRule.ProtoReflect.Descriptor instead.
+func (*ComponentRule) Descriptor() ([]byte, []int) {
+	return file_ingest_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ComponentRule) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ComponentRule) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *ComponentRule) GetIps() []string {
+	if x != nil {
+		return x.Ips
+	}
+	return nil
+}
+
+func (x *ComponentRule) GetSipPorts() []int32 {
+	if x != nil {
+		return x.SipPorts
+	}
+	return nil
+}
+
+func (x *ComponentRule) GetRtpPorts() []int32 {
+	if x != nil {
+		return x.RtpPorts
+	}
+	return nil
+}
+
+// HeartbeatReq 是 agent 启动即报与周期心跳载荷。
+type HeartbeatReq struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	AgentId            string                 `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	Host               string                 `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"`
+	Project            string                 `protobuf:"bytes,3,opt,name=project,proto3" json:"project,omitempty"`
+	Env                string                 `protobuf:"bytes,4,opt,name=env,proto3" json:"env,omitempty"`
+	Iface              string                 `protobuf:"bytes,5,opt,name=iface,proto3" json:"iface,omitempty"`
+	Bpf                string                 `protobuf:"bytes,6,opt,name=bpf,proto3" json:"bpf,omitempty"`
+	Status             string                 `protobuf:"bytes,7,opt,name=status,proto3" json:"status,omitempty"` // capturing | error
+	StatusDetail       string                 `protobuf:"bytes,8,opt,name=status_detail,json=statusDetail,proto3" json:"status_detail,omitempty"`
+	Version            string                 `protobuf:"bytes,9,opt,name=version,proto3" json:"version,omitempty"`
+	LocalIps           []string               `protobuf:"bytes,10,rep,name=local_ips,json=localIps,proto3" json:"local_ips,omitempty"`
+	StartedAtMs        int64                  `protobuf:"varint,11,opt,name=started_at_ms,json=startedAtMs,proto3" json:"started_at_ms,omitempty"`
+	DetectedComponents []*DetectedComponent   `protobuf:"bytes,12,rep,name=detected_components,json=detectedComponents,proto3" json:"detected_components,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *HeartbeatReq) Reset() {
+	*x = HeartbeatReq{}
+	mi := &file_ingest_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatReq) ProtoMessage() {}
+
+func (x *HeartbeatReq) ProtoReflect() protoreflect.Message {
+	mi := &file_ingest_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatReq.ProtoReflect.Descriptor instead.
+func (*HeartbeatReq) Descriptor() ([]byte, []int) {
+	return file_ingest_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *HeartbeatReq) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetHost() string {
+	if x != nil {
+		return x.Host
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetEnv() string {
+	if x != nil {
+		return x.Env
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetIface() string {
+	if x != nil {
+		return x.Iface
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetBpf() string {
+	if x != nil {
+		return x.Bpf
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetStatusDetail() string {
+	if x != nil {
+		return x.StatusDetail
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *HeartbeatReq) GetLocalIps() []string {
+	if x != nil {
+		return x.LocalIps
+	}
+	return nil
+}
+
+func (x *HeartbeatReq) GetStartedAtMs() int64 {
+	if x != nil {
+		return x.StartedAtMs
+	}
+	return 0
+}
+
+func (x *HeartbeatReq) GetDetectedComponents() []*DetectedComponent {
+	if x != nil {
+		return x.DetectedComponents
+	}
+	return nil
+}
+
+// HeartbeatAck 回传控制台可能已覆盖的生效项目/环境与该 agent 负责采集的组件分流规则。
+type HeartbeatAck struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Project            string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	Env                string                 `protobuf:"bytes,2,opt,name=env,proto3" json:"env,omitempty"`
+	AssignedComponents []*ComponentRule       `protobuf:"bytes,3,rep,name=assigned_components,json=assignedComponents,proto3" json:"assigned_components,omitempty"`
+	// M12：控制台停止采集标记。true 时 agent 应丢弃抓到的信令与媒体包
+	//（不组批、不上报），仅继续心跳；恢复 false 后自动继续上报。
+	CaptureDisabled bool `protobuf:"varint,4,opt,name=capture_disabled,json=captureDisabled,proto3" json:"capture_disabled,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *HeartbeatAck) Reset() {
+	*x = HeartbeatAck{}
+	mi := &file_ingest_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatAck) ProtoMessage() {}
+
+func (x *HeartbeatAck) ProtoReflect() protoreflect.Message {
+	mi := &file_ingest_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatAck.ProtoReflect.Descriptor instead.
+func (*HeartbeatAck) Descriptor() ([]byte, []int) {
+	return file_ingest_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *HeartbeatAck) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *HeartbeatAck) GetEnv() string {
+	if x != nil {
+		return x.Env
+	}
+	return ""
+}
+
+func (x *HeartbeatAck) GetAssignedComponents() []*ComponentRule {
+	if x != nil {
+		return x.AssignedComponents
+	}
+	return nil
+}
+
+func (x *HeartbeatAck) GetCaptureDisabled() bool {
+	if x != nil {
+		return x.CaptureDisabled
+	}
+	return false
+}
+
 var File_ingest_proto protoreflect.FileDescriptor
 
 const file_ingest_proto_rawDesc = "" +
@@ -485,7 +891,7 @@ const file_ingest_proto_rawDesc = "" +
 	"\fPacketRecord\x12\x13\n" +
 	"\x05ts_us\x18\x01 \x01(\x03R\x04tsUs\x12\x19\n" +
 	"\borig_len\x18\x02 \x01(\rR\aorigLen\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"\xe3\x01\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\x81\x02\n" +
 	"\tSipRecord\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x13\n" +
 	"\x05ts_ms\x18\x02 \x01(\x03R\x04tsMs\x12\x16\n" +
@@ -496,7 +902,9 @@ const file_ingest_proto_rawDesc = "" +
 	"\x06src_ip\x18\x06 \x01(\tR\x05srcIp\x12\x10\n" +
 	"\x03raw\x18\a \x01(\tR\x03raw\x12\x15\n" +
 	"\x06dst_ip\x18\b \x01(\tR\x05dstIp\x12\x19\n" +
-	"\bdst_port\x18\t \x01(\x05R\adstPort\"\xd7\x02\n" +
+	"\bdst_port\x18\t \x01(\x05R\adstPort\x12\x1c\n" +
+	"\tcomponent\x18\n" +
+	" \x01(\tR\tcomponent\"\xf5\x02\n" +
 	"\vStreamDelta\x12\x15\n" +
 	"\x06src_ip\x18\x01 \x01(\tR\x05srcIp\x12\x15\n" +
 	"\x06dst_ip\x18\x02 \x01(\tR\x05dstIp\x12\x19\n" +
@@ -511,11 +919,48 @@ const file_ingest_proto_rawDesc = "" +
 	" \x01(\x01R\vavgJitterMs\x12\x1e\n" +
 	"\vfirst_ts_ms\x18\v \x01(\x03R\tfirstTsMs\x12\x1c\n" +
 	"\n" +
-	"last_ts_ms\x18\f \x01(\x03R\blastTsMs\"!\n" +
+	"last_ts_ms\x18\f \x01(\x03R\blastTsMs\x12\x1c\n" +
+	"\tcomponent\x18\r \x01(\tR\tcomponent\"M\n" +
 	"\x03Ack\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\x03R\baccepted2D\n" +
+	"\baccepted\x18\x01 \x01(\x03R\baccepted\x12\x18\n" +
+	"\aproject\x18\x02 \x01(\tR\aproject\x12\x10\n" +
+	"\x03env\x18\x03 \x01(\tR\x03env\"\xb2\x01\n" +
+	"\x11DetectedComponent\x12\x0e\n" +
+	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\x12\x14\n" +
+	"\x05ports\x18\x04 \x03(\x05R\x05ports\x12\x1a\n" +
+	"\bevidence\x18\x05 \x01(\tR\bevidence\x12!\n" +
+	"\fcomponent_id\x18\x06 \x01(\tR\vcomponentId\x12\x10\n" +
+	"\x03ips\x18\a \x03(\tR\x03ips\"\x83\x01\n" +
+	"\rComponentRule\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
+	"\x04role\x18\x02 \x01(\tR\x04role\x12\x10\n" +
+	"\x03ips\x18\x03 \x03(\tR\x03ips\x12\x1b\n" +
+	"\tsip_ports\x18\x04 \x03(\x05R\bsipPorts\x12\x1b\n" +
+	"\trtp_ports\x18\x05 \x03(\x05R\brtpPorts\"\x81\x03\n" +
+	"\fHeartbeatReq\x12\x19\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x12\n" +
+	"\x04host\x18\x02 \x01(\tR\x04host\x12\x18\n" +
+	"\aproject\x18\x03 \x01(\tR\aproject\x12\x10\n" +
+	"\x03env\x18\x04 \x01(\tR\x03env\x12\x14\n" +
+	"\x05iface\x18\x05 \x01(\tR\x05iface\x12\x10\n" +
+	"\x03bpf\x18\x06 \x01(\tR\x03bpf\x12\x16\n" +
+	"\x06status\x18\a \x01(\tR\x06status\x12#\n" +
+	"\rstatus_detail\x18\b \x01(\tR\fstatusDetail\x12\x18\n" +
+	"\aversion\x18\t \x01(\tR\aversion\x12\x1b\n" +
+	"\tlocal_ips\x18\n" +
+	" \x03(\tR\blocalIps\x12\"\n" +
+	"\rstarted_at_ms\x18\v \x01(\x03R\vstartedAtMs\x12V\n" +
+	"\x13detected_components\x18\f \x03(\v2%.siptrace.ingest.v1.DetectedComponentR\x12detectedComponents\"\xb9\x01\n" +
+	"\fHeartbeatAck\x12\x18\n" +
+	"\aproject\x18\x01 \x01(\tR\aproject\x12\x10\n" +
+	"\x03env\x18\x02 \x01(\tR\x03env\x12R\n" +
+	"\x13assigned_components\x18\x03 \x03(\v2!.siptrace.ingest.v1.ComponentRuleR\x12assignedComponents\x12)\n" +
+	"\x10capture_disabled\x18\x04 \x01(\bR\x0fcaptureDisabled2\x95\x01\n" +
 	"\x06Ingest\x12:\n" +
-	"\x04Send\x12\x19.siptrace.ingest.v1.Batch\x1a\x17.siptrace.ingest.v1.AckB\x1cZ\x1asiptrace/internal/ingestpbb\x06proto3"
+	"\x04Send\x12\x19.siptrace.ingest.v1.Batch\x1a\x17.siptrace.ingest.v1.Ack\x12O\n" +
+	"\tHeartbeat\x12 .siptrace.ingest.v1.HeartbeatReq\x1a .siptrace.ingest.v1.HeartbeatAckB\x1cZ\x1asiptrace/internal/ingestpbb\x06proto3"
 
 var (
 	file_ingest_proto_rawDescOnce sync.Once
@@ -529,25 +974,33 @@ func file_ingest_proto_rawDescGZIP() []byte {
 	return file_ingest_proto_rawDescData
 }
 
-var file_ingest_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_ingest_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_ingest_proto_goTypes = []any{
-	(*Batch)(nil),        // 0: siptrace.ingest.v1.Batch
-	(*PacketRecord)(nil), // 1: siptrace.ingest.v1.PacketRecord
-	(*SipRecord)(nil),    // 2: siptrace.ingest.v1.SipRecord
-	(*StreamDelta)(nil),  // 3: siptrace.ingest.v1.StreamDelta
-	(*Ack)(nil),          // 4: siptrace.ingest.v1.Ack
+	(*Batch)(nil),             // 0: siptrace.ingest.v1.Batch
+	(*PacketRecord)(nil),      // 1: siptrace.ingest.v1.PacketRecord
+	(*SipRecord)(nil),         // 2: siptrace.ingest.v1.SipRecord
+	(*StreamDelta)(nil),       // 3: siptrace.ingest.v1.StreamDelta
+	(*Ack)(nil),               // 4: siptrace.ingest.v1.Ack
+	(*DetectedComponent)(nil), // 5: siptrace.ingest.v1.DetectedComponent
+	(*ComponentRule)(nil),     // 6: siptrace.ingest.v1.ComponentRule
+	(*HeartbeatReq)(nil),      // 7: siptrace.ingest.v1.HeartbeatReq
+	(*HeartbeatAck)(nil),      // 8: siptrace.ingest.v1.HeartbeatAck
 }
 var file_ingest_proto_depIdxs = []int32{
 	2, // 0: siptrace.ingest.v1.Batch.sip:type_name -> siptrace.ingest.v1.SipRecord
 	3, // 1: siptrace.ingest.v1.Batch.streams:type_name -> siptrace.ingest.v1.StreamDelta
 	1, // 2: siptrace.ingest.v1.Batch.packets:type_name -> siptrace.ingest.v1.PacketRecord
-	0, // 3: siptrace.ingest.v1.Ingest.Send:input_type -> siptrace.ingest.v1.Batch
-	4, // 4: siptrace.ingest.v1.Ingest.Send:output_type -> siptrace.ingest.v1.Ack
-	4, // [4:5] is the sub-list for method output_type
-	3, // [3:4] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	5, // 3: siptrace.ingest.v1.HeartbeatReq.detected_components:type_name -> siptrace.ingest.v1.DetectedComponent
+	6, // 4: siptrace.ingest.v1.HeartbeatAck.assigned_components:type_name -> siptrace.ingest.v1.ComponentRule
+	0, // 5: siptrace.ingest.v1.Ingest.Send:input_type -> siptrace.ingest.v1.Batch
+	7, // 6: siptrace.ingest.v1.Ingest.Heartbeat:input_type -> siptrace.ingest.v1.HeartbeatReq
+	4, // 7: siptrace.ingest.v1.Ingest.Send:output_type -> siptrace.ingest.v1.Ack
+	8, // 8: siptrace.ingest.v1.Ingest.Heartbeat:output_type -> siptrace.ingest.v1.HeartbeatAck
+	7, // [7:9] is the sub-list for method output_type
+	5, // [5:7] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_ingest_proto_init() }
@@ -561,7 +1014,7 @@ func file_ingest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ingest_proto_rawDesc), len(file_ingest_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

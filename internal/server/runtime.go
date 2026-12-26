@@ -65,6 +65,11 @@ func (r *Runtime) CloseEvidence() {
 // Inventory 返回组件清单（测试/诊断用）：默认租户口径，兼容旧调用。
 func (r *Runtime) Inventory() *topology.Inventory { return r.inv.For("default", "default") }
 
+// ErrTenantNotRegistered 表示上报的 (project, env) 未在服务端登记（M12）：
+// 采集侧必须先在管理台创建项目与环境，未登记租户的上报一律拒绝。
+// 哨兵定义在 store（hep/web/server 均已依赖它，避免跨包导入循环）。
+var ErrTenantNotRegistered = store.ErrTenantNotRegistered
+
 // InventoryProvider 暴露清单提供者给 cmd 层装配 Web，与 Runtime 共用同一份缓存。
 func (r *Runtime) InventoryProvider() *topology.InventoryProvider { return r.inv }
 
@@ -94,33 +99,80 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 }
 
 // ingestWithSource 是 Ingest 的实现核心：source 决定 agent 登记来源
-// （agent gRPC / hep 直报）与候选组件的来源标注。落库后把本批观测中
-// 未命中组件清单的 IP 自动登记为候选组件（尽力而为，失败只记日志）。
+// （agent gRPC / hep / webrtc）与候选组件的来源标注。
+// M11 单 Agent 多组件分流：若单条 SipRecord/HopStreamRow 携带合法的 Component(Hop)，
+// 则按该组件名作为 hop 分别落库并自动登记 agent_components 绑定；为空时回落 agentID，
+// 与旧版单组件 Agent / HEP 100% 兼容。
 func (r *Runtime) ingestWithSource(agentID, project, env, source string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
-	// agent 上报自动登记项目（幂等，管理台未预先建项也能出现在元数据里）；
-	// 失败只打日志不阻断上报——登记失败不影响本批数据落库。
-	if err := r.st.EnsureProject(project, now.UnixMilli()); err != nil {
-		log.Printf("登记项目 %s 失败: %v", project, err)
+	// 采集准入（M12）：必须先在服务端登记项目与环境（管理台创建），未登记的
+	// (project, env) 直接拒绝上报——杜绝无主租户随上报自动生成。
+	if ok, err := r.st.ProjectEnvExists(project, env); err != nil {
+		return err
+	} else if !ok {
+		return ErrTenantNotRegistered
 	}
-	// 用新切片而非 sip[:0] 原地复用：避免改写调用方底层数组（后续任务/重试
-	// 可能复用同一批次切片），Hop/租户覆盖只发生在副本上。
+	sipByHop := map[string][]store.MsgRow{}
 	clean := make([]store.MsgRow, 0, len(sip))
+	boundComps := map[string]bool{}
 	for _, m := range sip {
 		if m.CallID == "" {
 			continue // 无 Call-ID 的畸形消息：丢弃（不入脏表、不落库）
 		}
-		m.Hop = agentID
+		hop := agentID
+		if m.Hop != "" && config.ValidateAgentID(m.Hop) == nil {
+			hop = m.Hop
+		}
+		m.Hop = hop
 		m.Project, m.Env = project, env
+		sipByHop[hop] = append(sipByHop[hop], m)
 		clean = append(clean, m)
+		if hop != agentID {
+			boundComps[hop] = true
+		}
 	}
-	if len(clean) > 0 {
-		if err := r.st.SaveMsgsHop(agentID, clean); err != nil {
+	for hop, rows := range sipByHop {
+		if err := r.st.SaveMsgsHop(hop, rows); err != nil {
 			return err
 		}
 	}
 	if len(deltas) > 0 {
-		if err := r.st.UpsertHopStreams(project, env, agentID, deltas); err != nil {
-			return err
+		deltaByHop := map[string][]store.HopStreamRow{}
+		for _, d := range deltas {
+			hop := agentID
+			if d.Hop != "" && config.ValidateAgentID(d.Hop) == nil {
+				hop = d.Hop
+			}
+			d.Hop = hop
+			deltaByHop[hop] = append(deltaByHop[hop], d)
+			if hop != agentID {
+				boundComps[hop] = true
+			}
+		}
+		for hop, rows := range deltaByHop {
+			if err := r.st.UpsertHopStreams(project, env, hop, rows); err != nil {
+				return err
+			}
+		}
+	}
+	// 单 Agent 按组件分流上报时，自动记录 agent_id → component 绑定关系（尽力而为，失败只记日志）。
+	if len(boundComps) > 0 {
+		inv := r.inv.For(project, env)
+		for compName := range boundComps {
+			role := ""
+			var ips []string
+			if inv != nil {
+				if c, ok := inv.ComponentByName(compName); ok {
+					role = c.Role
+					ips = c.IPs
+				}
+			}
+			if err := r.st.UpsertAgentComponent(store.AgentComponentBinding{
+				Project: project, Env: env, AgentID: agentID, ComponentName: compName,
+				Role: role, IPs: ips, SIPPorts: r.invSIPPorts(project, env, compName),
+				Source: "auto", UpdatedAt: now.UnixMilli(),
+			}); err != nil {
+				log.Printf("自动登记 agent_components(%s -> %s) 失败: %v", agentID, compName, err)
+			}
 		}
 	}
 	// agent 上报即视为存活：即便本批没有可落库的信令（纯跳流/全被丢弃）也刷新。
@@ -133,37 +185,18 @@ func (r *Runtime) ingestWithSource(agentID, project, env, source string, sip []s
 		r.lastActive[m.CallID] = now
 	}
 	r.mu.Unlock()
-	// 组件自动登记（M9）：把清单外的观测 IP 收进候选表，管理台确认后生效。
-	// 尽力而为：登记失败不影响本批数据与 Ack。
-	r.registerCandidates(agentID, project, env, source, clean, deltas, now)
 	return nil
 }
 
-// registerCandidates 把本批观测中未命中组件清单的 IP upsert 进候选表。
-// 只在 inv 为 nil 或 IP 未登记时登记（已登记 IP 是正式组件，无需候选）。
-func (r *Runtime) registerCandidates(agentID, project, env, source string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) {
+func (r *Runtime) invSIPPorts(project, env, compName string) []int {
 	inv := r.inv.For(project, env)
-	seen := map[string]bool{}
-	add := func(ip string) {
-		if ip == "" || seen[ip] {
-			return
-		}
-		seen[ip] = true
-		if _, ok := inv.ComponentForIP(ip); ok {
-			return // 已是正式组件
-		}
-		if err := r.st.UpsertComponentCandidate(project, env, ip, agentID, source, now.UnixMilli()); err != nil {
-			log.Printf("登记候选组件失败（%s/%s %s）: %v", project, env, ip, err)
-		}
+	if inv == nil {
+		return nil
 	}
-	for _, m := range sip {
-		add(m.SrcIP)
-		add(m.DstIP)
+	if c, ok := inv.ComponentByName(compName); ok {
+		return c.SIPPorts
 	}
-	for _, d := range deltas {
-		add(d.SrcIP)
-		add(d.DstIP)
-	}
+	return nil
 }
 
 // Dirty 返回最近有活动、待收尾的通话 ID（按字典序，输出确定）。
@@ -233,4 +266,21 @@ func (r *Runtime) IngestHEP(agentID, project, env string, sip []store.MsgRow, de
 		deltas[i].Src = store.StreamSrcHEP
 	}
 	return r.ingestWithSource(agentID, project, env, store.AgentSrcHEP, sip, deltas, now)
+}
+
+// IngestWebRTC 是浏览器 WebRTC 软电话遥测上报的落库入口（M11）：
+// 写入 SIP 信令、RTP 媒体质量统计（src=webrtc）、可选设备/网络遥测事件，并刷新脏表参与收尾诊断。
+func (r *Runtime) IngestWebRTC(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, events []store.EventRow, now time.Time) error {
+	for i := range deltas {
+		deltas[i].Src = store.StreamSrcWebRTC
+	}
+	if err := r.ingestWithSource(agentID, project, env, store.AgentSrcWebRTC, sip, deltas, now); err != nil {
+		return err
+	}
+	if len(events) > 0 {
+		if err := r.st.SaveEvents(events); err != nil {
+			log.Printf("写入 WebRTC 遥测事件失败: %v", err)
+		}
+	}
+	return nil
 }

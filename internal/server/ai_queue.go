@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"siptrace/internal/ai"
@@ -87,10 +91,94 @@ func (q *AIQueue) clientFor(project string) (*ai.Client, error) {
 	return ai.NewClientWithKey(cfg, key), nil
 }
 
-// EnabledFor 返回项目当前是否启用 AI（详情页开关与手动触发共用）。
+// QuotaInfo 描述某项目在按天/按周/按月窗口内的 Token 用量与上限状态。
+type QuotaInfo struct {
+	Exceeded       bool                 `json:"exceeded"`
+	ExceededPeriod string               `json:"exceededPeriod,omitempty"` // day | week | month
+	Message        string               `json:"message,omitempty"`
+	Day            store.AIUsageSummary `json:"day"`
+	Week           store.AIUsageSummary `json:"week"`
+	Month          store.AIUsageSummary `json:"month"`
+	Total          store.AIUsageSummary `json:"total"`
+	LimitDay       int64                `json:"limitDay"`
+	LimitWeek      int64                `json:"limitWeek"`
+	LimitMonth     int64                `json:"limitMonth"`
+}
+
+// QuotaFor 返回某项目当前的按天/按周/按月 Token 用量与是否超限（供详情/管理页展示）。
+func (q *AIQueue) QuotaFor(project string) (QuotaInfo, error) {
+	return q.quotaFor(project, time.Now())
+}
+
+func (q *AIQueue) quotaFor(project string, now time.Time) (QuotaInfo, error) {
+	project = defaultIfEmpty(project)
+	a, err := q.effectiveAI(project)
+	if err != nil {
+		return QuotaInfo{}, err
+	}
+	return q.checkQuota(a, project, now)
+}
+
+func (q *AIQueue) checkQuota(a settings.AI, project string, now time.Time) (QuotaInfo, error) {
+	usage, err := q.st.SumProjectAIUsage(defaultIfEmpty(project), now)
+	if err != nil {
+		return QuotaInfo{}, err
+	}
+	info := QuotaInfo{
+		Day:        usage.Day,
+		Week:       usage.Week,
+		Month:      usage.Month,
+		Total:      usage.Total,
+		LimitDay:   a.TokenLimitDay,
+		LimitWeek:  a.TokenLimitWeek,
+		LimitMonth: a.TokenLimitMonth,
+	}
+	if a.TokenLimitDay > 0 && usage.Day.TotalTokens >= a.TokenLimitDay {
+		info.Exceeded = true
+		info.ExceededPeriod = "day"
+		info.Message = fmt.Sprintf("该项目今日 AI Token 用量已达上限（已用 %d / 上限 %d），已禁止继续使用",
+			usage.Day.TotalTokens, a.TokenLimitDay)
+		return info, fmt.Errorf("%w：%s", ai.ErrTokenLimitExceeded, info.Message)
+	}
+	if a.TokenLimitWeek > 0 && usage.Week.TotalTokens >= a.TokenLimitWeek {
+		info.Exceeded = true
+		info.ExceededPeriod = "week"
+		info.Message = fmt.Sprintf("该项目本周 AI Token 用量已达上限（已用 %d / 上限 %d），已禁止继续使用",
+			usage.Week.TotalTokens, a.TokenLimitWeek)
+		return info, fmt.Errorf("%w：%s", ai.ErrTokenLimitExceeded, info.Message)
+	}
+	if a.TokenLimitMonth > 0 && usage.Month.TotalTokens >= a.TokenLimitMonth {
+		info.Exceeded = true
+		info.ExceededPeriod = "month"
+		info.Message = fmt.Sprintf("该项目本月 AI Token 用量已达上限（已用 %d / 上限 %d），已禁止继续使用",
+			usage.Month.TotalTokens, a.TokenLimitMonth)
+		return info, fmt.Errorf("%w：%s", ai.ErrTokenLimitExceeded, info.Message)
+	}
+	return info, nil
+}
+
+// ConfiguredFor 返回项目是否配置并启用了 AI（不含 Token 超限判定；用于详情页
+// 区分“未启用 AI”与“已启用但达 Token 上限”）。
+func (q *AIQueue) ConfiguredFor(project string) bool {
+	a, err := q.effectiveAI(defaultIfEmpty(project))
+	return err == nil && a.Enabled && a.Validate() == nil
+}
+
+// EnabledFor 返回项目当前是否启用 AI（且未触发 Token 上限阻断）。
 func (q *AIQueue) EnabledFor(project string) bool {
-	_, err := q.clientFor(defaultIfEmpty(project))
+	if !q.ConfiguredFor(project) {
+		return false
+	}
+	_, err := q.checkQuotaFor(defaultIfEmpty(project), time.Now())
 	return err == nil
+}
+
+func (q *AIQueue) checkQuotaFor(project string, now time.Time) (QuotaInfo, error) {
+	a, err := q.effectiveAI(project)
+	if err != nil {
+		return QuotaInfo{}, err
+	}
+	return q.checkQuota(a, project, now)
 }
 
 // inventoryOf 返回该租户的组件清单（无按租户提供者时用全局清单）。
@@ -102,31 +190,56 @@ func (q *AIQueue) inventoryOf(project, env string) *topology.Inventory {
 }
 
 // Enqueue 入队一次分析（手动触发入口）。symptom 是用户报告的故障现象
-// （可为空，参与内容哈希）：结合历史观测与现象再诊断。相同内容哈希已完成
-// 的任务幂等跳过；出错的任务重新入队重跑。
+// （可为空，参与内容哈希）。强约束（M10）：
+//  1. 项目启用且未达按天/按周/按月 Token 上限（超限返回 ai.ErrTokenLimitExceeded）；
+//  2. 诊断中（queued/running）不允许重复提交（返回 ai.ErrInProgress）；
+//  3. 已成功诊断过的通话，未提供新的故障现象或内容哈希未变时不允许再次诊断（返回 ai.ErrAlreadyDiagnosed）；
+//  4. 上次诊断失败（error）允许重试；已诊断通话提供了新的非空现象时允许再次入队。
 func (q *AIQueue) Enqueue(callID, symptom string) error {
-	project, _, err := q.tenantOf(callID)
+	c, _, err := q.st.CallDetail(callID)
 	if err != nil {
 		return err
 	}
-	if _, err := q.clientFor(project); err != nil {
-		return err // 含 ai.ErrDisabled：Web 层映射 409
+	project := defaultIfEmpty(c.Project)
+	a, err := q.effectiveAI(project)
+	if err != nil {
+		return err
+	}
+	if !a.Enabled {
+		return ai.ErrDisabled // Web 层映射 409
+	}
+	if err := a.Validate(); err != nil {
+		return err
+	}
+	if _, err := q.checkQuota(a, project, time.Now()); err != nil {
+		return err // 含 ai.ErrTokenLimitExceeded：Web 层映射 429
+	}
+	job, hasJob, err := q.st.GetAIJob(callID)
+	if err != nil {
+		return err
+	}
+	if hasJob && (job.Status == "queued" || job.Status == "running") {
+		return ai.ErrInProgress
 	}
 	symptom = ai.SanitizeSymptom(symptom)
 	h, err := q.callHash(callID, symptom)
 	if err != nil {
 		return err
 	}
-	if oldHash, status, err := q.st.AIJobStatus(callID); err != nil {
-		return err
-	} else if status == "done" && oldHash == h {
-		return nil
+	alreadyDone := (hasJob && job.Status == "done") || c.AIStatus == "done"
+	if alreadyDone {
+		if symptom == "" {
+			return ai.ErrAlreadyDiagnosed
+		}
+		if hasJob && job.Hash == h {
+			return ai.ErrAlreadyDiagnosed
+		}
 	}
 	return q.st.UpsertAIJob(callID, h, symptom, time.Now().UnixMilli())
 }
 
-// AutoEnqueue 是收尾侧自动触发入口：项目关闭 AI、无问题或项目的触发策略
-// 不满足时空操作。trigger 取该项目有效配置（项目覆盖 → 全局 → server.yaml）。
+// AutoEnqueue 是收尾侧自动触发入口：项目关闭 AI、超 Token 上限、无问题、已诊断
+// 或诊断中、触发策略不满足时均静默跳过。
 func (q *AIQueue) AutoEnqueue(callID, project string, hasProblem, covered bool) {
 	if !hasProblem {
 		return
@@ -151,7 +264,10 @@ func (q *AIQueue) AutoEnqueue(callID, project string, hasProblem, covered bool) 
 		return // 未知 trigger 值：保守起见不自动触发（保存时已拦非法值）
 	}
 	if err := q.Enqueue(callID, ""); err != nil {
-		log.Printf("AI 任务自动入队失败（Call-ID=%s）：%v", callID, err)
+		if errors.Is(err, ai.ErrInProgress) || errors.Is(err, ai.ErrAlreadyDiagnosed) {
+			return
+		}
+		log.Printf("AI 任务自动入队跳过（Call-ID=%s）：%v", callID, err)
 	}
 }
 
@@ -217,10 +333,22 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 		}
 	}
 	project, env := defaultIfEmpty(c.Project), defaultIfEmpty(c.Env)
-	cl, err := q.clientFor(project)
+	a, err := q.effectiveAI(project)
 	if err != nil {
 		return err
 	}
+	if !a.Enabled {
+		return ai.ErrDisabled
+	}
+	if err := a.Validate(); err != nil {
+		return err
+	}
+	// 调用大模型前二次校验 Token 上限（防并发或队列积压穿透上限）。
+	if _, err := q.checkQuota(a, project, time.UnixMilli(now)); err != nil {
+		return err
+	}
+	aiCfg, key := a.ClientConfig()
+	cl := ai.NewClientWithKey(aiCfg, key)
 	// 有效 Skill：项目启用版本 → 全局启用版本 → 无（只用基座规则 + 输出格式）。
 	sk, _, err := skill.Effective(q.st, project)
 	if err != nil {
@@ -237,14 +365,31 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 		Skill:   ai.SkillDoc{Scope: sk.Scope, Version: sk.Version, Content: sk.Content},
 		Symptom: ai.SanitizeSymptom(symptom),
 	})
-	content, err := cl.Complete(ctx, system, user)
+	comp, usage, rounds, err := cl.CompleteWithContinuation(ctx, system, user)
+	// 原始输出追溯（M12）：无论最终成败，把全部轮次写入 ai_jobs.raw_output
+	//（页面展示）与 <db 同目录>/ai_output/<project>_<callID>.log（线下排查）。
+	rawDoc := ai.FormatRawRounds(system, user, rounds, cl.Model(), err)
+	if rerr := q.st.SetAIJobRawOutput(callID, rawDoc, now); rerr != nil {
+		log.Printf("记录 AI 原始输出失败（Call-ID=%s）：%v", callID, rerr)
+	}
+	q.writeRawOutputFile(project, env, callID, rawDoc)
 	if err != nil {
 		return err
 	}
+	// 只要大模型真实返回了响应，无论后续 JSON 解析是否成功，都如实记账 Token 消耗。
+	if usage.TotalTokens > 0 || usage.PromptTokens > 0 || usage.CompletionTokens > 0 {
+		metrics.AddAITokens(project, "prompt", usage.PromptTokens)
+		metrics.AddAITokens(project, "completion", usage.CompletionTokens)
+		if rerr := q.st.RecordAIUsage(project, callID, cl.Model(),
+			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, now); rerr != nil {
+			log.Printf("记录 AI Token 用量失败（Call-ID=%s）：%v", callID, rerr)
+		}
+	}
 	metrics.IncAIRequests("ok")
-	d, err := ai.Parse(content)
+	d, err := ai.Parse(comp)
 	if err != nil {
-		return err
+		// 续写后仍解析失败：报错带上原始输出落盘位置提示，前端透传可操作信息。
+		return fmt.Errorf("%w（原始输出已保存，可在详情页「查看原始输出」查看）", err)
 	}
 	if len(comps) > 0 { // 有组件清单才对账：清单外的组件/组件段清空并告警
 		var warns []string
@@ -297,6 +442,42 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 	return q.st.SetAIJobStatus(callID, "done", "", now)
 }
 
+// writeRawOutputFile 把 AI 原始输出写到 <db 所在目录>/ai_output/<project>_<env>_<callID>.log
+//（尽力而为，失败只记日志）：与库内 raw_output 同一份内容，供线下直接查看
+// 与脚本化分析。
+func (q *AIQueue) writeRawOutputFile(project, env, callID, doc string) {
+	if doc == "" {
+		return
+	}
+	dir := filepath.Join(filepath.Dir(q.cfg.DBPath), "ai_output")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("创建 AI 原始输出目录失败: %v", err)
+		return
+	}
+	name := fmt.Sprintf("%s_%s_%s.log", sanitizeFilePart(project), sanitizeFilePart(env), sanitizeFilePart(callID))
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
+		log.Printf("写入 AI 原始输出文件失败（%s）: %v", path, err)
+	}
+}
+
+// sanitizeFilePart 把租户名/Call-ID 转成安全的文件名片段（非法字符替换 '_'）。
+func sanitizeFilePart(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "default"
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
 // evalCustomRules 加载该项目生效的自定义规则（知识库反馈「写入规则」
 // 生成；M9 两层：项目启用规则 + 全局默认中未被项目同键遮蔽的规则）并在
 // 收尾时评估：组件段由 analysis.SegmentOf 计算（规则包不依赖分析包），
@@ -315,8 +496,5 @@ func (r *Runtime) evalCustomRules(inp rules.Input, findings []rules.Finding, inv
 		segments[i] = analysis.SegmentOf(f, inv)
 	}
 	extras := rules.EvaluateCustom(rs, findings, segments, rules.FinalSIPCode(inp.Msgs))
-	for _, f := range extras {
-		metrics.IncRuleHits(f.RuleID, f.Severity)
-	}
 	return extras
 }

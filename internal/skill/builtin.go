@@ -37,6 +37,8 @@ const BuiltinDefault = `一、角色与边界
 
 五、输出要求
 - 只输出一个 JSON 对象，字段与给定格式完全一致，不输出 Markdown、注释或解释文字。
+- 输出务必精简：root_cause 不超过 40 个汉字；chain/evidence/next_steps 各不超过
+  4 条、每条不超过 30 个汉字——过长的输出会在 max_tokens 处被截断导致诊断失败。
 - component 只能填组件清单里的名字；无法确定责任组件时留空串，不要臆造。
 - segment 用「组件A→组件B」表示故障所在段；无法确定时留空串。
 - evidence 必须引用输入中的观测（规则编号、消息、流统计），每条一句话，不得为空。

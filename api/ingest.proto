@@ -4,9 +4,12 @@ package siptrace.ingest.v1;
 
 option go_package = "siptrace/internal/ingestpb";
 
-// Ingest 是 agent → server 的批量上报通道。
+// Ingest 是 agent → server 的批量上报与状态心跳通道。
 service Ingest {
   rpc Send(Batch) returns (Ack);
+  // Heartbeat 在 agent 启动时立即上报一次、之后周期上报自身状态、项目归属与本机识别组件；
+  // 服务端若在控制台修改了该 agent 的归属项目/环境，通过 HeartbeatAck 下发使其热生效。
+  rpc Heartbeat(HeartbeatReq) returns (HeartbeatAck);
 }
 
 message Batch {
@@ -38,6 +41,7 @@ message SipRecord {
   string raw = 7;        // SIP 原文（server 侧据此解析 SDP）
   string dst_ip = 8;     // 目的 IP：时间线展示「源 → 目的」
   int32 dst_port = 9;    // 目的端口（信令通常 5060）
+  string component = 10; // M11：单 agent 多组件分流时该条信令归属的组件名（hop），空则回落 agent_id
 }
 
 message StreamDelta {
@@ -53,8 +57,57 @@ message StreamDelta {
   double avg_jitter_ms = 10;
   int64 first_ts_ms = 11;
   int64 last_ts_ms = 12;
+  string component = 13; // M11：单 agent 多组件分流时该条流归属的组件名（hop），空则回落 agent_id
 }
 
 message Ack {
   int64 accepted = 1;    // 本次被接受的记录数（去重后仍按收到数计）
+  string project = 2;    // 生效的项目（控制台改归属后下发给 agent 热更新）
+  string env = 3;        // 生效的环境
+}
+
+// DetectedComponent 是 agent 在当前主机/容器 netns 内自动识别到的组件候选。
+message DetectedComponent {
+  string ip = 1;             // 主网卡 IP（向后兼容字段）
+  string name = 2;           // 推测组件名（如 freeswitch / kamailio / rtpengine）
+  string role = 3;           // 推测角色（sip-proxy / b2bua / media-relay / nat / endpoint）
+  repeated int32 ports = 4;  // 发现的监听端口（如 5060, 5080）
+  string evidence = 5;       // 识别依据（如 进程 freeswitch / UDP 5060 监听）
+  string component_id = 6;   // M11：稳定组件标识（用于区分同 IP 不同端口的多组件）
+  repeated string ips = 7;   // M11：该组件绑定的全部 IP 列表
+}
+
+// ComponentRule 是服务端经 HeartbeatAck 下发给 agent 的按组件分流采集规则（热生效）。
+message ComponentRule {
+  string name = 1;
+  string role = 2;
+  repeated string ips = 3;
+  repeated int32 sip_ports = 4;
+  repeated int32 rtp_ports = 5;
+}
+
+// HeartbeatReq 是 agent 启动即报与周期心跳载荷。
+message HeartbeatReq {
+  string agent_id = 1;
+  string host = 2;
+  string project = 3;
+  string env = 4;
+  string iface = 5;
+  string bpf = 6;
+  string status = 7;         // capturing | error
+  string status_detail = 8;
+  string version = 9;
+  repeated string local_ips = 10;
+  int64 started_at_ms = 11;
+  repeated DetectedComponent detected_components = 12;
+}
+
+// HeartbeatAck 回传控制台可能已覆盖的生效项目/环境与该 agent 负责采集的组件分流规则。
+message HeartbeatAck {
+  string project = 1;
+  string env = 2;
+  repeated ComponentRule assigned_components = 3;
+  // M12：控制台停止采集标记。true 时 agent 应丢弃抓到的信令与媒体包
+  //（不组批、不上报），仅继续心跳；恢复 false 后自动继续上报。
+  bool capture_disabled = 4;
 }

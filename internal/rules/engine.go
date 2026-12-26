@@ -34,6 +34,18 @@ type Input struct {
 	// RelayIPs 是媒体中继/B2BUA 的地址集合：SDP c= 落在这些地址上属正常
 	// 中继改写，R-NAT-01 不再报 NAT 不一致。
 	RelayIPs map[string]bool
+	// BuiltinOverrides 是规则知识库对内置 21 条规则的项目/全局覆盖（M11）：
+	// 键为规则 ID（如 R-SIG-01）；Enabled=false 时收尾引擎直接跳过该规则评估，
+	// Severity/Problem/Cause 覆盖默认产出。
+	BuiltinOverrides map[string]BuiltinOverride
+}
+
+// BuiltinOverride 表示对单条内置规则的运行时覆盖参数（来自规则知识库两层继承）。
+type BuiltinOverride struct {
+	Enabled  bool
+	Severity string // 空串表示沿用默认
+	Problem  *bool  // nil 表示沿用默认
+	Cause    string // 非空表示附加/覆盖默认根因说明
 }
 
 // HopView 是单 hop 的一次观测视图（跨 hop 规则用，M3 Task 7 规则消费）。
@@ -138,11 +150,25 @@ var registry []Rule
 
 func register(r Rule) { registry = append(registry, r) }
 
-// Evaluate 跑全部注册规则，返回命中结论。
+// Evaluate 跑全部注册规则，返回命中结论（支持按规则知识库覆盖跳过停用规则或覆盖级别/根因）。
 func Evaluate(in Input) []Finding {
 	out := make([]Finding, 0)
 	for _, r := range registry {
+		if ov, ok := in.BuiltinOverrides[r.ID]; ok && !ov.Enabled {
+			continue
+		}
 		if f := r.Run(in); f != nil {
+			if ov, ok := in.BuiltinOverrides[r.ID]; ok {
+				if ov.Severity != "" {
+					f.Severity = ov.Severity
+				}
+				if ov.Problem != nil {
+					f.Problem = *ov.Problem
+				}
+				if ov.Cause != "" {
+					f.Cause = ov.Cause
+				}
+			}
 			out = append(out, *f)
 		}
 	}

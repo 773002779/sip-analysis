@@ -73,9 +73,12 @@ type AgentConfig struct {
 	ReplayPcap        string `yaml:"replay_pcap"`
 	RingDir           string `yaml:"ring_dir"`
 	RingBytes         int64  `yaml:"ring_bytes"`
-	BatchMs           int    `yaml:"batch_ms"`
-	QueueSize         int    `yaml:"queue_size"`
-	StreamIntervalSec int    `yaml:"stream_interval_sec"`
+	BatchMs              int    `yaml:"batch_ms"`
+	QueueSize            int    `yaml:"queue_size"`
+	StreamIntervalSec    int    `yaml:"stream_interval_sec"`
+	HeartbeatIntervalSec int    `yaml:"heartbeat_interval_sec"` // 状态心跳间隔秒，默认 15
+	SIPPorts             []int  `yaml:"sip_ports"`              // 额外识别的 SIP UDP 端口（默认含 5060）
+	Components           []Component `yaml:"components,omitempty"` // M11：可选本地多组件分流声明（优先级低于控制台心跳下发）
 
 	// M8 原始包上送：包批与 SIP/流批分队列（内存上界扎死），双闸门限流。
 	PacketsEnabled          *bool `yaml:"packets_enabled"`              // 默认 true；false 时零开销
@@ -88,11 +91,14 @@ type AgentConfig struct {
 func (c AgentConfig) ArePacketsEnabled() bool { return c.PacketsEnabled == nil || *c.PacketsEnabled }
 
 // Component 是拓扑清单里的一个组件（kamailio/FS/rtpengine/终端/…）。
-// Name 与 agent_id/hop 同名时，诊断结论可以直接落到该组件上。
+// M11 起支持单主机单 Agent 按组件分别采集上报：SIPPorts 区分同 IP 不同端口组件，
+// AgentID 显式记录由哪个物理采集 Agent 负责采集（空时兼容同名 agent 或按本机 IP 自动关联）。
 type Component struct {
-	Name string   `yaml:"name"`
-	Role string   `yaml:"role"` // endpoint|sip-proxy|b2bua|media-relay|nat|other
-	IPs  []string `yaml:"ips"`
+	Name     string   `yaml:"name" json:"name"`
+	Role     string   `yaml:"role" json:"role"` // endpoint|sip-proxy|b2bua|media-relay|nat|other
+	IPs      []string `yaml:"ips" json:"ips"`
+	SIPPorts []int    `yaml:"sip_ports,omitempty" json:"sipPorts,omitempty"`
+	AgentID  string   `yaml:"agent_id,omitempty" json:"agentId,omitempty"`
 }
 
 // 组件角色（拓扑着色、R-NAT-01 中继白名单与 R-HOP-02 媒体能力门控使用）。
@@ -126,15 +132,18 @@ type TopologyConfig struct {
 // /chat/completions；anthropic=Anthropic /messages），APIKey 只从环境变量或
 // 运行时设置读取，不落配置文件；Enabled 为 false 时整条 AI 链路关闭。
 type AIConfig struct {
-	Enabled     *bool   `yaml:"enabled"`
-	BaseURL     string  `yaml:"base_url"`
-	APIFormat   string  `yaml:"api_format"` // openai（默认）| anthropic
-	Model       string  `yaml:"model"`
-	APIKeyEnv   string  `yaml:"api_key_env"`
-	TimeoutMs   int     `yaml:"timeout_ms"`
-	MaxTokens   int     `yaml:"max_tokens"`
-	Temperature float64 `yaml:"temperature"`
-	Trigger     string  `yaml:"trigger"` // uncovered|manual|always
+	Enabled         *bool   `yaml:"enabled"`
+	BaseURL         string  `yaml:"base_url"`
+	APIFormat       string  `yaml:"api_format"` // openai（默认）| anthropic
+	Model           string  `yaml:"model"`
+	APIKeyEnv       string  `yaml:"api_key_env"`
+	TimeoutMs       int     `yaml:"timeout_ms"`
+	MaxTokens       int     `yaml:"max_tokens"`
+	Temperature     float64 `yaml:"temperature"`
+	Trigger         string  `yaml:"trigger"` // uncovered|manual|always
+	TokenLimitDay   int64   `yaml:"token_limit_day"`
+	TokenLimitWeek  int64   `yaml:"token_limit_week"`
+	TokenLimitMonth int64   `yaml:"token_limit_month"`
 }
 
 // AdminConfig 是管理员认证与密钥加密配置（M7.2）。
@@ -176,6 +185,22 @@ type EvidenceConfig struct {
 	MaxOpenRings           int    `yaml:"max_open_rings"`              // 活跃环 fd 上限（LRU 关闭），默认 16
 }
 
+// WebRTCToken 是浏览器 WebRTC 软电话遥测上报的鉴权令牌与固定租户绑定。
+// 客户端上报只携带 Token，租户由服务端查表确定，防止前端伪造项目归属。
+type WebRTCToken struct {
+	Name    string `yaml:"name"`
+	Token   string `yaml:"token"`
+	Project string `yaml:"project"`
+	Env     string `yaml:"env"`
+}
+
+// WebRTCConfig 是浏览器 WebRTC 遥测接收接口配置（M11）。
+type WebRTCConfig struct {
+	Enabled        bool          `yaml:"enabled"`
+	AllowedOrigins []string      `yaml:"allowed_origins"` // CORS 允许来源；空则允许 *
+	Tokens         []WebRTCToken `yaml:"tokens"`
+}
+
 // ServerConfig 是 server 角色配置。
 type ServerConfig struct {
 	ListenAddr     string         `yaml:"listen_addr"`
@@ -190,6 +215,7 @@ type ServerConfig struct {
 	Admin          AdminConfig    `yaml:"admin"`
 	HEP            HEPConfig      `yaml:"hep"`
 	Evidence       EvidenceConfig `yaml:"evidence"`
+	WebRTC         WebRTCConfig   `yaml:"webrtc"`
 }
 
 // AIEnabled 返回 AI 根因分析是否启用：未配置时默认关闭。
@@ -227,6 +253,9 @@ func LoadAgent(path string) (AgentConfig, error) {
 	if err := validateAgentValues(c); err != nil {
 		return c, err
 	}
+	if err := ValidateComponents(c.Components); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
@@ -251,6 +280,9 @@ func LoadStandalone(path string) (AgentConfig, error) {
 		return c, err
 	}
 	if err := validateAgentValues(c); err != nil {
+		return c, err
+	}
+	if err := ValidateComponents(c.Components); err != nil {
 		return c, err
 	}
 	return c, nil
@@ -299,7 +331,39 @@ func LoadServer(path string) (ServerConfig, error) {
 	if err := validateEvidence(c.Evidence); err != nil {
 		return c, err
 	}
+	if err := validateWebRTC(c.WebRTC); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+func validateWebRTC(w WebRTCConfig) error {
+	if !w.Enabled {
+		return nil
+	}
+	seen := map[string]bool{}
+	for i, t := range w.Tokens {
+		if strings.TrimSpace(t.Token) == "" {
+			return fmt.Errorf("webrtc.tokens[%d].token 不能为空", i)
+		}
+		if seen[t.Token] {
+			return fmt.Errorf("webrtc.tokens 存在重复 token")
+		}
+		seen[t.Token] = true
+		// M12：project/env 允许留空——留空表示「Token 不绑定固定租户」，
+		// 上报由载荷携带 (project, env) 且服务端校验租户已登记；配置了则
+		// 以绑定为准（防前端伪造归属）。二者只要出现其一必须合法成对。
+		if t.Project == "" && t.Env == "" {
+			continue
+		}
+		if err := ValidateTenantName("project", t.Project); err != nil {
+			return fmt.Errorf("webrtc.tokens[%d].project: %w", i, err)
+		}
+		if err := ValidateTenantName("env", t.Env); err != nil {
+			return fmt.Errorf("webrtc.tokens[%d].env: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // validateHEP 校验 HEP 入口配置：启用时监听地址与 capture-id 映射必须齐备，
@@ -398,6 +462,16 @@ func ValidateComponents(components []Component) error {
 				return fmt.Errorf("topology 组件 %q 的 IP 非法：%q", cp.Name, ip)
 			}
 		}
+		for _, p := range cp.SIPPorts {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("topology 组件 %q 的 sip_ports 非法：%d（1..65535）", cp.Name, p)
+			}
+		}
+		if cp.AgentID != "" {
+			if err := ValidateAgentID(cp.AgentID); err != nil {
+				return fmt.Errorf("topology 组件 %q 的 agent_id: %w", cp.Name, err)
+			}
+		}
 	}
 	return nil
 }
@@ -432,6 +506,9 @@ func validateAI(a AIConfig) error {
 	}
 	if a.Temperature < 0 || a.Temperature > 2 {
 		return fmt.Errorf("ai.temperature 非法：%v（0..2）", a.Temperature)
+	}
+	if a.TokenLimitDay < 0 || a.TokenLimitWeek < 0 || a.TokenLimitMonth < 0 {
+		return errors.New("ai.token_limit_* 不能为负数")
 	}
 	return nil
 }
@@ -481,6 +558,15 @@ func setAgentDefaults(c *AgentConfig) {
 	}
 	if c.StreamIntervalSec == 0 {
 		c.StreamIntervalSec = 5
+	}
+	if c.HeartbeatIntervalSec <= 0 {
+		c.HeartbeatIntervalSec = 15
+	}
+	if len(c.SIPPorts) == 0 {
+		c.SIPPorts = []int{5060}
+	}
+	if c.Iface == "" && c.ReplayPcap == "" {
+		c.Iface = "auto"
 	}
 	// M8 包上送默认值：启用（默认）、1MB 批、32MB 队列上界、8MB/s 出口限速。
 	if c.PacketBatchBytes == 0 {

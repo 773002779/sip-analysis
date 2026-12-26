@@ -19,16 +19,20 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Ingest_Send_FullMethodName = "/siptrace.ingest.v1.Ingest/Send"
+	Ingest_Send_FullMethodName      = "/siptrace.ingest.v1.Ingest/Send"
+	Ingest_Heartbeat_FullMethodName = "/siptrace.ingest.v1.Ingest/Heartbeat"
 )
 
 // IngestClient is the client API for Ingest service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// Ingest 是 agent → server 的批量上报通道。
+// Ingest 是 agent → server 的批量上报与状态心跳通道。
 type IngestClient interface {
 	Send(ctx context.Context, in *Batch, opts ...grpc.CallOption) (*Ack, error)
+	// Heartbeat 在 agent 启动时立即上报一次、之后周期上报自身状态、项目归属与本机识别组件；
+	// 服务端若在控制台修改了该 agent 的归属项目/环境，通过 HeartbeatAck 下发使其热生效。
+	Heartbeat(ctx context.Context, in *HeartbeatReq, opts ...grpc.CallOption) (*HeartbeatAck, error)
 }
 
 type ingestClient struct {
@@ -49,13 +53,26 @@ func (c *ingestClient) Send(ctx context.Context, in *Batch, opts ...grpc.CallOpt
 	return out, nil
 }
 
+func (c *ingestClient) Heartbeat(ctx context.Context, in *HeartbeatReq, opts ...grpc.CallOption) (*HeartbeatAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(HeartbeatAck)
+	err := c.cc.Invoke(ctx, Ingest_Heartbeat_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // IngestServer is the server API for Ingest service.
 // All implementations must embed UnimplementedIngestServer
 // for forward compatibility.
 //
-// Ingest 是 agent → server 的批量上报通道。
+// Ingest 是 agent → server 的批量上报与状态心跳通道。
 type IngestServer interface {
 	Send(context.Context, *Batch) (*Ack, error)
+	// Heartbeat 在 agent 启动时立即上报一次、之后周期上报自身状态、项目归属与本机识别组件；
+	// 服务端若在控制台修改了该 agent 的归属项目/环境，通过 HeartbeatAck 下发使其热生效。
+	Heartbeat(context.Context, *HeartbeatReq) (*HeartbeatAck, error)
 	mustEmbedUnimplementedIngestServer()
 }
 
@@ -68,6 +85,9 @@ type UnimplementedIngestServer struct{}
 
 func (UnimplementedIngestServer) Send(context.Context, *Batch) (*Ack, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Send not implemented")
+}
+func (UnimplementedIngestServer) Heartbeat(context.Context, *HeartbeatReq) (*HeartbeatAck, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Heartbeat not implemented")
 }
 func (UnimplementedIngestServer) mustEmbedUnimplementedIngestServer() {}
 func (UnimplementedIngestServer) testEmbeddedByValue()                {}
@@ -108,6 +128,24 @@ func _Ingest_Send_Handler(srv interface{}, ctx context.Context, dec func(interfa
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Ingest_Heartbeat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(HeartbeatReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(IngestServer).Heartbeat(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Ingest_Heartbeat_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(IngestServer).Heartbeat(ctx, req.(*HeartbeatReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Ingest_ServiceDesc is the grpc.ServiceDesc for Ingest service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -118,6 +156,10 @@ var Ingest_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Send",
 			Handler:    _Ingest_Send_Handler,
+		},
+		{
+			MethodName: "Heartbeat",
+			Handler:    _Ingest_Heartbeat_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

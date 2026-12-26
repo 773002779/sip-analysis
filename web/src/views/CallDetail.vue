@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { analyzeCall, callDetail } from '../api'
 import LadderChart from '../components/LadderChart.vue'
+import MediaTopology from '../components/MediaTopology.vue'
 import RawModal from '../components/RawModal.vue'
 import RootCausePanel from '../components/RootCausePanel.vue'
 
@@ -9,9 +10,46 @@ const props = defineProps({ id: String })
 const emit = defineEmits(['back'])
 const data = ref(null)
 const msg = ref('') // 顶部操作提示（AI 入队/反馈结果）
+const analyzeErr = ref('') // 面板内即时错误（409 防重 / 429 超限）
+const submitting = ref(false)
 const ladderOpen = ref(true) // 「信令拓扑（时间流）」主视图默认展开
 const topoTab = ref('sig') // 拓扑页签：sig=信令时间流 | media=媒体路径（A/B 腿）
 const modalRow = ref(null) // 时序表弹框中的报文行；null 表示关闭
+
+let pollTimer = null
+let pollCount = 0
+const MAX_POLL = 24
+
+function stopPoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  pollCount = 0
+}
+
+function startPoll() {
+  if (pollTimer) return
+  pollCount = 0
+  pollTimer = setInterval(async () => {
+    pollCount += 1
+    if (pollCount > MAX_POLL) {
+      stopPoll()
+      return
+    }
+    try {
+      data.value = await callDetail(props.id)
+      const st = data.value?.ai?.status || ''
+      if (st !== 'queued' && st !== 'running') {
+        stopPoll()
+        if (st === 'done') msg.value = 'AI 深度诊断已完成。'
+        else if (st === 'error') analyzeErr.value = data.value?.ai?.error || 'AI 诊断失败'
+      }
+    } catch {
+      // 瞬时网络抖动忽略，下轮重试
+    }
+  }, 2500)
+}
 
 // ladder 点击消息 → 复用时序表的 RawModal 展示原文。
 function pickLadder({ kind, e }) {
@@ -20,8 +58,19 @@ function pickLadder({ kind, e }) {
   if (row) modalRow.value = row
 }
 
-async function load() { data.value = await callDetail(props.id) }
+async function load() {
+  stopPoll()
+  data.value = await callDetail(props.id)
+  const st = data.value?.ai?.status || ''
+  if (st === 'queued' || st === 'running') startPoll()
+}
 onMounted(load)
+onBeforeUnmount(stopPoll)
+watch(() => props.id, () => {
+  msg.value = ''
+  analyzeErr.value = ''
+  load()
+})
 
 // B2BUA 组信息传给 ladder：members 按起始时间升序（A 腿先建立）——媒体带
 // 的 A腿/B腿 徽标按这个顺序判定（M9）。单通话（无组）传 null。
@@ -34,15 +83,30 @@ const groupInfo = computed(() => {
 })
 
 async function runAnalyze(symptom = '') {
+  analyzeErr.value = ''
+  msg.value = ''
+  submitting.value = true
   try {
     await analyzeCall(props.id, symptom)
     msg.value = symptom
-      ? '已结合故障现象发起 AI 诊断，稍后刷新查看结果（约 2–5 秒）。'
-      : 'AI 分析已入队，稍后刷新查看结果（约 2–5 秒）。'
-    setTimeout(load, 3000)
-    setTimeout(load, 8000)
+      ? '已结合新故障现象发起 AI 诊断，页面将自动刷新结果…'
+      : 'AI 诊断已入队，页面将自动刷新结果…'
+    await load()
   } catch (e) {
-    msg.value = 'AI 分析触发失败：' + e.message
+    analyzeErr.value = e.message || 'AI 分析触发失败'
+    msg.value = 'AI 分析触发被拒绝：' + analyzeErr.value
+  } finally {
+    submitting.value = false
+  }
+}
+
+function aiStatusText(st) {
+  switch (st) {
+    case 'queued': return '排队中'
+    case 'running': return '诊断中'
+    case 'done': return '已完成'
+    case 'error': return '失败'
+    default: return st
   }
 }
 
@@ -119,7 +183,7 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
         {{ data.call.CallID }}
         <span v-if="data.call.HasProblem" class="pill pill-problem">⚠ 问题通话</span>
         <span v-else class="pill pill-ok">正常</span>
-        <span v-if="data.call.AIStatus" class="pill pill-info" style="margin-left:8px">AI: {{ data.call.AIStatus }}</span>
+        <span v-if="data.ai?.status || data.call.AIStatus" class="pill pill-info" style="margin-left:8px">AI: {{ aiStatusText(data.ai?.status || data.call.AIStatus) }}</span>
       </h3>
       <p class="meta" style="font-size: 13px">
         {{ data.call.From }} → {{ data.call.To }} · 状态 {{ data.call.State }} ·
@@ -127,7 +191,10 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
       </p>
       <p v-if="data.hops && data.hops.length" class="meta">采集点：{{ data.hops.join(' → ') }}</p>
       <p v-if="data.group && data.group.members && data.group.members.length > 1" class="meta">
-        B2BUA 组 {{ data.group.groupId }}（{{ data.group.members.length }} 条腿，拓扑/结论为合并视图）
+        B2BUA 组 {{ data.group.groupId }}（{{ data.group.members.length }} 条腿，信令/媒体/结论为端到端合并视图：
+        <span v-for="(cid, idx) in data.group.members" :key="cid" style="margin-right:8px">
+          <span class="mono">{{ idx === 0 ? 'A腿' : (idx === 1 ? 'B腿' : `腿${idx + 1}`) }} {{ cid }}</span>
+        </span>）
       </p>
       <p v-if="coverage && coverage.text" class="meta">采集覆盖：{{ coverage.text }}</p>
       <p v-if="partialCoverage" class="note">
@@ -140,7 +207,7 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
     <div class="card">
       <h3>根因与诊断</h3>
       <RootCausePanel :analysis="data.analysis" :ai="data.ai" :ai-enabled="data.aiEnabled"
-        :knowledge="data.knowledge" @analyze="runAnalyze" />
+        :knowledge="data.knowledge" :analyze-err="analyzeErr" :submitting="submitting" @analyze="runAnalyze" />
       <p v-if="data.diagSummary" class="meta">摘要：{{ data.diagSummary }} · 根因：{{ data.call.RootCause || '—' }}</p>
     </div>
 
@@ -158,14 +225,14 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
           <button class="topo-tab" :class="{ active: topoTab === 'media' }" @click="topoTab = 'media'">
             媒体路径{{ groupInfo ? '（A/B 腿）' : '' }}
           </button>
-          <span class="meta" style="margin-left:12px" v-if="topoTab === 'sig'">实线箭头=信令 · 标签在线中点（白底）· 点击消息看原文</span>
-          <span class="meta" style="margin-left:12px" v-else>虚线=媒体流 · <span style="color:#0e9f6e">A 腿绿</span> / <span style="color:#7c3aed">B 腿紫</span> · 红=有丢包 · 标签显示 端口/包数/丢包/抖动</span>
+          <span class="meta" style="margin-left:12px" v-if="topoTab === 'sig'">实线箭头=信令（仅展示参与信令的组件）· 标签在线中点（白底）· 点击消息看原文</span>
+          <span class="meta" style="margin-left:12px" v-else>分层双向媒体流 · <span style="color:#0e9f6e">A→B 正向绿</span> / <span style="color:#7c3aed">B→A 反向紫</span> · 红=有丢包 · 点击任意流向看五元组与采集点明细</span>
         </div>
         <template v-if="seq.length || (data.streams || []).length">
           <LadderChart v-if="topoTab === 'sig' && seq.length" :topo="data.topology" :msgs="data.msgs || []"
-            :streams="data.streams || []" :group="groupInfo" mode="sig" @pick="pickLadder" />
-          <LadderChart v-else-if="topoTab === 'media' && (data.streams || []).length"
-            :topo="data.topology" :streams="data.streams || []" :group="groupInfo" mode="media" />
+            :group="groupInfo" mode="sig" @pick="pickLadder" />
+          <MediaTopology v-else-if="topoTab === 'media' && (data.streams || []).length"
+            :topo="data.topology" :streams="data.streams || []" :legs="data.legs || []" :group="groupInfo" />
           <p v-else class="empty">{{ topoTab === 'sig' ? '无信令观测' : '无媒体流观测' }}</p>
         </template>
         <p v-else class="empty">无信令/媒体观测</p>
@@ -260,6 +327,22 @@ function tsText(ms) { return ms ? new Date(ms).toLocaleTimeString('zh-CN', { hou
         </tbody>
       </table>
       <p v-else class="empty">无 RTP 流</p>
+    </div>
+
+    <!-- M11：浏览器 WebRTC 软电话端侧遥测摘要（有上报时展示） -->
+    <div class="card" v-if="data.webrtcEvents && data.webrtcEvents.length">
+      <h3>浏览器 WebRTC 端侧遥测</h3>
+      <table class="tb">
+        <thead>
+          <tr><th>时间</th><th>端侧质量与设备摘要</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="(ev, i) in data.webrtcEvents" :key="'w' + i">
+            <td class="mono">{{ tsText(ev.Ts) }}</td>
+            <td>{{ ev.Detail }}</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </template>

@@ -4,16 +4,21 @@ package agent
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/fnv"
 	"io"
 	"log"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 
+	"siptrace/internal/buildinfo"
 	"siptrace/internal/capture"
 	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
@@ -38,6 +43,54 @@ const (
 // Sink 是上报出口：gRPC 客户端或 standalone 的本进程直连。
 type Sink interface {
 	Ingest(ctx context.Context, b *ingestpb.Batch) error
+}
+
+// HeartbeatSink 是可选的状态心跳与归属下发接口（GRPCSink 实现）。
+type HeartbeatSink interface {
+	Heartbeat(ctx context.Context, req *ingestpb.HeartbeatReq) (*ingestpb.HeartbeatAck, error)
+}
+
+// AckSink 是可选的带 Ack 回传接口，用于在批次响应中热更新控制台修改的归属项目/环境。
+type AckSink interface {
+	SendBatch(ctx context.Context, b *ingestpb.Batch) (*ingestpb.Ack, error)
+}
+
+// tenantState 维护 agent 运行期的并发安全 (project, env) 归属：控制台修改后由
+// HeartbeatAck / Ack 实时下发，agent 无需重启即可热切换上报租户。
+type tenantState struct {
+	mu      sync.RWMutex
+	project string
+	env     string
+}
+
+func newTenantState(project, env string) *tenantState {
+	return &tenantState{project: project, env: env}
+}
+
+func (t *tenantState) Get() (string, string) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.project, t.env
+}
+
+func (t *tenantState) Update(project, env, source string) {
+	if project == "" && env == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	if project != "" && project != t.project {
+		t.project = project
+		changed = true
+	}
+	if env != "" && env != t.env {
+		t.env = env
+		changed = true
+	}
+	if changed {
+		log.Printf("agent 归属已按控制台配置热更新（来源=%s）：project=%s env=%s", source, t.project, t.env)
+	}
 }
 
 // GRPCSink 实现 Sink；静态断言避免客户端实现与运行时接口漂移。
@@ -71,7 +124,60 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 	if cfg.PacketsRateLimitByteSec <= 0 {
 		cfg.PacketsRateLimitByteSec = 8 << 20
 	}
-	tbl := rtp.NewTable()
+	// M10/M11：启动时探测本机 IP、SIP 端口与多组件，构建按组件分流路由器（支持控制台热更新）。
+	disc := DiscoverLocal()
+	router := NewComponentRouter(cfg, disc)
+	startedAt := time.Now().UnixMilli()
+	tenant := newTenantState(cfg.Project, cfg.Env)
+	// M12 停止采集：控制台下发 captureDisabled 后，抓包继续但信令/媒体全部
+	// 丢弃（不组批、不上报），仅维持心跳；恢复后自动继续上报。
+	var captureDisabled atomic.Bool
+
+	applyHeartbeatAck := func(ack *ingestpb.HeartbeatAck, source string) {
+		if ack == nil {
+			return
+		}
+		tenant.Update(ack.Project, ack.Env, source)
+		router.UpdateApplied(ack.AssignedComponents)
+		captureDisabled.Store(ack.GetCaptureDisabled())
+	}
+
+	// 启动立即上报一次状态与项目信息（不等待任何通话包），收到覆盖归属与分流规则即刻热生效；
+	// 若服务端同时启动尚未就绪，后台按 1s/2s/4s 快速补报一次，避免等到首个 15s 周期。
+	if hbSink, ok := sink.(HeartbeatSink); ok && cfg.ServerAddr != "" {
+		if ack, err := hbSink.Heartbeat(ctx, buildHeartbeat(cfg, disc, "capturing", "", startedAt)); err != nil {
+			log.Printf("agent 启动首次状态上报失败（将快速重试）: %v", err)
+			go func() {
+				for _, delay := range []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second} {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(delay):
+					}
+					rctx, cancel := context.WithTimeout(ctx, sendTimeout)
+					ack, err := hbSink.Heartbeat(rctx, buildHeartbeat(cfg, disc, "capturing", "", startedAt))
+					cancel()
+					if err == nil {
+						applyHeartbeatAck(ack, "heartbeat")
+						return
+					}
+				}
+			}()
+		} else {
+			applyHeartbeatAck(ack, "heartbeat")
+		}
+	}
+
+	// M11：按组件独立的 RTP 流表（key=componentName，空串为默认兜底桶）。
+	rtpTables := map[string]*rtp.Table{}
+	tableFor := func(comp string) *rtp.Table {
+		t, ok := rtpTables[comp]
+		if !ok {
+			t = rtp.NewTable()
+			rtpTables[comp] = t
+		}
+		return t
+	}
 	queue := make(chan *ingestpb.Batch, cfg.QueueSize)
 	// 包批通道：容量 = 队列字节上界 / 批阈值（+1 收尾余量），满即丢整批。
 	pktQueueCap := int(cfg.PacketsQueueBytes/cfg.PacketBatchBytes) + 1
@@ -89,7 +195,7 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		// 同时保留 5s 上限，挂死的发送不会无限阻塞停机。
 		for b := range queue {
 			metrics.SetAgentQueueDepth(len(queue))
-			sendBatch(ctx, sink, b, len(b.Sip)+len(b.Streams))
+			sendBatch(ctx, sink, b, len(b.Sip)+len(b.Streams), tenant)
 		}
 	}()
 	wg.Add(1)
@@ -98,34 +204,66 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		// 包批独立发送循环：与 SIP/流批互不阻塞——1MB 级包批的失败重试
 		// 不能连累信令送达（信令与诊断结论永不受包通道影响）。
 		for b := range pktQueue {
-			sendBatch(ctx, sink, b, len(b.Packets))
+			sendBatch(ctx, sink, b, len(b.Packets), tenant)
 		}
 	}()
 
-	var pending []*ingestpb.SipRecord
+	var pendingSIP = map[string][]*ingestpb.SipRecord{}
+	pendingCount := 0
 	var pendingPackets []*ingestpb.PacketRecord
 	pendingPacketBytes := 0
 	packetTicker := time.NewTicker(200 * time.Millisecond)
 	defer packetTicker.Stop()
-	// enqueue 把当前待发 SIP 与新流增量打包入队；无内容时直接返回。
-	// 非阻塞入队：队列满则丢弃该批并计数，抓包线程继续。
+	// enqueue 把按组件分组的待发 SIP 与新流增量分别打包入队（单 Agent 多组件各自独立上报 component/hop）。
 	enqueue := func(streams []*ingestpb.StreamDelta) {
-		if len(pending) == 0 && len(streams) == 0 {
+		if pendingCount == 0 && len(streams) == 0 {
 			return
 		}
-		b := &ingestpb.Batch{
-			AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
-			Project: toValidUTF8(cfg.Project), Env: toValidUTF8(cfg.Env),
-			SentAtMs: time.Now().UnixMilli(), Sip: pending, Streams: streams,
+		proj, env := tenant.Get()
+		if pendingCount == 0 {
+			// 纯流增量批次（已带各自 Component）
+			b := &ingestpb.Batch{
+				AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
+				Project: toValidUTF8(proj), Env: toValidUTF8(env),
+				SentAtMs: time.Now().UnixMilli(), Streams: streams,
+			}
+			select {
+			case queue <- b:
+				metrics.IncAgentBatches()
+			default:
+				metrics.IncAgentDroppedBatches()
+				log.Printf("agent 发送队列已满，丢弃一批（%d 条）", len(b.Streams))
+			}
+			metrics.SetAgentQueueDepth(len(queue))
+			return
 		}
-		pending = nil
-		select {
-		case queue <- b:
-			metrics.IncAgentBatches()
-		default:
-			metrics.IncAgentDroppedBatches()
-			log.Printf("agent 发送队列已满，丢弃一批（%d 条）", len(b.Sip)+len(b.Streams))
+		// 为每个组件发出独立 Batch（单组件时与原行为一致，多组件时各组件清晰携带 component）。
+		comps := make([]string, 0, len(pendingSIP))
+		for comp := range pendingSIP {
+			comps = append(comps, comp)
 		}
+		sort.Strings(comps)
+		for idx, comp := range comps {
+			recs := pendingSIP[comp]
+			var batchStreams []*ingestpb.StreamDelta
+			if idx == 0 && len(streams) > 0 {
+				batchStreams = streams
+			}
+			b := &ingestpb.Batch{
+				AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
+				Project: toValidUTF8(proj), Env: toValidUTF8(env),
+				SentAtMs: time.Now().UnixMilli(), Sip: recs, Streams: batchStreams,
+			}
+			select {
+			case queue <- b:
+				metrics.IncAgentBatches()
+			default:
+				metrics.IncAgentDroppedBatches()
+				log.Printf("agent 发送队列已满，丢弃一批（%d 条）", len(b.Sip)+len(b.Streams))
+			}
+		}
+		pendingSIP = map[string][]*ingestpb.SipRecord{}
+		pendingCount = 0
 		metrics.SetAgentQueueDepth(len(queue))
 	}
 	// enqueuePackets 把当前包批入独立通道；闸门两道：出口令牌桶在入批时
@@ -134,9 +272,10 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		if len(pendingPackets) == 0 {
 			return
 		}
+		proj, env := tenant.Get()
 		b := &ingestpb.Batch{
 			AgentId: toValidUTF8(cfg.AgentID), Host: toValidUTF8(cfg.Host),
-			Project: toValidUTF8(cfg.Project), Env: toValidUTF8(cfg.Env),
+			Project: toValidUTF8(proj), Env: toValidUTF8(env),
 			SentAtMs: time.Now().UnixMilli(), Packets: pendingPackets,
 		}
 		pendingPackets = nil
@@ -168,18 +307,26 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			enqueuePackets()
 		}
 	}
-	// drainStreams 取走并清空流表，转成 StreamDelta 随当前待发 SIP 一起上报。
+	// drainStreams 取走并清空各组件流表，转成带 Component 标识的 StreamDelta 随批上报。
 	drainStreams := func() {
-		stats := tbl.Drain()
-		ds := make([]*ingestpb.StreamDelta, 0, len(stats))
-		for _, s := range stats {
-			ds = append(ds, &ingestpb.StreamDelta{
-				SrcIp: s.SrcIP, DstIp: s.DstIP,
-				SrcPort: int32(s.SrcPort), DstPort: int32(s.DstPort), Ssrc: s.SSRC,
-				Packets: int32(s.Packets), Lost: int32(s.Lost), Reordered: int32(s.Reordered),
-				MaxJitterMs: s.MaxJitterMs, AvgJitterMs: s.AvgJitterMs,
-				FirstTsMs: s.FirstTs, LastTsMs: s.LastTs,
-			})
+		comps := make([]string, 0, len(rtpTables))
+		for comp := range rtpTables {
+			comps = append(comps, comp)
+		}
+		sort.Strings(comps)
+		ds := make([]*ingestpb.StreamDelta, 0)
+		for _, comp := range comps {
+			stats := rtpTables[comp].Drain()
+			for _, s := range stats {
+				ds = append(ds, &ingestpb.StreamDelta{
+					SrcIp: s.SrcIP, DstIp: s.DstIP,
+					SrcPort: int32(s.SrcPort), DstPort: int32(s.DstPort), Ssrc: s.SSRC,
+					Packets: int32(s.Packets), Lost: int32(s.Lost), Reordered: int32(s.Reordered),
+					MaxJitterMs: s.MaxJitterMs, AvgJitterMs: s.AvgJitterMs,
+					FirstTsMs: s.FirstTs, LastTsMs: s.LastTs,
+					Component: toValidUTF8(comp),
+				})
+			}
 		}
 		enqueue(ds)
 	}
@@ -211,6 +358,18 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 	defer batchTicker.Stop()
 	streamTicker := time.NewTicker(time.Duration(cfg.StreamIntervalSec) * time.Second)
 	defer streamTicker.Stop()
+	hbSec := cfg.HeartbeatIntervalSec
+	if hbSec <= 0 {
+		hbSec = 15
+	}
+	heartbeatTicker := time.NewTicker(time.Duration(hbSec) * time.Second)
+	defer heartbeatTicker.Stop()
+
+	linkType := capture.SourceLinkType(src)
+	var dedup *anyPacketDeduper
+	if strings.EqualFold(strings.TrimSpace(cfg.Iface), "any") {
+		dedup = newAnyPacketDeduper(50*time.Millisecond, 4096)
+	}
 
 	for {
 		// 非阻塞检查点：live 读超时唤醒后在此响应取消与定时上报。
@@ -223,6 +382,14 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			drainStreams()
 		case <-packetTicker.C:
 			enqueuePackets() // 200ms 包批定时冲刷
+		case <-heartbeatTicker.C:
+			if hbSink, ok := sink.(HeartbeatSink); ok && cfg.ServerAddr != "" {
+				hbCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+				if ack, err := hbSink.Heartbeat(hbCtx, buildHeartbeat(cfg, disc, "capturing", "", startedAt)); err == nil {
+					applyHeartbeatAck(ack, "heartbeat")
+				}
+				cancel()
+			}
 		default:
 		}
 
@@ -239,6 +406,21 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			}
 			return err
 		}
+		// 控制台停止采集（M12）：抓包与证据环继续，但不解析、不组批、不上报。
+		if captureDisabled.Load() {
+			metrics.IncPackets("stopped")
+			continue
+		}
+		pkt := capture.DecodePacket(data, linkType)
+		udpLayer := pkt.Layer(layers.LayerTypeUDP)
+		if udpLayer == nil {
+			metrics.IncPackets("other") // 非 UDP 载荷：既非信令也非媒体
+			continue
+		}
+		udp, _ := udpLayer.(*layers.UDP)
+		if dedup != nil && dedup.seenRecently(pkt, udp, ci.Timestamp) {
+			continue // Linux "any" 伪网卡跨 bridge/veth 重复投递的同一帧：跳过副本
+		}
 		if ring != nil {
 			if werr := ring.WritePacket(ci, data); werr != nil {
 				// 证据环写失败不阻断采集：解析与上报继续。
@@ -246,15 +428,15 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		}
 		// 包上送：写本地环之后、分类之前。copy 在 addPacket 内做。
 		addPacket(data, ci.Timestamp.UnixMicro(), uint32(ci.Length))
-		pkt := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.NoCopy)
-		udpLayer := pkt.Layer(layers.LayerTypeUDP)
-		if udpLayer == nil {
-			metrics.IncPackets("other") // 非 UDP 载荷：既非信令也非媒体
-			continue
-		}
-		udp, _ := udpLayer.(*layers.UDP)
-		if udp.SrcPort != 5060 && udp.DstPort != 5060 {
-			feedRTPAgent(pkt, udp, ci, tbl)
+		sipPorts := router.AllSIPPorts()
+		if !sipPorts[int(udp.SrcPort)] && !sipPorts[int(udp.DstPort)] && !looksLikeSIP(udp.Payload) {
+			srcIP, dstIP := "", ""
+			if nl := pkt.NetworkLayer(); nl != nil {
+				f := nl.NetworkFlow()
+				srcIP, dstIP = f.Src().String(), f.Dst().String()
+			}
+			comp := router.ClassifyRTP(srcIP, int(udp.SrcPort), dstIP, int(udp.DstPort))
+			feedRTPAgent(pkt, udp, ci, tableFor(comp))
 			continue
 		}
 		m, perr := sip.Parse(udp.Payload)
@@ -268,13 +450,15 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			f := nl.NetworkFlow()
 			srcIP, dstIP = f.Src().String(), f.Dst().String()
 		}
-		pending = append(pending, &ingestpb.SipRecord{
+		comp := router.ClassifySIP(srcIP, int(udp.SrcPort), dstIP, int(udp.DstPort))
+		pendingSIP[comp] = append(pendingSIP[comp], &ingestpb.SipRecord{
 			CallId: toValidUTF8(m.CallID), TsMs: ci.Timestamp.UnixMilli(),
 			Method: toValidUTF8(m.Method), Status: toValidUTF8(m.Status), IsRequest: m.IsRequest,
 			SrcIp: toValidUTF8(srcIP), DstIp: toValidUTF8(dstIP), DstPort: int32(udp.DstPort),
-			Raw: toValidUTF8(m.Raw),
+			Raw: toValidUTF8(m.Raw), Component: toValidUTF8(comp),
 		})
-		if len(pending) >= sipBatchFlush {
+		pendingCount++
+		if pendingCount >= sipBatchFlush {
 			enqueue(nil) // 满 100 条立即发一批，不等 ticker
 		}
 	}
@@ -283,13 +467,65 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 // sendBatch 上送一个批次：失败计数并丢弃，不终止抓包/后续批次。
 // 每批都用脱离取消的 ctx：收尾时父 ctx 已取消，仍要把最后一批送达；
 // 同时保留 5s 上限，挂死的发送不会无限阻塞停机。
-func sendBatch(ctx context.Context, sink Sink, b *ingestpb.Batch, n int) {
+func sendBatch(ctx context.Context, sink Sink, b *ingestpb.Batch, n int, tenant *tenantState) {
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
-	err := sink.Ingest(bctx, b)
+	var err error
+	if as, ok := sink.(AckSink); ok {
+		var ack *ingestpb.Ack
+		ack, err = as.SendBatch(bctx, b)
+		if err == nil && ack != nil && tenant != nil {
+			tenant.Update(ack.Project, ack.Env, "ack")
+		}
+	} else {
+		err = sink.Ingest(bctx, b)
+	}
 	cancel()
 	if err != nil {
 		metrics.IncAgentSendErrors()
 		log.Printf("agent 上报失败（已丢弃该批 %d 条）: %v", n, err)
+	}
+}
+
+// buildHeartbeat 组装 agent 状态心跳消息（含本机 IP 与自动识别到的多组件列表）。
+func buildHeartbeat(cfg config.AgentConfig, disc DiscoveryResult, status, detail string, startedAt int64) *ingestpb.HeartbeatReq {
+	proj, env := cfg.Project, cfg.Env
+	dcs := make([]*ingestpb.DetectedComponent, 0, len(disc.Components))
+	for _, c := range disc.Components {
+		ps := make([]int32, 0, len(c.Ports))
+		for _, p := range c.Ports {
+			ps = append(ps, int32(p))
+		}
+		ips := c.IPs
+		if len(ips) == 0 && c.IP != "" {
+			ips = []string{c.IP}
+		}
+		cid := c.ID
+		if cid == "" {
+			cid = c.Name
+		}
+		dcs = append(dcs, &ingestpb.DetectedComponent{
+			ComponentId: toValidUTF8(cid),
+			Ip:          toValidUTF8(c.IP),
+			Ips:         ips,
+			Name:        toValidUTF8(c.Name),
+			Role:        toValidUTF8(c.Role),
+			Ports:       ps,
+			Evidence:    toValidUTF8(c.Evidence),
+		})
+	}
+	return &ingestpb.HeartbeatReq{
+		AgentId:            toValidUTF8(cfg.AgentID),
+		Host:               toValidUTF8(cfg.Host),
+		Project:            toValidUTF8(proj),
+		Env:                toValidUTF8(env),
+		Iface:              toValidUTF8(cfg.Iface),
+		Bpf:                toValidUTF8(cfg.BPF),
+		Status:             status,
+		StatusDetail:       toValidUTF8(detail),
+		Version:            toValidUTF8(buildinfo.Version),
+		LocalIps:           disc.LocalIPs,
+		StartedAtMs:        startedAt,
+		DetectedComponents: dcs,
 	}
 }
 
@@ -320,4 +556,102 @@ func feedRTPAgent(pkt gopacket.Packet, udp *layers.UDP, ci gopacket.CaptureInfo,
 	}
 	f := nl.NetworkFlow()
 	tbl.Feed(f.Src().String(), f.Dst().String(), int(udp.SrcPort), int(udp.DstPort), h, ci.Timestamp)
+}
+
+type dedupKey struct {
+	srcIP   [4]byte
+	dstIP   [4]byte
+	srcPort uint16
+	dstPort uint16
+	ipID    uint16
+	length  uint16
+	hash    uint64
+}
+
+type dedupEntry struct {
+	k  dedupKey
+	ts time.Time
+}
+
+// anyPacketDeduper 消除 Linux "any" 伪网卡在 bridge/veth 路径上对同一 UDP 帧的重复投递：
+// 仅当 50ms 窗口内出现完全相同的 (四元组 + IPv4 ID + 载荷长度 + 载荷哈希) 才视为副本，
+// 真实重传与不同 RTP 包拥有不同 IPID/Seq，绝不会被误去重。
+type anyPacketDeduper struct {
+	window time.Duration
+	limit  int
+	ring   []dedupEntry
+	seen   map[dedupKey]time.Time
+}
+
+func newAnyPacketDeduper(window time.Duration, limit int) *anyPacketDeduper {
+	if window <= 0 {
+		window = 50 * time.Millisecond
+	}
+	if limit <= 0 {
+		limit = 4096
+	}
+	return &anyPacketDeduper{
+		window: window,
+		limit:  limit,
+		ring:   make([]dedupEntry, 0, limit),
+		seen:   make(map[dedupKey]time.Time, limit),
+	}
+}
+
+func (d *anyPacketDeduper) seenRecently(pkt gopacket.Packet, udp *layers.UDP, now time.Time) bool {
+	if udp == nil {
+		return false
+	}
+	var k dedupKey
+	k.srcPort = uint16(udp.SrcPort)
+	k.dstPort = uint16(udp.DstPort)
+	k.length = uint16(len(udp.Payload))
+	if ip4, ok := pkt.NetworkLayer().(*layers.IPv4); ok {
+		if len(ip4.SrcIP) >= 4 {
+			copy(k.srcIP[:], ip4.SrcIP[:4])
+		}
+		if len(ip4.DstIP) >= 4 {
+			copy(k.dstIP[:], ip4.DstIP[:4])
+		}
+		k.ipID = ip4.Id
+	} else {
+		h := fnv.New64a()
+		if nl := pkt.NetworkLayer(); nl != nil {
+			f := nl.NetworkFlow()
+			_, _ = h.Write([]byte(f.Src().String() + ">" + f.Dst().String()))
+		}
+		_, _ = h.Write(udp.Payload)
+		k.hash = h.Sum64()
+	}
+	if k.hash == 0 {
+		h := fnv.New64a()
+		_, _ = h.Write(udp.Payload)
+		k.hash = h.Sum64()
+	}
+	cutoff := now.Add(-d.window)
+	if last, ok := d.seen[k]; ok && now.Sub(last) <= d.window {
+		return true
+	}
+	if len(d.ring) >= d.limit {
+		for len(d.ring) > 0 && d.ring[0].ts.Before(cutoff) {
+			old := d.ring[0]
+			d.ring = d.ring[1:]
+			if t, ok := d.seen[old.k]; ok && !t.After(old.ts) {
+				delete(d.seen, old.k)
+			}
+		}
+		if len(d.ring) >= d.limit {
+			old := d.ring[0]
+			d.ring = d.ring[1:]
+			delete(d.seen, old.k)
+		}
+	}
+	d.seen[k] = now
+	d.ring = append(d.ring, dedupEntry{k: k, ts: now})
+	// 避免长期运行 ring 底层数组只增不减
+	if len(d.ring) == 0 && cap(d.ring) > d.limit*2 {
+		d.ring = make([]dedupEntry, 0, d.limit)
+	}
+	_ = binary.BigEndian
+	return false
 }

@@ -19,6 +19,16 @@ func openTestStore(t *testing.T) *store.Store {
 		t.Fatalf("打开测试库失败: %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
+	// M12 采集准入：测试库预登记测试涉及的租户（生产由管理台先建）。
+	now := time.Now().UnixMilli()
+	for _, pe := range [][2]string{
+		{"default", "default"}, {"demo", "lab"}, {"test", "stage"},
+		{"projB", "prod"}, {"demo", "prod"}, {"p", "e"},
+	} {
+		if err := st.EnsureProjectEnv(pe[0], pe[1], now); err != nil {
+			t.Fatalf("登记测试环境 %s/%s 失败: %v", pe[0], pe[1], err)
+		}
+	}
 	return st
 }
 

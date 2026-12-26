@@ -1,7 +1,6 @@
 <script setup>
 // FeedbackTab：通话反馈——检索条（关键字/环境/时间区间）→ 通话表格 → 行展开
-// 反馈表单（rootCause/component/notes/writeRule）→ adminApi.feedback；成功提示
-// 生成的知识库/规则 ID。
+// 反馈表单（rootCause/component/notes）→ adminApi.feedback，写入项目知识库。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
 import { feedbackPayload, fmtTime } from '../../adminModel'
@@ -22,7 +21,7 @@ const f = reactive({ q: '', env: '', since: '', until: '' })
 // 展开的反馈表单：callId → 表单状态
 const openCall = ref('')
 const result = ref('')
-const form = reactive({ rootCause: '', component: '', notes: '', writeRule: false })
+const form = reactive({ rootCause: '', component: '', notes: '' })
 const fbBusy = ref(false)
 const fbMsg = ref('')
 const fbErr = ref('')
@@ -64,7 +63,7 @@ function toggleRow(callId) {
     return
   }
   openCall.value = callId
-  Object.assign(form, { rootCause: '', component: '', notes: '', writeRule: false })
+  Object.assign(form, { rootCause: '', component: '', notes: '' })
   fbMsg.value = ''
   fbErr.value = ''
   result.value = ''
@@ -80,10 +79,7 @@ async function submitFeedback(callId) {
   fbBusy.value = true
   try {
     const out = await adminApi.feedback(callId, feedbackPayload(form))
-    const parts = [`知识库案例 #${out.kbId}`]
-    if (out.ruleId) parts.push(`自定义规则 ${out.ruleId}`)
-    // 成功提示放在表格上方的横幅里：行折叠后用户仍能看到结果。
-    result.value = `通话 ${callId} 反馈已提交：${parts.join('，')}`
+    result.value = `通话 ${callId} 反馈已写入项目规则知识库（案例 #${out.kbId}）`
     openCall.value = ''
     await load()
   } catch (e) {
@@ -160,15 +156,12 @@ onMounted(load)
                     <label>责任组件（可选）</label>
                     <input type="text" v-model="form.component" placeholder="如 natsim" />
                   </div>
-                  <label class="fb-check">
-                    <input type="checkbox" v-model="form.writeRule" />
-                    同时生成自定义规则（同类症状自动带出该根因）
-                  </label>
+                  <div class="field" style="flex:1">
+                    <label>备注（可选）</label>
+                    <input type="text" v-model="form.notes" placeholder="补充排查记录或处理措施" />
+                  </div>
                 </div>
-                <div class="field">
-                  <label>备注（可选）</label>
-                  <input type="text" v-model="form.notes" />
-                </div>
+                <p class="meta" style="margin:0">提交后将沉淀到本项目诊断规则知识库，同类症状的新通话自动命中并展示参考根因。</p>
                 <div class="fb-actions">
                   <button class="btn btn-primary btn-sm" :disabled="fbBusy" @click.stop="submitFeedback(c.CallID)">
                     {{ fbBusy ? '提交中…' : '提交反馈' }}

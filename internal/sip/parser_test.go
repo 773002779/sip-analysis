@@ -95,4 +95,9 @@ func TestParseMalformed(t *testing.T) {
 	if _, err := Parse([]byte("garbage")); err == nil {
 		t.Error("垃圾输入应报错")
 	}
+	// HEP3 二进制封装包含 SIP 载荷与空格，但首行不是纯 ASCII SIP Method，绝不可误解析为 SIP
+	hep3 := "HEP3\x03\x00\x00\x00INVITE sip:1002@172.20.0.10 SIP/2.0\r\nCall-ID: hep-bad-1\r\n\r\n"
+	if _, err := Parse([]byte(hep3)); err == nil {
+		t.Error("HEP3 二进制封装帧应被 sip.Parse 拒绝")
+	}
 }

@@ -94,22 +94,196 @@ type chatResponse struct {
 		// 可读报错并提示调大 max_tokens。
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int64 `json:"prompt_tokens"`
+		CompletionTokens int64 `json:"completion_tokens"`
+		TotalTokens      int64 `json:"total_tokens"`
+	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
-// errTruncated 是两种格式共用的截断报错（finish_reason=length /
-// stop_reason=max_tokens）。
-var errTruncated = errors.New("AI 输出在 max_tokens 处被截断（输出未完整），请调大 max_tokens 后重试")
+// Usage 记录单次大模型调用的 Token 消耗（兼容 OpenAI 与 Anthropic 两种响应口径）。
+type Usage struct {
+	PromptTokens     int64 `json:"promptTokens"`
+	CompletionTokens int64 `json:"completionTokens"`
+	TotalTokens      int64 `json:"totalTokens"`
+}
 
-// Complete 调一次对话补全：返回首个 choice/content block 的文本。
+// CompleteResult 是对话补全输出：正文 + 本次消耗的 Token 用量。
+type CompleteResult struct {
+	Content string
+	Usage   Usage
+}
+
+// errTruncated 是两种格式共用的截断报错（finish_reason=length /
+// stop_reason=max_tokens）。TruncatedError 携带已生成的部分输出，供调用方
+// 做多轮续写（M12：把半截内容发回去让模型接着写，而不是直接报错失败）。
+var errTruncated = errors.New("AI 输出在 max_tokens 处被截断（输出未完整）")
+
+// TruncatedError 是截断错误：识别用 errors.As，续写用 Partial。
+type TruncatedError struct {
+	Partial string
+}
+
+func (e *TruncatedError) Error() string { return errTruncated.Error() }
+func (e *TruncatedError) Unwrap() error { return errTruncated }
+
+// Complete 调一次对话补全：返回首个 choice/content block 的文本与 Token 用量。
 // 5xx/网络错误重试一次（总最多两次），4xx 不重试（配置/鉴权问题重试无意义）。
-func (c *Client) Complete(ctx context.Context, system, user string) (string, error) {
+func (c *Client) Complete(ctx context.Context, system, user string) (CompleteResult, error) {
 	if NormalizeFormat(c.cfg.APIFormat) == FormatAnthropic {
 		return c.completeAnthropic(ctx, system, user)
 	}
 	return c.completeOpenAI(ctx, system, user)
+}
+
+// MaxContinuationRounds 是输出被 max_tokens 截断时的最大续写轮数（M12）：
+// 每轮把已生成内容作为 assistant 消息发回要求「从截断处继续」，全部轮次的
+// Token 都会记账；超过轮数仍截断才报错。
+const MaxContinuationRounds = 3
+
+// CompleteWithContinuation 带自动续写的补全：输出在 max_tokens 处被截断时，
+// 把已生成的部分作为 assistant 轮发回并要求继续，最多 MaxContinuationRounds
+// 轮，成功后拼接为完整输出。rounds 收集每轮（含续写）的原始输出与截断标记，
+// 供调用方落文件追溯；usage 是全部轮次的合计。拼不出完整输出时返回最后一个
+// TruncatedError（Partial 为已拼接的全部内容）。
+func (c *Client) CompleteWithContinuation(ctx context.Context, system, user string) (content string, usage Usage, rounds []string, err error) {
+	var sb strings.Builder
+	prompt := user
+	for round := 0; ; round++ {
+		var (
+			res CompleteResult
+			rerr error
+		)
+		if NormalizeFormat(c.cfg.APIFormat) == FormatAnthropic {
+			res, rerr = c.completeAnthropicContinuation(ctx, system, prompt, sb.String())
+		} else {
+			res, rerr = c.completeOpenAIContinuation(ctx, system, prompt, sb.String())
+		}
+		usage.PromptTokens += res.Usage.PromptTokens
+		usage.CompletionTokens += res.Usage.CompletionTokens
+		usage.TotalTokens += res.Usage.TotalTokens
+		var terr *TruncatedError
+		if rerr == nil {
+			sb.WriteString(res.Content)
+			rounds = append(rounds, res.Content)
+			return sb.String(), usage, rounds, nil
+		}
+		if !errors.As(rerr, &terr) {
+			return sb.String(), usage, rounds, rerr
+		}
+		// 截断：记下本轮部分输出，带已有内容续写。
+		sb.WriteString(terr.Partial)
+		rounds = append(rounds, terr.Partial)
+		if round+1 > MaxContinuationRounds {
+			return sb.String(), usage, rounds, &TruncatedError{Partial: sb.String()}
+		}
+		prompt = "" // 续写轮以 sb（已生成内容）为上下文，不再重复原始问题
+	}
+}
+
+// completeOpenAIContinuation 是 completeOpenAI 的续写形态：assistant 已生成
+// 内容非空时，消息序列变为 [system, user(原始问题), assistant(已生成), user(继续指令)]，
+// 让模型从截断处接着写。
+func (c *Client) completeOpenAIContinuation(ctx context.Context, system, user, partial string) (CompleteResult, error) {
+	msgs := []chatMessage{{Role: "system", Content: system}}
+	if partial == "" {
+		msgs = append(msgs, chatMessage{Role: "user", Content: user})
+	} else {
+		msgs = append(msgs,
+			chatMessage{Role: "user", Content: user},
+			chatMessage{Role: "assistant", Content: partial},
+			chatMessage{Role: "user", Content: "你的上一条输出在长度上限处被截断了。不要重复任何已输出的内容，从中断的那个字符开始原样继续输出剩余部分，直到 JSON 对象完整结束。"})
+	}
+	return c.postOpenAI(ctx, msgs)
+}
+
+// completeAnthropicContinuation 是 completeAnthropic 的续写形态：Anthropic 支持
+// 预填充 assistant 轮——把已生成内容作为最后一条 assistant 消息，模型从它继续。
+func (c *Client) completeAnthropicContinuation(ctx context.Context, system, user, partial string) (CompleteResult, error) {
+	reqBody := anthropRequest{
+		Model:    c.cfg.Model,
+		System:   system,
+		Messages: []anthropMsg{{Role: "user", Content: user}},
+	}
+	if partial != "" {
+		reqBody.Messages = append(reqBody.Messages, anthropMsg{Role: "assistant", Content: partial})
+	}
+	if c.cfg.MaxTokens > 0 {
+		reqBody.MaxTokens = c.cfg.MaxTokens
+	} else {
+		reqBody.MaxTokens = 1024
+	}
+	t := c.cfg.Temperature
+	reqBody.Temperature = &t
+	raw, err := json.Marshal(reqBody)
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	base := strings.TrimRight(c.cfg.BaseURL, "/")
+	url := base + "/messages"
+	if !strings.HasSuffix(base, "/v1") {
+		url = base + "/v1/messages"
+	}
+	headers := map[string]string{"anthropic-version": "2023-06-01"}
+	if c.key != "" {
+		headers["x-api-key"] = c.key
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return CompleteResult{}, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		code, data, err := c.doPost(ctx, url, headers, raw)
+		if err != nil {
+			lastErr = fmt.Errorf("连接 AI 端点失败: %w", err)
+			continue
+		}
+		if code >= 500 {
+			lastErr = fmt.Errorf("AI 端点返回 %d", code)
+			continue
+		}
+		if code != http.StatusOK {
+			return CompleteResult{}, fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
+		}
+		var ar anthropResponse
+		if err := json.Unmarshal(data, &ar); err != nil {
+			return CompleteResult{}, fmt.Errorf("AI 端点响应解析失败: %w", err)
+		}
+		if ar.Error != nil && ar.Error.Message != "" {
+			return CompleteResult{}, fmt.Errorf("AI 端点错误: %s", ar.Error.Message)
+		}
+		var u Usage
+		if ar.Usage != nil {
+			u = Usage{
+				PromptTokens:     ar.Usage.InputTokens,
+				CompletionTokens: ar.Usage.OutputTokens,
+				TotalTokens:      ar.Usage.InputTokens + ar.Usage.OutputTokens,
+			}
+		}
+		if ar.StopReason == "max_tokens" {
+			partial := ""
+			for _, blk := range ar.Content {
+				if blk.Type == "text" {
+					partial += blk.Text
+				}
+			}
+			return CompleteResult{Usage: u}, &TruncatedError{Partial: partial}
+		}
+		for _, blk := range ar.Content {
+			if blk.Type == "text" && blk.Text != "" {
+				return CompleteResult{Content: blk.Text, Usage: u}, nil
+			}
+		}
+		return CompleteResult{}, fmt.Errorf("AI 端点响应缺少 content[].text")
+	}
+	return CompleteResult{}, lastErr
 }
 
 // doPost 是两种格式共用的传输段：POST + 鉴权头 + 读响应体。
@@ -136,13 +310,18 @@ func (c *Client) doPost(ctx context.Context, url string, headers map[string]stri
 }
 
 // completeOpenAI 走 OpenAI 兼容 /chat/completions。
-func (c *Client) completeOpenAI(ctx context.Context, system, user string) (string, error) {
+func (c *Client) completeOpenAI(ctx context.Context, system, user string) (CompleteResult, error) {
+	return c.postOpenAI(ctx, []chatMessage{
+		{Role: "system", Content: system},
+		{Role: "user", Content: user},
+	})
+}
+
+// postOpenAI 发送一组消息到 /chat/completions（单次请求与续写轮共用传输段）。
+func (c *Client) postOpenAI(ctx context.Context, msgs []chatMessage) (CompleteResult, error) {
 	body := chatRequest{
-		Model: c.cfg.Model,
-		Messages: []chatMessage{
-			{Role: "system", Content: system},
-			{Role: "user", Content: user},
-		},
+		Model:       c.cfg.Model,
+		Messages:    msgs,
 		Temperature: c.cfg.Temperature,
 		MaxTokens:   c.cfg.MaxTokens,
 		Stream:      false,
@@ -152,7 +331,7 @@ func (c *Client) completeOpenAI(ctx context.Context, system, user string) (strin
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return "", err
+		return CompleteResult{}, err
 	}
 	url := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
 	headers := map[string]string{}
@@ -164,7 +343,7 @@ func (c *Client) completeOpenAI(ctx context.Context, system, user string) (strin
 		if attempt > 0 {
 			select { // 重试前尊重取消
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return CompleteResult{}, ctx.Err()
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
@@ -178,27 +357,38 @@ func (c *Client) completeOpenAI(ctx context.Context, system, user string) (strin
 			continue // 服务端错误：重试一次
 		}
 		if code != http.StatusOK {
-			return "", fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
+			return CompleteResult{}, fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
 		}
 		var cr chatResponse
 		if err := json.Unmarshal(data, &cr); err != nil {
-			return "", fmt.Errorf("AI 端点响应解析失败: %w", err)
+			return CompleteResult{}, fmt.Errorf("AI 端点响应解析失败: %w", err)
 		}
 		if cr.Error != nil && cr.Error.Message != "" {
-			return "", fmt.Errorf("AI 端点错误: %s", cr.Error.Message)
+			return CompleteResult{}, fmt.Errorf("AI 端点错误: %s", cr.Error.Message)
 		}
 		if len(cr.Choices) == 0 {
-			return "", fmt.Errorf("AI 端点响应缺少 choices")
+			return CompleteResult{}, fmt.Errorf("AI 端点响应缺少 choices")
 		}
-		if cr.Choices[0].FinishReason == "length" {
-			return "", errTruncated
-		}
-		if cr.Choices[0].Message.Content == "" {
-			return "", fmt.Errorf("AI 端点响应缺少 choices[0].message.content")
-		}
-		return cr.Choices[0].Message.Content, nil
+			var u Usage
+			if cr.Usage != nil {
+				u = Usage{
+					PromptTokens:     cr.Usage.PromptTokens,
+					CompletionTokens: cr.Usage.CompletionTokens,
+					TotalTokens:      cr.Usage.TotalTokens,
+				}
+				if u.TotalTokens == 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0) {
+					u.TotalTokens = u.PromptTokens + u.CompletionTokens
+				}
+			}
+			if cr.Choices[0].FinishReason == "length" {
+				return CompleteResult{Usage: u}, &TruncatedError{Partial: cr.Choices[0].Message.Content}
+			}
+			if cr.Choices[0].Message.Content == "" {
+				return CompleteResult{Usage: u}, fmt.Errorf("AI 端点响应缺少 choices[0].message.content")
+			}
+			return CompleteResult{Content: cr.Choices[0].Message.Content, Usage: u}, nil
 	}
-	return "", lastErr
+	return CompleteResult{}, lastErr
 }
 
 // anthropRequest / anthropResponse 是 Anthropic /messages 的最小子集：
@@ -222,7 +412,11 @@ type anthropResponse struct {
 	} `json:"content"`
 	// stop_reason=max_tokens 与 OpenAI finish_reason=length 同义（输出截断）。
 	StopReason string `json:"stop_reason"`
-	Error      *struct {
+	Usage      *struct {
+		InputTokens  int64 `json:"input_tokens"`
+		OutputTokens int64 `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -231,7 +425,7 @@ type anthropResponse struct {
 // system prompt 放独立字段（Anthropic 不吃 system role 的 chat 消息）。
 // URL 规则：base_url 已含 /v1（如 https://api.anthropic.com/v1）时拼
 // /messages；裸域名则补 /v1/messages。
-func (c *Client) completeAnthropic(ctx context.Context, system, user string) (string, error) {
+func (c *Client) completeAnthropic(ctx context.Context, system, user string) (CompleteResult, error) {
 	reqBody := anthropRequest{
 		Model:    c.cfg.Model,
 		System:   system,
@@ -246,7 +440,7 @@ func (c *Client) completeAnthropic(ctx context.Context, system, user string) (st
 	reqBody.Temperature = &t
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", err
+		return CompleteResult{}, err
 	}
 	base := strings.TrimRight(c.cfg.BaseURL, "/")
 	url := base + "/messages"
@@ -262,7 +456,7 @@ func (c *Client) completeAnthropic(ctx context.Context, system, user string) (st
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return CompleteResult{}, ctx.Err()
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
@@ -276,26 +470,40 @@ func (c *Client) completeAnthropic(ctx context.Context, system, user string) (st
 			continue
 		}
 		if code != http.StatusOK {
-			return "", fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
+			return CompleteResult{}, fmt.Errorf("AI 端点返回 %d: %s", code, truncate(string(data), 200))
 		}
 		var ar anthropResponse
 		if err := json.Unmarshal(data, &ar); err != nil {
-			return "", fmt.Errorf("AI 端点响应解析失败: %w", err)
+			return CompleteResult{}, fmt.Errorf("AI 端点响应解析失败: %w", err)
 		}
 		if ar.Error != nil && ar.Error.Message != "" {
-			return "", fmt.Errorf("AI 端点错误: %s", ar.Error.Message)
+			return CompleteResult{}, fmt.Errorf("AI 端点错误: %s", ar.Error.Message)
 		}
-		if ar.StopReason == "max_tokens" {
-			return "", errTruncated
-		}
+			var u Usage
+			if ar.Usage != nil {
+				u = Usage{
+					PromptTokens:     ar.Usage.InputTokens,
+					CompletionTokens: ar.Usage.OutputTokens,
+					TotalTokens:      ar.Usage.InputTokens + ar.Usage.OutputTokens,
+				}
+			}
+			if ar.StopReason == "max_tokens" {
+				partial := ""
+				for _, blk := range ar.Content {
+					if blk.Type == "text" {
+						partial += blk.Text
+					}
+				}
+				return CompleteResult{Usage: u}, &TruncatedError{Partial: partial}
+			}
 		for _, blk := range ar.Content {
 			if blk.Type == "text" && blk.Text != "" {
-				return blk.Text, nil
+				return CompleteResult{Content: blk.Text, Usage: u}, nil
 			}
 		}
-		return "", fmt.Errorf("AI 端点响应缺少 content[].text")
+		return CompleteResult{}, fmt.Errorf("AI 端点响应缺少 content[].text")
 	}
-	return "", lastErr
+	return CompleteResult{}, lastErr
 }
 
 // Diagnosis 是 AI 根因结论（严格校验后的结构）。
@@ -317,6 +525,15 @@ type Diagnosis struct {
 
 // ErrDisabled 表示有效 AI 配置未启用（Web 层把手动触发映射为 409）。
 var ErrDisabled = errors.New("该项目的 AI 诊断未启用")
+
+// ErrTokenLimitExceeded 表示该项目在按天/按周/按月任一周期已达到配置的 Token 用量上限。
+var ErrTokenLimitExceeded = errors.New("该项目 AI Token 用量已达上限，已禁止继续使用")
+
+// ErrInProgress 表示该通话已有 AI 诊断任务排队中或正在分析中（Web 层映射为 409）。
+var ErrInProgress = errors.New("该通话正在 AI 诊断中，请等待当前结果完成")
+
+// ErrAlreadyDiagnosed 表示该通话已完成 AI 诊断且未提供新的故障现象/补充信息（Web 层映射为 409）。
+var ErrAlreadyDiagnosed = errors.New("该通话已完成 AI 诊断，未提供新的故障现象或信息前不允许再次诊断")
 
 // rawDiagnosis 是模型输出的严格形状：confidence/problem 必须出现；
 // schema 之外的字段（含 skill_scope/skill_version/model）由 DisallowUnknownFields 拒绝。
@@ -422,6 +639,8 @@ const baseRules = `你是 SIP/VoIP 通信网络的故障诊断专家，只负责
 - 不编造观测里不存在的事实。`
 
 // outputFormat 是 system prompt 的最后一段：固定的输出 JSON schema。
+// M12 精简输出：字段限长是硬约束——中文根因 JSON 实测 800–1600 token，
+// 放任长文本极易在 max_tokens 处截断；一句话上限让 2048 token 稳定承载。
 const outputFormat = `# 输出格式
 只输出一个 JSON 对象（不要 Markdown 围栏、不要解释文字），字段必须且只能是以下这些：
 {"root_cause": "一句话根因", "segment": "组件段，如 a→b，无则空串",
@@ -430,7 +649,8 @@ const outputFormat = `# 输出格式
  "chain": ["症状→机理→影响 的因果链各环节"],
  "evidence": ["支撑该结论的观测事实"],
  "next_steps": ["验证/修复的具体动作"]}
-要求：root_cause 非空；confidence 为 0 到 1 的小数；problem 必须给出；数组元素不能是空字符串；evidence 必须引用输入中的观测。`
+精简要求（硬约束）：root_cause 不超过 40 个汉字；chain/evidence/next_steps 每个数组不超过 4 条、每条不超过 30 个汉字；不输出任何重复信息。
+其他要求：root_cause 非空；confidence 为 0 到 1 的小数；problem 必须给出；数组元素不能是空字符串；evidence 必须引用输入中的观测。`
 
 // BuildPrompt 生成 system/user 两条消息：角色 + 输出 schema 固定，
 // user 是通话的结构化摘要。字段全部为元数据，不含媒体载荷。
@@ -516,6 +736,30 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// FormatRawRounds 把一次诊断的全部输出轮次格式化为可追溯的纯文本文档（M12）：
+// 截断续写的每一轮带分隔标记，便于排查「输出到底在哪断的」。rounds 为空
+// （调用前就失败，如连接错误）时也返回一份带错误说明的文档。
+func FormatRawRounds(system, user string, rounds []string, model string, finalErr error) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# model=%s time=%s\n", model, time.Now().Format(time.RFC3339))
+	if finalErr != nil {
+		fmt.Fprintf(&sb, "# final_error=%s\n", strings.ReplaceAll(finalErr.Error(), "\n", " "))
+	}
+	fmt.Fprintf(&sb, "\n## system\n%s\n\n## user\n%s\n", system, user)
+	if len(rounds) == 0 {
+		sb.WriteString("\n## output\n（本次调用未产生任何模型输出）\n")
+		return sb.String()
+	}
+	for i, r := range rounds {
+		if i == 0 {
+			fmt.Fprintf(&sb, "\n## output 第 1 轮\n%s\n", r)
+			continue
+		}
+		fmt.Fprintf(&sb, "\n## output 续写第 %d 轮（上一轮在 max_tokens 处被截断）\n%s\n", i+1, r)
+	}
+	return sb.String()
 }
 
 // xmlEscape 转义会破坏 <symptom> 标签边界的三个字符。

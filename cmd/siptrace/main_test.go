@@ -54,13 +54,14 @@ func TestLoadStandaloneIfaceOverridesReplayPcap(t *testing.T) {
 	}
 }
 
-func TestLoadStandaloneRequiresSource(t *testing.T) {
+func TestLoadStandaloneAutoIface(t *testing.T) {
 	p := writeStandaloneConfig(t, "agent_id: local\n")
-	if _, _, err := loadStandalone(p, "", "", "", "", ""); err == nil {
-		t.Fatal("无 iface/replay_pcap 应报错")
+	cfg, _, err := loadStandalone(p, "", "", "", "", "")
+	if err != nil {
+		t.Fatalf("默认自动探测网卡不应报错: %v", err)
 	}
-	if _, _, err := loadStandalone("", "", "", "", "", ""); err == nil {
-		t.Fatal("默认配置无源也应报错")
+	if cfg.Iface != "auto" {
+		t.Fatalf("缺省 iface 应回落 auto，got %q", cfg.Iface)
 	}
 }
 

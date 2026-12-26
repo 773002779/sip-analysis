@@ -3,7 +3,7 @@
 // 保留天数、AI 摘要含来源徽章、密钥状态）。超管可新增项目与编辑项目（显示名/启停）。
 import { computed, onMounted, ref } from 'vue'
 import { ApiError, adminApi } from '../../adminApi'
-import { fmtTime } from '../../adminModel'
+import { fmtTime, fmtTokens } from '../../adminModel'
 
 const props = defineProps({
   me: { type: Object, required: true },
@@ -103,6 +103,42 @@ async function saveEdit(name) {
   }
 }
 
+// ── 新增环境（M12：环境是采集准入的前提，采集侧未登记租户会被拒绝） ──
+const envCreating = ref('')      // 正在添加环境的项目名（''=无）
+const newEnv = ref({ env: '', displayName: '' })
+const envCreateErr = ref('')
+const envCreatingBusy = ref(false)
+
+function startCreateEnv(p) {
+  envCreating.value = p.name
+  newEnv.value = { env: '', displayName: '' }
+  envCreateErr.value = ''
+}
+
+async function doCreateEnv() {
+  const project = envCreating.value
+  const envName = newEnv.value.env.trim()
+  if (!envName) {
+    envCreateErr.value = '请输入环境名'
+    return
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(envName)) {
+    envCreateErr.value = '环境名只能包含字母、数字、点、下划线和连字符'
+    return
+  }
+  envCreatingBusy.value = true
+  envCreateErr.value = ''
+  try {
+    await adminApi.createEnv(project, envName, newEnv.value.displayName.trim())
+    envCreating.value = ''
+    await load()
+  } catch (e) {
+    envCreateErr.value = e instanceof ApiError ? e.message : `创建环境失败：${e.message}`
+  } finally {
+    envCreatingBusy.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -165,7 +201,27 @@ onMounted(load)
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty">暂无环境（尚无 agent 上报）</p>
+        <p v-else class="empty">暂无环境（尚无采集点上报，可先在下方登记）</p>
+
+        <!-- 新增环境（仅超管）：环境登记后采集侧才允许向该租户上报（M12） -->
+        <div v-if="isSuper && envCreating === p.name" class="ov-edit">
+          <div class="field">
+            <label>环境名</label>
+            <input type="text" v-model="newEnv.env" placeholder="如 default / prod / lab" style="width:160px" @keyup.enter="doCreateEnv" />
+          </div>
+          <div class="field">
+            <label>显示名（可选）</label>
+            <input type="text" v-model="newEnv.displayName" placeholder="留空则用环境名" style="width:180px" @keyup.enter="doCreateEnv" />
+          </div>
+          <button class="btn btn-primary btn-sm" :disabled="envCreatingBusy" @click="doCreateEnv">
+            {{ envCreatingBusy ? '创建中…' : '登记环境' }}
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="envCreating = ''">取消</button>
+          <span v-if="envCreateErr" class="ov-err">{{ envCreateErr }}</span>
+        </div>
+        <div v-else-if="isSuper" style="margin-top:8px">
+          <button class="btn btn-ghost btn-sm" @click="startCreateEnv(p)">+ 新增环境</button>
+        </div>
 
         <div class="ov-meta">
           <div>保留天数：<b>{{ p.retentionDays }}</b></div>
@@ -176,6 +232,16 @@ onMounted(load)
             <span class="pill pill-info">{{ aiSourceText(p.ai?.source) }}</span>
           </div>
           <div>密钥状态：<span class="pill" :class="p.apiKeySet ? 'pill-ok' : 'pill-problem'">{{ p.apiKeySet ? '已配置' : '未配置' }}</span></div>
+          <div v-if="p.tokenUsage">
+            Token 用量：
+            今日 <b>{{ fmtTokens(p.tokenUsage.day?.totalTokens) }}</b>
+            <span v-if="p.ai?.tokenLimitDay > 0"> / {{ fmtTokens(p.ai.tokenLimitDay) }}</span>
+            · 本月 <b>{{ fmtTokens(p.tokenUsage.month?.totalTokens) }}</b>
+            <span v-if="p.ai?.tokenLimitMonth > 0"> / {{ fmtTokens(p.ai.tokenLimitMonth) }}</span>
+            <span v-if="p.tokenLimitExceeded" class="pill pill-problem" style="margin-left:6px">
+              已达{{ p.tokenLimitPeriod === 'day' ? '日' : p.tokenLimitPeriod === 'week' ? '周' : '月' }}上限（已停用）
+            </span>
+          </div>
           <div class="meta">创建时间：{{ fmtTime(p.createdAt) }}</div>
         </div>
       </div>

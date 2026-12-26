@@ -65,8 +65,6 @@ function render() {
     m.colInfo.forEach((c, i) => data.push([2, i, c]))
   }
 
-  const arrowLen = Math.max(28, Math.min(90, (avail - 168) / Math.max(m.cols.length - 1, 1) * 0.42))
-
   const option = {
     width: Math.max(m.width, avail),
     height: m.height,
@@ -141,11 +139,12 @@ function render() {
           })
           return { type: 'group', children: items }
         }
-        // ---- 信令行：箭头 + 方法/状态（色卡、白底胶囊） + Δt ----
+        // ---- 信令行：整段箭头（发起泳道 → 目标泳道）+ 方法/状态（白底胶囊） + Δt ----
         const x1 = e.x1, x2 = e.x2, y = e.y
-        const L = Math.min(arrowLen, Math.abs(x2 - x1) || 1)
         const sgn = x2 >= x1 ? 1 : -1
-        const ax1 = x1, ax2 = x1 + sgn * L
+        const pad = Math.min(8, Math.abs(x2 - x1) / 4)
+        const ax1 = x1 + sgn * pad
+        const ax2 = x2 - sgn * pad
         const children = []
         if (e.selfLoop) {
           // 同列自环：右侧小弧（Homer radial-arrow 语义）
@@ -172,15 +171,18 @@ function render() {
           })
         }
         const midX = (ax1 + ax2) / 2
-        // 标签画在线的中点上（白底胶囊）：先后再字，字压线但线不透字。
+        const tagText = e.displayLabel || e.label
+        const tagFill = e.leg === 'A' ? '#0e9f6e' : (e.leg === 'B' ? '#7c3aed' : e.color)
+        // 标签画在线的中点上（白底胶囊）：先线后字，字压线但线不透字。
         children.push({
-          type: 'text', style: tagStyle(e.label, midX, y, e.color),
+          type: 'text', style: tagStyle(tagText, midX, y, tagFill),
         })
         if (!props.compact && e.dtMs > 0) {
+          const leftX = Math.min(ax1, ax2)
           children.push({
             type: 'text', style: {
-              text: `+${e.dtMs}ms`, x: ax1, y: y + 11, textAlign: 'left',
-              fill: '#94a3b8', font: '9.5px sans-serif',
+              text: `+${e.dtMs}ms`, x: leftX + 8, y: y + 13, textAlign: 'left',
+              fill: '#64748b', font: '9.5px ui-monospace,monospace',
               backgroundColor: '#ffffff', padding: [1, 3, 1, 3], borderRadius: 3,
             },
           })

@@ -22,6 +22,10 @@ func setupWith(t *testing.T, seed func(*store.Store)) http.Handler {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	// M12 采集准入：测试库预登记 default/default 环境（生产由管理台先建）。
+	if err := st.EnsureProjectEnv("default", "default", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	st.UpsertCall(store.CallRow{CallID: "w1", From: "100", To: "200", State: "ended"})
 	st.SaveMsgs([]store.MsgRow{{CallID: "w1", Method: "INVITE", IsRequest: true, Raw: "INVITE ..."}})
 	if seed != nil {
@@ -413,8 +417,61 @@ func TestListCallsFilterParams(t *testing.T) {
 	if got := fetch("?call_id=w2&problem=0"); len(got) != 0 {
 		t.Fatalf("组合过滤应无命中: %v", got)
 	}
-	if got := fetch("?since=1&until=2"); len(got) != 0 {
-		t.Fatalf("时间区间过滤失败: %v", got)
+		if got := fetch("?since=1&until=2"); len(got) != 0 {
+			t.Fatalf("时间区间过滤失败: %v", got)
+		}
+	}
+
+// TestCallDetailMergesB2BUAGroup M9.3 回归：点开 B2BUA 组的 B 腿详情时，
+// /api/calls/{id} 应返回全组合并且按 Ts 排序的 msgs 与合并的 streams，
+// 保证首条消息是 A 腿发起方的 INVITE，而不是 B 腿 freeswitch。
+func TestCallDetailMergesB2BUAGroup(t *testing.T) {
+	h := setupWith(t, func(st *store.Store) {
+		// w1 已在 setup 中作为 A 腿（StartedAt=100，INVITE）；新增 B 腿（StartedAt=111，
+		// CallID 字典序 "7098-b" < "w1"），同属组 g1。
+		_ = st.UpsertCall(store.CallRow{
+			CallID: "7098-b", From: "sip:100@fs", To: "sip:200@ka",
+			State: "ended", StartedAt: 111, EndedAt: 210, GroupID: "g1",
+		})
+		_ = st.SaveMsgsHop("fs", []store.MsgRow{
+			{CallID: "7098-b", Ts: 111, SrcIP: "10.0.0.20", DstIP: "10.0.0.10", Method: "INVITE", IsRequest: true},
+		})
+		_ = st.ReplaceStreams("w1", "ua", []store.StreamRow{
+			{CallID: "w1", Hop: "ua", SrcIP: "10.0.0.101", SrcPort: 20000, DstIP: "10.0.0.30", DstPort: 30000, Packets: 100},
+		})
+		_ = st.ReplaceStreams("7098-b", "ua-b", []store.StreamRow{
+			{CallID: "7098-b", Hop: "ua-b", SrcIP: "10.0.0.30", SrcPort: 30002, DstIP: "10.0.0.3", DstPort: 40000, Packets: 90},
+		})
+		_ = st.SaveGroups(map[string]string{"w1": "g1", "7098-b": "g1"})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/calls/7098-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("code=%d", resp.StatusCode)
+	}
+	var d struct {
+		Group struct {
+			Members []string `json:"members"`
+		} `json:"group"`
+		Msgs    []store.MsgRow    `json:"msgs"`
+		Streams []store.StreamRow `json:"streams"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Group.Members) != 2 || d.Group.Members[0] != "w1" || d.Group.Members[1] != "7098-b" {
+		t.Fatalf("group.members 应按 StartedAt 升序（A 腿在前），got %v", d.Group.Members)
+	}
+	if len(d.Msgs) < 2 || d.Msgs[0].CallID != "w1" || d.Msgs[1].CallID != "7098-b" {
+		t.Fatalf("点开 B 腿时应合并返回全组按 Ts 排序的 msgs，got %+v", d.Msgs)
+	}
+	if len(d.Streams) != 2 {
+		t.Fatalf("点开 B 腿时应合并返回 A+B 腿 2 条 streams，got %d: %+v", len(d.Streams), d.Streams)
 	}
 }
 

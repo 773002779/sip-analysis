@@ -33,12 +33,32 @@ type Options struct {
 	RetentionChanged func()
 	// Skills 非 nil 时注册 /api/admin/skill* 路由（诊断 Skill 管理）。
 	Skills *skill.Service
-	// AIEnabledFor 按项目判断 AI 是否启用（nil = 回落 AIEnabled）；AnalyzeLimiter
-	// 非 nil 时对公开的 analyze 接口按 IP 限流。
-	AIEnabledFor   func(project string) bool
-	AnalyzeLimiter *AnalyzeLimiter
+	// AIEnabledFor 按项目判断 AI 是否可用（nil = 回落 AIEnabled）；AIConfiguredFor
+	// 按项目判断 AI 是否已配置启用（不含超限）；AIQuotaFor 按项目返回 Token 用量与上限状态；
+	// AnalyzeLimiter 非 nil 时对公开的 analyze 接口按 IP 限流。
+	AIEnabledFor    func(project string) bool
+	AIConfiguredFor func(project string) bool
+	AIQuotaFor      func(project string) (AIQuota, error)
+	AnalyzeLimiter  *AnalyzeLimiter
 	// Evidence 非 nil 时注册管理台「证据」路由（M8：枚举/分片下载/单通话导出）。
 	Evidence *EvidenceSource
+	// IngestWebRTC 非 nil 且 ServerConfig.WebRTC.Enabled 时启用浏览器 WebRTC 遥测上报接口（M11）。
+	IngestWebRTC  WebRTCIngestFunc
+	WebRTCLimiter *AnalyzeLimiter
+}
+
+// AIQuota 是项目在按天/按周/按月窗口内的 Token 用量与上限快照（详情页展示与前端禁点用）。
+type AIQuota struct {
+	Exceeded       bool                 `json:"exceeded"`
+	ExceededPeriod string               `json:"exceededPeriod,omitempty"`
+	Message        string               `json:"message,omitempty"`
+	Day            store.AIUsageSummary `json:"day"`
+	Week           store.AIUsageSummary `json:"week"`
+	Month          store.AIUsageSummary `json:"month"`
+	Total          store.AIUsageSummary `json:"total"`
+	LimitDay       int64                `json:"limitDay"`
+	LimitWeek      int64                `json:"limitWeek"`
+	LimitMonth     int64                `json:"limitMonth"`
 }
 
 // New 构建 HTTP 服务（M2: 叠加 /metrics；M4: 详情拓扑/根因/AI）。
@@ -52,6 +72,9 @@ func New(st *store.Store, opts ...Options) http.Handler {
 	mux.HandleFunc("GET /api/calls", handleListCalls(st))
 	mux.HandleFunc("GET /api/calls/{callID}", handleCallDetail(st, o))
 	mux.HandleFunc("POST /api/calls/{callID}/analyze", handleAnalyze(st, o))
+	// M11：浏览器 WebRTC 软电话轻量遥测接收接口（CORS 预检 + Token 鉴权 + 入库融合）。
+	mux.HandleFunc("OPTIONS /api/ingest/webrtc", handleWebRTCOptions(o.ServerConfig.WebRTC))
+	mux.HandleFunc("POST /api/ingest/webrtc", handleWebRTCIngest(o.ServerConfig.WebRTC, o.IngestWebRTC, o.WebRTCLimiter, st.ProjectEnvExists))
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"ok":true}`))
@@ -77,25 +100,38 @@ func New(st *store.Store, opts ...Options) http.Handler {
 		mux.HandleFunc("PUT /api/admin/settings/retention", adminAuth(o.Admin, handleAdminPutRetention(st, o.Admin, o.RetentionChanged)))
 		mux.HandleFunc("PUT /api/admin/settings/ai", adminAuth(o.Admin, handleAdminPutAI(st, o.Admin)))
 		mux.HandleFunc("POST /api/admin/settings/ai-test", adminAuth(o.Admin, handleAdminTestAI(st, o.Admin, o.ServerConfig)))
+		mux.HandleFunc("POST /api/admin/settings/ai-usage/reset", adminAuth(o.Admin, handleAdminResetAIUsage(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminPutAIKey(st, o.Admin)))
 		mux.HandleFunc("DELETE /api/admin/settings/ai-key", adminAuth(o.Admin, handleAdminDeleteAIKey(st, o.Admin)))
 		// 环境组件清单：项目管理员只能改自己项目的环境（越权 404）；保存/删除后失效清单缓存。
 		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminGetEnvComponents(st, o.ServerConfig.Topology.Components)))
 		mux.HandleFunc("PUT /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminPutEnvComponents(st, o.Admin, o.Inventories)))
 		mux.HandleFunc("DELETE /api/admin/envs/{project}/{env}/components", adminAuth(o.Admin, handleAdminDeleteEnvComponents(st, o.Admin, o.Inventories)))
-		// 组件自动登记（M9）：采集点列表（含 agent/HEP 来源）、候选组件列表/确认/忽略。
-		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/agents", adminAuth(o.Admin, handleAdminGetEnvAgents(st)))
-		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/candidates", adminAuth(o.Admin, handleAdminListCandidates(st)))
-		mux.HandleFunc("POST /api/admin/envs/{project}/{env}/candidates/confirm", adminAuth(o.Admin, handleAdminConfirmCandidate(st, o.Admin, o.Inventories, o.ServerConfig.Topology.Components)))
-		mux.HandleFunc("POST /api/admin/envs/{project}/{env}/candidates/ignore", adminAuth(o.Admin, handleAdminIgnoreCandidate(st, o.Admin)))
+		// 环境登记（M12）：采集侧「先建项目/环境再上报」的管理入口（仅超管）。
+		mux.HandleFunc("GET /api/admin/envs", adminAuth(o.Admin, handleAdminListEnvs(st)))
+		mux.HandleFunc("POST /api/admin/envs", adminAuth(o.Admin, handleAdminCreateEnv(st, o.Admin)))
+		mux.HandleFunc("PUT /api/admin/envs/{project}/{env}/enabled", adminAuth(o.Admin, handleAdminSetEnvEnabled(st, o.Admin)))
+		// 组件自动登记与采集点管理（M9/M10/M11）：采集点运行态、全平台列表、改归属、Agent↔组件绑定与候选确认。
+		mux.HandleFunc("GET /api/admin/agents", adminAuth(o.Admin, handleAdminListAllAgents(st, o.ServerConfig.Topology.Components)))
+		mux.HandleFunc("PUT /api/admin/agents/{agent_id}/tenant", adminAuth(o.Admin, handleAdminReassignAgent(st, o.Admin)))
+		mux.HandleFunc("GET /api/admin/envs/{project}/{env}/agents", adminAuth(o.Admin, handleAdminGetEnvAgents(st, o.ServerConfig.Topology.Components)))
+		mux.HandleFunc("PUT /api/admin/envs/{project}/{env}/agents/{agent_id}/components", adminAuth(o.Admin, handleAdminPutAgentComponents(st, o.Admin, o.Inventories, o.ServerConfig.Topology.Components)))
+		// 停止/恢复某 Agent 在该环境的采集（M12）：心跳热下发 disabled 规则，Agent 端丢包不落库。
+		mux.HandleFunc("POST /api/admin/envs/{project}/{env}/agents/{agent_id}/capture-stop", adminAuth(o.Admin, handleAdminStopCapture(st, o.Admin)))
+		mux.HandleFunc("POST /api/admin/envs/{project}/{env}/agents/{agent_id}/capture-resume", adminAuth(o.Admin, handleAdminResumeCapture(st, o.Admin)))
 		// 管理台：概览、项目增改、通话检索与反馈（项目隔离：越权 404）。
 		mux.HandleFunc("GET /api/admin/overview", adminAuth(o.Admin, handleAdminOverview(st, o.Admin, o.ServerConfig)))
 		mux.HandleFunc("POST /api/admin/projects", adminAuth(o.Admin, handleAdminCreateProject(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/projects/{name}", adminAuth(o.Admin, handleAdminUpdateProject(st, o.Admin)))
 		mux.HandleFunc("GET /api/admin/calls", adminAuth(o.Admin, handleAdminListCalls(st)))
 		mux.HandleFunc("POST /api/admin/calls/{callID}/feedback", adminAuth(o.Admin, handleAdminFeedback(st, o.Admin)))
-		// 知识库与自定义规则管理（项目隔离：越权 404；全局默认 __global__ 仅超管
-		// 可读、只读）。publish：超管把一条条目复制到指定项目（全局两层 M9）。
+		// 诊断规则知识库统一接口（M11：全量继承全局，项目可覆盖/启停/恢复继承/单独新增；超管可维护全局默认）。
+		mux.HandleFunc("GET /api/admin/rule-kb", adminAuth(o.Admin, handleAdminListRuleKB(st)))
+		mux.HandleFunc("POST /api/admin/rule-kb", adminAuth(o.Admin, handleAdminCreateRuleKB(st, o.Admin)))
+		mux.HandleFunc("PUT /api/admin/rule-kb/{id}", adminAuth(o.Admin, handleAdminUpdateRuleKB(st, o.Admin)))
+		mux.HandleFunc("DELETE /api/admin/rule-kb/{id}", adminAuth(o.Admin, handleAdminDeleteRuleKB(st, o.Admin)))
+		mux.HandleFunc("POST /api/admin/rule-kb/override", adminAuth(o.Admin, handleAdminOverrideRuleKB(st, o.Admin)))
+		// 兼容旧版 /api/admin/kb 与 /api/admin/rules 路由（保持向后兼容）。
 		mux.HandleFunc("GET /api/admin/kb", adminAuth(o.Admin, handleAdminListKB(st)))
 		mux.HandleFunc("POST /api/admin/kb", adminAuth(o.Admin, handleAdminCreateKB(st, o.Admin)))
 		mux.HandleFunc("PUT /api/admin/kb/{id}", adminAuth(o.Admin, handleAdminUpdateKB(st, o.Admin)))

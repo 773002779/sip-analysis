@@ -11,8 +11,7 @@ export const TABS = [
   { id: 'env', label: '环境组件', roles: ['super', 'project'] },
   { id: 'admins', label: '管理员', roles: ['super'] },
   { id: 'feedback', label: '通话反馈', roles: ['super', 'project'] },
-  { id: 'kb', label: '知识库', roles: ['super', 'project'] },
-  { id: 'rules', label: '自定义规则', roles: ['super', 'project'] },
+  { id: 'rulekb', label: '规则知识库', roles: ['super', 'project'] },
   { id: 'skill', label: '诊断 Skill', roles: ['super', 'project'] },
   { id: 'audit', label: '审计日志', roles: ['super', 'project'] },
 ]
@@ -30,6 +29,11 @@ export function canSeeTab(me, id) {
 
 // AI_FIELDS 是 AI 配置的字段表：key 用于表单与 aiSource（驼峰），api 用于
 // PUT settings/ai 的请求体（下划线，对应 settings.AIOverride 的 JSON tag）。
+export const MAX_RETENTION_DAYS = 36500
+export const MAX_TOKEN_LIMIT = 1000000000
+
+// AI_FIELDS 是 AI 配置的字段表：key 用于表单与 aiSource（驼峰），api 用于
+// PUT settings/ai 的请求体（下划线，对应 settings.AIOverride 的 JSON tag）。
 export const AI_FIELDS = [
   { key: 'enabled', api: 'enabled', label: '启用 AI', type: 'bool' },
   { key: 'baseUrl', api: 'base_url', label: '接口地址', type: 'text' },
@@ -39,6 +43,9 @@ export const AI_FIELDS = [
   { key: 'maxTokens', api: 'max_tokens', label: '最大输出 token', type: 'int', min: 0, max: 32000 },
   { key: 'temperature', api: 'temperature', label: '温度', type: 'num', min: 0, max: 2 },
   { key: 'trigger', api: 'trigger', label: '自动触发', type: 'enum' },
+  { key: 'tokenLimitDay', api: 'token_limit_day', label: '每日 Token 上限', type: 'int', min: 0, max: MAX_TOKEN_LIMIT },
+  { key: 'tokenLimitWeek', api: 'token_limit_week', label: '每周 Token 上限', type: 'int', min: 0, max: MAX_TOKEN_LIMIT },
+  { key: 'tokenLimitMonth', api: 'token_limit_month', label: '每月 Token 上限', type: 'int', min: 0, max: MAX_TOKEN_LIMIT },
 ]
 export const TRIGGER_OPTIONS = [
   { value: 'manual', label: '仅手动' },
@@ -49,7 +56,6 @@ export const API_FORMAT_OPTIONS = [
   { value: 'openai', label: 'OpenAI 兼容（/chat/completions）' },
   { value: 'anthropic', label: 'Anthropic（/v1/messages）' },
 ]
-export const MAX_RETENTION_DAYS = 36500
 
 // settingsToForm 把 GET settings 的响应变成表单初值。
 export function settingsToForm(settings) {
@@ -64,7 +70,60 @@ export function settingsToForm(settings) {
     maxTokens: ai.maxTokens ?? 2048,
     temperature: ai.temperature ?? 0,
     trigger: ai.trigger || 'uncovered',
+    tokenLimitDay: ai.tokenLimitDay ?? 0,
+    tokenLimitWeek: ai.tokenLimitWeek ?? 0,
+    tokenLimitMonth: ai.tokenLimitMonth ?? 0,
   }
+}
+
+// fmtTokens 格式化 Token 数量（千分位）。
+export function fmtTokens(n) {
+  const v = Number(n) || 0
+  return v.toLocaleString('en-US')
+}
+
+// checkTokenQuota 检查按天/按周/按月是否达到上限；返回 { exceeded, period, label }。
+export function checkTokenQuota(usage, limits) {
+  const checks = [
+    { key: 'day', label: '今日', used: usage?.day?.totalTokens || 0, limit: Number(limits?.tokenLimitDay ?? limits?.limitDay) || 0 },
+    { key: 'week', label: '本周', used: usage?.week?.totalTokens || 0, limit: Number(limits?.tokenLimitWeek ?? limits?.limitWeek) || 0 },
+    { key: 'month', label: '本月', used: usage?.month?.totalTokens || 0, limit: Number(limits?.tokenLimitMonth ?? limits?.limitMonth) || 0 },
+  ]
+  for (const c of checks) {
+    if (c.limit > 0 && c.used >= c.limit) {
+      return { exceeded: true, period: c.key, label: c.label, used: c.used, limit: c.limit }
+    }
+  }
+  return { exceeded: false, period: '', label: '', used: 0, limit: 0 }
+}
+
+// canTriggerDiagnose 判定通话详情页是否允许发起 AI 诊断（M10 防重与超限门控）：
+//  - AI 未启用 / 已达 Token 上限 → 禁止；
+//  - 诊断中（queued / running）→ 禁止；
+//  - 已成功诊断（done 或已有 result）→ 必须提供非空且与上次不同的新现象才允许再次诊断；
+//  - 未诊断或上次失败（error）→ 允许触发。
+export function canTriggerDiagnose(ai, aiEnabled, symptom = '') {
+  if (!aiEnabled) return { allowed: false, mode: 'disabled', reason: '该项目未启用 AI 诊断' }
+  if (ai?.quota?.exceeded) {
+    return { allowed: false, mode: 'quota', reason: ai.quota.message || 'AI Token 用量已达上限，已禁止继续使用' }
+  }
+  const st = ai?.status || ''
+  if (st === 'queued' || st === 'running') {
+    return { allowed: false, mode: 'busy', reason: st === 'queued' ? 'AI 诊断排队中，请等待结果完成' : 'AI 诊断分析中，请等待结果完成' }
+  }
+  const alreadyDone = st === 'done' || !!ai?.result
+  if (alreadyDone) {
+    const trimmed = String(symptom || '').trim()
+    if (!trimmed) {
+      return { allowed: false, mode: 'need_info', reason: '该通话已完成 AI 诊断，请先补充新的故障现象或信息后再重新诊断' }
+    }
+    const prev = String(ai?.lastSymptom || '').trim()
+    if (prev && trimmed === prev) {
+      return { allowed: false, mode: 'same_info', reason: '与上次诊断提供的现象完全相同，请补充新的信息后再重新诊断' }
+    }
+    return { allowed: true, mode: 'rediagnose', reason: '' }
+  }
+  return { allowed: true, mode: 'initial', reason: '' }
 }
 
 // validateSettingsForm 校验设置表单，返回 {字段名: 错误文案}（空对象即通过）。
@@ -131,7 +190,7 @@ export const ROLE_OPTIONS = [
   { value: 'other', label: '其它' },
 ]
 
-function splitList(s) {
+export function splitList(s) {
   return String(s || '').split(/[\s,;，；]+/).map((x) => x.trim()).filter(Boolean)
 }
 
@@ -141,22 +200,30 @@ export function isIP(s) {
   return s.includes(':') && /^[0-9a-fA-F:.]+$/.test(s)
 }
 
-// componentsToRows 把组件清单变成可编辑行（ips 用分隔符文本，便于表格内编辑）。
+// componentsToRows 把组件清单变成可编辑行（ips/sipPorts 用分隔符文本，便于表格内编辑）。
 export function componentsToRows(components) {
   return (components || []).map((c) => ({
     name: c.name || '',
     role: c.role || 'endpoint',
     ips: (c.ips || []).join(', '),
+    sipPorts: (c.sipPorts || []).join(', '),
+    agentId: c.agentId || '',
   }))
 }
 
 // rowsToComponents 把可编辑行还原成请求体里的 components。
 export function rowsToComponents(rows) {
-  return (rows || []).map((r) => ({
-    name: String(r.name || '').trim(),
-    role: r.role || 'endpoint',
-    ips: splitList(r.ips),
-  }))
+  return (rows || []).map((r) => {
+    const sipPorts = splitList(r.sipPorts).map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0 && n <= 65535)
+    const out = {
+      name: String(r.name || '').trim(),
+      role: r.role || 'endpoint',
+      ips: splitList(r.ips),
+    }
+    if (sipPorts.length) out.sipPorts = sipPorts
+    if (String(r.agentId || '').trim()) out.agentId = String(r.agentId).trim()
+    return out
+  })
 }
 
 // validateComponentRows 校验组件行，返回 {行内字段名: 错误文案}。
@@ -171,6 +238,10 @@ export function validateComponentRows(rows) {
     const ips = splitList(r.ips)
     if (!ips.length) errs[`ips${i}`] = '至少填写一个 IP'
     else if (ips.some((ip) => !isIP(ip))) errs[`ips${i}`] = 'IP 格式不正确'
+    const ports = splitList(r.sipPorts)
+    if (ports.some((p) => !/^\d+$/.test(p) || Number(p) < 1 || Number(p) > 65535)) {
+      errs[`sipPorts${i}`] = 'SIP 端口须为 1..65535 整数'
+    }
   })
   return errs
 }
@@ -264,7 +335,6 @@ export function feedbackPayload(form) {
     rootCause: String(form.rootCause || '').trim(),
     component: String(form.component || '').trim(),
     notes: String(form.notes || '').trim(),
-    writeRule: !!form.writeRule,
   }
 }
 
@@ -301,11 +371,20 @@ export const ACTION_LABEL = {
   'settings.retention': '修改保留天数',
   'settings.ai': '保存 AI 配置',
   'settings.ai_test': '测试 AI 可用性',
+  'settings.ai_usage.reset': '重置 Token 用量',
   'settings.ai_key': '录入模型 Key',
   'settings.ai_key.clear': '清除模型 Key',
+  'agent.reassign': '修改采集点归属',
+  'agent.components.bind': '绑定采集组件',
   'env.components.save': '保存环境组件',
   'env.components.clear': '恢复环境组件继承',
+  'env.candidate.confirm': '确认候选组件',
+  'env.candidate.ignore': '忽略候选组件',
   'feedback.submit': '提交通话反馈',
+  'rulekb.create': '新增规则知识库',
+  'rulekb.update': '编辑规则知识库',
+  'rulekb.override': '覆盖继承规则知识库',
+  'rulekb.delete': '删除/恢复继承规则知识库',
   'kb.create': '新增知识库',
   'kb.update': '编辑知识库',
   'kb.delete': '删除知识库',

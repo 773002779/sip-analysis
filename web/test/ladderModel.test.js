@@ -37,24 +37,93 @@ function labFixtures() {
   }
 }
 
-test('deriveColumns：order 优先、未知 IP 追加、已知 IP 归组件', () => {
+test('deriveColumns：按消息首现序（发起方在左）、已知 IP 归组件、未知 IP 追加', () => {
   const f = labFixtures()
   const cols = deriveColumns(f.topo, f.msgs, f.streams)
   assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
 })
 
-test('deriveColumns：发起方→接收方（order 反向时整体反转，M9.1）', () => {
+test('deriveColumns：发起方→接收方（不受过期 topo.order 干扰，M9.3）', () => {
   const f = labFixtures()
-  // 清单 order 故意倒序：首条信令 ua-a→kamailio 应把列序扳回 发起方在左。
-  const reversed = { nodes: f.topo.nodes, order: ['ua-b', 'natsim', 'freeswitch', 'kamailio', 'ua-a'] }
-  const cols = deriveColumns(reversed, f.msgs, [])
+  // topo.order 故意把 kamailio 放到最后：仍应按真实信令时间流首现序排列。
+  const scrambled = { nodes: f.topo.nodes, order: ['rtpengine', 'ua-b', 'freeswitch', 'ua-a', 'kamailio'] }
+  const cols = deriveColumns(scrambled, f.msgs, [])
   assert.deepEqual(cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
-  // 首条信令本身是 ua-b→natsim 时：发起方 ua-b 应在左（整体反转）。
-  // 只观测到两个组件：未使用的 freeswitch/kamailio/ua-a 不再展示（M9.2）。
+  // 首条信令本身是 ua-b→natsim 时：发起方 ua-b 应在左，未参与组件不展示。
   const respFirst = { nodes: f.topo.nodes, order: ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'] }
   const m2 = [{ ...f.msgs[5] }] // 487: ua-b→natsim
   const cols2 = deriveColumns(respFirst, m2, [])
   assert.deepEqual(cols2.map((c) => c.id), ['ua-b', 'natsim'])
+})
+
+test('deriveColumns：L3 透明 NAT 抓包节点（仅出现在 m.Hop）保留在信令列，纯媒体中继仍排除（M9.3）', () => {
+  const topo = {
+    nodes: [
+      { id: 'ua-a', role: 'endpoint', ips: ['172.20.0.101'] },
+      { id: 'kamailio', role: 'sip-proxy', ips: ['172.20.0.10'] },
+      { id: 'freeswitch', role: 'b2bua', ips: ['172.20.0.20'] },
+      { id: 'rtpengine', role: 'media-relay', ips: ['172.20.0.30'] },
+      { id: 'natsim', role: 'nat', ips: ['172.20.0.50'] },
+      { id: 'ua-b', role: 'endpoint', ips: ['172.21.0.3'] },
+    ],
+  }
+  const msgs = [
+    { Hop: 'ua-a', SrcIP: '172.20.0.101', DstIP: '172.20.0.10', Ts: 100, Method: 'INVITE', IsRequest: true },
+    { Hop: 'freeswitch', SrcIP: '172.20.0.10', DstIP: '172.20.0.20', Ts: 103, Method: 'INVITE', IsRequest: true },
+    // natsim 透明转发 kamailio→ua-b，不改写 SIP 头的 IP，只以 Hop=natsim 捕获
+    { Hop: 'natsim', SrcIP: '172.20.0.10', DstIP: '172.21.0.3', Ts: 112, Method: 'INVITE', IsRequest: true },
+  ]
+  const m = buildLadder(topo, msgs, [{ Hop: 'rtpengine', SrcIP: '172.20.0.20', DstIP: '172.20.0.30', SrcPort: 31276, DstPort: 30054 }])
+  assert.deepEqual(m.cols.map((c) => c.id), ['ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'])
+})
+
+test('buildLadder：未参与信令的 rtpengine 即使在 streams/topo.order 中也绝不显示（M9.3）', () => {
+  const f = labFixtures()
+  const topo = {
+    nodes: [
+      ...f.topo.nodes,
+      { id: 'rtpengine', role: 'media-relay', ips: ['172.20.0.30'] },
+    ],
+    order: ['rtpengine', 'ua-a', 'kamailio', 'freeswitch', 'natsim', 'ua-b'],
+  }
+  const streams = [
+    ...f.streams,
+    { CallID: 'c1', Hop: 'rtpengine', SrcIP: '172.20.0.20', SrcPort: 31277, DstIP: '172.20.0.30', DstPort: 30055, Packets: 500 },
+  ]
+  const m = buildLadder(topo, f.msgs, streams)
+  assert.ok(!m.cols.some((c) => c.id === 'rtpengine'), '纯媒体中继 rtpengine 不应出现在信令图列中')
+  assert.ok(!m.colInfo.some((c) => c.id === 'rtpengine'), 'colInfo 不应包含 rtpengine')
+})
+
+test('buildLadder：B2BUA 合并 A+B 腿时首条为 ua-a INVITE 且带 A/B 腿标识（M9.3）', () => {
+  const f = labFixtures()
+  const msgs = f.msgs.map((m, i) => ({
+    ...m,
+    CallID: i === 3 || i === 5 ? 'call-b' : 'call-a',
+  }))
+  const m = buildLadder(f.topo, msgs, f.streams, { group: { groupId: 'call-a', members: ['call-a', 'call-b'] } })
+  assert.equal(m.sigEvents[0].src, '172.20.0.101')
+  assert.equal(m.sigEvents[0].leg, LEG_A)
+  assert.equal(m.sigEvents[0].displayLabel, 'A腿 · INVITE')
+  const bEv = m.sigEvents.find((e) => e.callId === 'call-b')
+  assert.equal(bEv.leg, LEG_B)
+  assert.ok(bEv.displayLabel.startsWith('B腿 · '))
+})
+
+test('buildLadder：多采集点捕获的同一 SIP 报文合并为单箭头，保留真实重传（M9.3）', () => {
+  const f = labFixtures()
+  const rawInv1 = 'INVITE sip:1002@ka SIP/2.0\r\nVia: SIP/2.0/UDP 172.20.0.101;branch=z9hG4bK-1\r\nCSeq: 1 INVITE\r\nCall-ID: cid-1\r\n\r\n'
+  const rawInv2 = 'INVITE sip:1002@ka SIP/2.0\r\nVia: SIP/2.0/UDP 172.20.0.101;branch=z9hG4bK-2\r\nCSeq: 1 INVITE\r\nCall-ID: cid-1\r\n\r\n'
+  const msgs = [
+    { Hop: 'ua-a', SrcIP: '172.20.0.101', DstIP: '172.20.0.10', DstPort: 5060, Ts: 1000, Method: 'INVITE', Status: '', IsRequest: true, Raw: rawInv1 },
+    { Hop: 'kamailio', SrcIP: '172.20.0.101', DstIP: '172.20.0.10', DstPort: 5060, Ts: 1000, Method: 'INVITE', Status: '', IsRequest: true, Raw: rawInv1 },
+    // 真实重传（不同 branch）：不得被误合并
+    { Hop: 'ua-a', SrcIP: '172.20.0.101', DstIP: '172.20.0.10', DstPort: 5060, Ts: 1500, Method: 'INVITE', Status: '', IsRequest: true, Raw: rawInv2 },
+  ]
+  const m = buildLadder(f.topo, msgs, [])
+  assert.equal(m.sigEvents.length, 2)
+  assert.deepEqual(m.sigEvents[0].hops, ['ua-a', 'kamailio'])
+  assert.equal(m.sigEvents[1].dtMs, 500)
 })
 
 test('deriveColumns：order 为空时仍能从消息 IP 推列', () => {

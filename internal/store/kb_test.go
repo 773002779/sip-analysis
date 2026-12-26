@@ -203,8 +203,48 @@ func TestLoadGroupFallbackAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("未知通话不应报错: %v", err)
 	}
-	if g.GroupID != "nosuch" || len(g.Members) != 1 || msgs != nil || legs != nil || streams != nil {
-		t.Fatalf("退回单条通话的空观测: %+v", g)
+		if g.GroupID != "nosuch" || len(g.Members) != 1 || msgs != nil || legs != nil || streams != nil {
+			t.Fatalf("退回单条通话的空观测: %+v", g)
+		}
+	}
+
+func TestLoadGroupOrdersCallsAndMsgs(t *testing.T) {
+	st := open(t)
+	// B 腿 CallID 字典序（"7098..."）小于 A 腿（"e75c..."），但 A 腿 StartedAt 更早。
+	if err := st.UpsertCall(CallRow{
+		CallID: "e75c-a", From: "sip:1001@ua-a", To: "sip:1002@ka",
+		State: "ended", StartedAt: 1000, EndedAt: 2000, GroupID: "7098-b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCall(CallRow{
+		CallID: "7098-b", From: "sip:1001@fs", To: "sip:1002@ka",
+		State: "ended", StartedAt: 1011, EndedAt: 2010, GroupID: "7098-b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("ua-a", []MsgRow{
+		{CallID: "e75c-a", Ts: 1000, SrcIP: "172.20.0.101", DstIP: "172.20.0.10", Method: "INVITE", IsRequest: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMsgsHop("freeswitch", []MsgRow{
+		{CallID: "7098-b", Ts: 1011, SrcIP: "172.20.0.20", DstIP: "172.20.0.10", Method: "INVITE", IsRequest: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveGroups(map[string]string{"e75c-a": "7098-b", "7098-b": "7098-b"}); err != nil {
+		t.Fatal(err)
+	}
+	g, msgs, _, _, err := st.LoadGroup("7098-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Members) != 2 || g.Members[0] != "e75c-a" || g.Members[1] != "7098-b" {
+		t.Fatalf("members 应按 StartedAt 升序（A 腿在前），got %v", g.Members)
+	}
+	if len(msgs) != 2 || msgs[0].CallID != "e75c-a" || msgs[1].CallID != "7098-b" {
+		t.Fatalf("合并 msgs 应按 Ts 升序（A 腿 INVITE 在前），got %+v", msgs)
 	}
 }
 
