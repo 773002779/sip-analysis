@@ -88,10 +88,11 @@ func NewService(st *store.Store) *Service { return &Service{st: st} }
 
 // Bootstrap 引导/升级内置默认手册（幂等，M13 起承担存量升级）：
 //   - global 无记录 → 写入 BuiltinDefault v1（新部署）；
-//   - global 当前版本内容仍是旧版内置手册全文（builtinV1，即从未人工修改）
-//     → 以 BuiltinDefault 内容存新版本（note=内置默认升级），旧版本保留可回滚；
+//   - global 当前版本内容与任一旧版快照（builtinV0/builtinV1，builtin.go 快照链）
+//     字节一致（即从未人工修改）→ 以 BuiltinDefault 内容存新版本
+//     （note=内置默认升级），旧版本保留可回滚；
 //   - 当前内容已是 BuiltinDefault（v2）→ 不动；
-//   - 人工定制过（内容既非 v1 也非 v2）→ 不动。
+//   - 人工定制过（内容不在快照链）→ 不动。
 func (s *Service) Bootstrap(now int64, by string) error {
 	row, ok, err := s.st.GetSkill(ScopeGlobal)
 	if err != nil {
@@ -111,7 +112,7 @@ func (s *Service) Bootstrap(now int64, by string) error {
 		log.Printf("skill Bootstrap 跳过升级：global 当前版本 v%d 内容缺失（数据损坏），请检查 skill_versions 表", row.CurrentVersion)
 		return nil
 	}
-	if v.Content != builtinV1 {
+	if v.Content != builtinV0 && v.Content != builtinV1 {
 		// 已是新版或人工定制过：不动属正常语义，打一行便于确认走了哪个分支。
 		log.Printf("skill Bootstrap 跳过升级：global v%d 为人工定制或已是新版（内容与内置快照不符），保持不动", row.CurrentVersion)
 		return nil
