@@ -499,3 +499,32 @@ rm -rf /opt/siptrace/data
 
 完整场景日志随仓库保存在 `docs/lab-results/scenarios-final.log`；
 首轮（合组/规则修复前）日志为 `docs/lab-results/scenarios-firstrun.log`。
+
+## 11. M12 落地部署（2026-12-27，192.168.21.144）
+
+实验室此前通过 tar 同步（非 git），镜像停留在 12-26 版本——本轮把
+M10/M11/M12 全量代码（对应仓库 commit f0d242d）同步上去并重建：
+
+```bash
+# 本机打包（排除构建产物）上传
+tar --exclude='siptrace.exe' --exclude='.git' --exclude='web/node_modules' \
+    --exclude='data' --exclude='.smoke' --exclude='.zcode' --exclude='.superpowers' \
+    --exclude='.github' --exclude='*.log' -czf /tmp/siptrace-m12-src.tar.gz .
+scp /tmp/siptrace-m12-src.tar.gz root@192.168.21.144:/opt/siptrace/
+# 实验室：备份旧源码 → 解包替换 → 重建镜像 → 重启 compose
+ssh root@192.168.21.144
+cd /opt/siptrace && cp -a src src-m11-backup
+mkdir -p src-new && tar -xzf m12-src.tar.gz -C src-new && rm -rf src && mv src-new src
+cd src && docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
+SIPTRACE_IMAGE=siptrace:lab SIPTRACE_DATA_DIR=/opt/siptrace/data \
+SIPTRACE_CONFIG_DIR=/opt/siptrace/config \
+  docker compose -f deploy/docker/docker-compose.lab.yml up -d --force-recreate
+```
+
+**M12 采集准入的一次性动作**：新代码启动后 `default/default` 未登记，
+4 个 sidecar agent 心跳报错、HEP 批次被丢弃（日志明确提示）。用超管账号
+在管理台概览「+ 新增环境」登记 default/default（或 API `POST
+/api/admin/envs`）后自动恢复——agent 15s 心跳热生效，无需重启。
+本轮实测：登记后 scenario 通话双腿 hop/诊断正常、概览环境卡片出现
+（agentsOnline=7）、capture-stop/resume 心跳下发往返通过、AI 可用性测试
+（mock 端点）通过。旧源码保留在 `/opt/siptrace/src-m11-backup` 便于回滚。
