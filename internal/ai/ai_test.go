@@ -389,8 +389,98 @@ func TestClientTruncationDetected(t *testing.T) {
 	})
 }
 
-// TestParseTruncatedHint 半截 JSON 的报错要提示「被截断，调大 max_tokens」，
-// 而不是裸的 unexpected EOF。
+// TestAnthropicPrefillFallback 续写遇「不支持 assistant prefill」的网关 400 时，
+// 自动降级为 user/assistant/user 序列重试并成功（M12.3：scnet 转后端
+// deepseek 网关 400 "no declared support for assistant prefill" 的兼容）。
+func TestAnthropicPrefillFallback(t *testing.T) {
+	var calls int
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		if calls == 1 {
+			// 首轮正常返回但被截断（stop_reason=max_tokens），带半截内容
+			w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"网关不可达\","}],"stop_reason":"max_tokens","usage":{"input_tokens":100,"output_tokens":20}}`))
+			return
+		}
+		// 第 2 轮：prefill 请求（assistant 尾）→ 400
+		if calls == 2 {
+			if len(msgs) != 2 {
+				t.Errorf("续写轮 1 应为 user+assistant prefill, got %d 条", len(msgs))
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"message":"Model 'x' has no declared support for assistant prefill. Remove the prefill or select a model that supports it."}}`))
+			return
+		}
+		// 第 3 轮：降级后的 user/assistant/user 三消息序列 → 成功
+		lastBody = body
+		if len(msgs) != 3 {
+			t.Errorf("降级轮应为 user/assistant/user 三消息, got %d 条", len(msgs))
+		} else {
+			roles := []string{}
+			for _, m := range msgs {
+				mm, _ := m.(map[string]any)
+				roles = append(roles, mm["role"].(string))
+			}
+			if strings.Join(roles, ",") != "user,assistant,user" {
+				t.Errorf("降级轮消息序列应为 user,assistant,user, got %v", roles)
+			}
+		}
+		w.Write([]byte(`{"content":[{"type":"text","text":"\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn","usage":{"input_tokens":150,"output_tokens":10}}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	content, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("降级续写后应成功: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("应调用 3 次（首轮+prefill 400+降级）, got %d", calls)
+	}
+	if len(rounds) != 2 {
+		t.Fatalf("应记录 2 轮原始输出, got %d", len(rounds))
+	}
+	d, perr := Parse(content)
+	if perr != nil {
+		t.Fatalf("拼接后的输出应是完整 JSON: %v\n%s", perr, content)
+	}
+	if d.RootCause != "网关不可达" || d.Segment != "a→b" {
+		t.Fatalf("拼接内容不完整: %+v", d)
+	}
+	// usage = 首轮 120 + 降级轮 160（prefill 400 那次不计入）
+	if usage.TotalTokens != 280 {
+		t.Fatalf("usage 应为成功两轮合计 280, got %d", usage.TotalTokens)
+	}
+	if lastBody == nil {
+		t.Fatal("降级轮请求体未捕获")
+	}
+}
+
+// TestAnthropicPrefillFallbackNotTriggeredOnOther400 其他 400（如鉴权错）不应触发降级。
+func TestAnthropicPrefillFallbackNotTriggeredOnOther400(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":{"message":"invalid model"}}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	_, _, _, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	if err == nil || !strings.Contains(err.Error(), "invalid model") {
+		t.Fatalf("非 prefill 400 应原样报错, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("非 prefill 400 不应重试, 实际 %d 次", calls)
+	}
+}
+
 func TestParseTruncatedHint(t *testing.T) {
 	_, err := Parse(`{"root_cause":"中文根因很长很长`)
 	if err == nil {

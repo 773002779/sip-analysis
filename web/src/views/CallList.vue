@@ -60,6 +60,55 @@ function onProjectChange() {
 function fmtTime(ms) {
   return ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—'
 }
+// B2BUA 组标识：GroupID 相同的行是同一逻辑通话的两条腿（Call-ID 不同）。
+// 同组行用同色左边框 + 组序号徽标区分；组内按 started_at 排出腿序（A/B）。
+const groupColors = ['var(--primary)', '#8e24aa', '#00838f', '#e65100', '#2e7d32', '#6d4c41']
+const groupTint = ['rgba(26,115,232,.07)', 'rgba(142,36,170,.07)', 'rgba(0,131,143,.07)',
+  'rgba(230,81,0,.07)', 'rgba(46,125,50,.07)', 'rgba(109,76,65,.07)']
+const groupedRows = computed(() => {
+  // 按当前页行聚合组：GroupID 出现 ≥2 次才算多腿组（单腿不标色不标号）。
+  const counts = new Map()
+  for (const c of calls.value) {
+    if (c.GroupID) counts.set(c.GroupID, (counts.get(c.GroupID) || 0) + 1)
+  }
+  // 组序号按组内最早开始时间排序，保证编号稳定（刷新/翻页不变）。
+  const order = new Map()
+  let idx = 0
+  for (const c of [...calls.value].sort((a, b) => a.StartedAt - b.StartedAt)) {
+    if (c.GroupID && (counts.get(c.GroupID) || 0) >= 2 && !order.has(c.GroupID)) {
+      order.set(c.GroupID, idx++)
+    }
+  }
+  const legNo = new Map()
+  for (const c of calls.value) {
+    if (c.GroupID && order.has(c.GroupID)) {
+      const arr = legNo.get(c.GroupID) || []
+      arr.push(c)
+      legNo.set(c.GroupID, arr)
+    }
+  }
+  return calls.value.map((c) => {
+    if (!c.GroupID || !order.has(c.GroupID)) {
+      return { ...c, group: null }
+    }
+    const gi = order.get(c.GroupID) % groupColors.length
+    const legs = (legNo.get(c.GroupID) || []).sort((a, b) => a.StartedAt - b.StartedAt)
+    const leg = legs.findIndex((x) => x.CallID === c.CallID)
+    return {
+      ...c,
+      group: {
+        color: groupColors[gi],
+        tint: groupTint[gi],
+        no: order.get(c.GroupID) + 1,
+        legs: legs.length,
+        leg: leg + 1, // 1-based 腿序
+      },
+    }
+  })
+})
+function groupTitle(g, c) {
+  return `B2BUA 组 #${g.no}（${g.legs} 条腿，本条是第 ${g.leg} 条）\n组 ID: ${c.GroupID}`
+}
 // 先取项目/环境元数据，再加载列表，避免挂载时查两次。
 onMounted(async () => {
   let metaOK = false
@@ -143,14 +192,21 @@ watch([project, env], () => {
     <table class="tb" v-if="calls.length">
       <thead>
         <tr>
-          <th>Call-ID</th><th>主叫</th><th>被叫</th><th>状态</th>
+          <th>Call-ID</th><th>组</th><th>主叫</th><th>被叫</th><th>状态</th>
           <th>开始时间</th><th>问题</th><th>根因</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="c in calls" :key="c.CallID" :class="{ rowprob: c.HasProblem, clickable: true }"
+        <tr v-for="c in groupedRows" :key="c.CallID"
+          :class="{ rowprob: c.HasProblem, clickable: true }"
+          :style="c.group ? { borderLeft: `3px solid ${c.group.color}`, background: c.group.tint } : {}"
           @click="emit('open', c.CallID)">
           <td class="mono ellip" style="max-width:220px">{{ c.CallID }}</td>
+          <td style="white-space:nowrap">
+            <span v-if="c.group" class="pill" :style="{ color: c.group.color, border: `1px solid ${c.group.color}`, background: 'transparent' }"
+              :title="groupTitle(c.group, c)">组{{ c.group.no }}·{{ c.group.leg }}/{{ c.group.legs }}</span>
+            <span v-else class="meta">—</span>
+          </td>
           <td>{{ c.From }}</td>
           <td>{{ c.To }}</td>
           <td>{{ c.State }}</td>

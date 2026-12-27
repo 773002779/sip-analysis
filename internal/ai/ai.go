@@ -200,9 +200,32 @@ func (c *Client) completeOpenAIContinuation(ctx context.Context, system, user, p
 	return c.postOpenAI(ctx, msgs)
 }
 
-// completeAnthropicContinuation 是 completeAnthropic 的续写形态：Anthropic 支持
-// 预填充 assistant 轮——把已生成内容作为最后一条 assistant 消息，模型从它继续。
+// completeAnthropicContinuation 是 completeAnthropic 的续写形态：Anthropic 官方
+// 支持「预填充」——把已生成内容作为最后一条 assistant 消息，模型从它继续。
+// 部分「Anthropic 兼容」网关（如转 DeepSeek 后端）不支持 prefill，会返回 400
+// （错误文案含 "prefill"）——此时自动降级为无 prefill 的 user/assistant/user
+// 序列（assistant 只是上下文，不再要求模型从中断字符续写，改由 user 指令说明）。
 func (c *Client) completeAnthropicContinuation(ctx context.Context, system, user, partial string) (CompleteResult, error) {
+	res, err := c.postAnthropicPrefill(ctx, system, user, partial)
+	if err == nil || !isPrefillUnsupported(err) || partial == "" {
+		return res, err
+	}
+	// 降级重试：prefill 不被支持时改走 user/assistant/user 三消息序列
+	// （每次会话只降级一次，避免反复 400 浪费轮次）。
+	return c.postAnthropicNoPrefill(ctx, system, user, partial)
+}
+
+// isPrefillUnsupported 识别端点「不支持 assistant prefill」类 400 错误。
+func isPrefillUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "prefill") || strings.Contains(msg, "预填充")
+}
+
+// postAnthropicPrefill 是 prefill 形态的请求体构造与发送（首轮 partial 为空 = 无 assistant 尾）。
+func (c *Client) postAnthropicPrefill(ctx context.Context, system, user, partial string) (CompleteResult, error) {
 	reqBody := anthropRequest{
 		Model:    c.cfg.Model,
 		System:   system,
@@ -211,6 +234,27 @@ func (c *Client) completeAnthropicContinuation(ctx context.Context, system, user
 	if partial != "" {
 		reqBody.Messages = append(reqBody.Messages, anthropMsg{Role: "assistant", Content: partial})
 	}
+	return c.postAnthropic(ctx, reqBody)
+}
+
+// postAnthropicNoPrefill 是无 prefill 的续写形态：assistant 已生成内容作为普通
+// 上下文轮，user 指令要求从截断处继续（OpenAI 风格，兼容不支持预填充的网关）。
+func (c *Client) postAnthropicNoPrefill(ctx context.Context, system, user, partial string) (CompleteResult, error) {
+	reqBody := anthropRequest{
+		Model:    c.cfg.Model,
+		System:   system,
+		Messages: []anthropMsg{{Role: "user", Content: user}},
+	}
+	if partial != "" {
+		reqBody.Messages = append(reqBody.Messages,
+			anthropMsg{Role: "assistant", Content: partial},
+			anthropMsg{Role: "user", Content: "你的上一条输出在长度上限处被截断了。不要重复任何已输出的内容，从中断的那个字符开始原样继续输出剩余部分，直到 JSON 对象完整结束。"})
+	}
+	return c.postAnthropic(ctx, reqBody)
+}
+
+// postAnthropic 构造并发送 /messages 请求（单次、prefill 与降级续写共用传输段）。
+func (c *Client) postAnthropic(ctx context.Context, reqBody anthropRequest) (CompleteResult, error) {
 	if c.cfg.MaxTokens > 0 {
 		reqBody.MaxTokens = c.cfg.MaxTokens
 	} else {
