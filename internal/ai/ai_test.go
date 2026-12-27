@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -206,6 +207,67 @@ func TestClientTimeout(t *testing.T) {
 		Model: "m", TimeoutMs: 200, MaxTokens: 64})
 	if _, err := c.Complete(context.Background(), "s", "u"); err == nil {
 		t.Fatal("超时应报错")
+	}
+}
+
+// TestClientTimeoutHint 超时错误文案应带「调大 timeout_ms」指引（LLM 生成完
+// 才返回首包，timeout_ms 小于生成时间必然超时，错误要告诉用户怎么改）。
+func TestClientTimeoutHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(600 * time.Millisecond)
+	}))
+	defer srv.Close()
+	enabled := true
+	c := NewClient(config.AIConfig{Enabled: &enabled, BaseURL: srv.URL + "/v1",
+		Model: "m", TimeoutMs: 200, MaxTokens: 64})
+	_, err := c.Complete(context.Background(), "s", "u")
+	if err == nil {
+		t.Fatal("超时应报错")
+	}
+	if !strings.Contains(err.Error(), "timeout_ms") || !strings.Contains(err.Error(), "60000") {
+		t.Fatalf("超时错误应带调大 timeout_ms 指引: %v", err)
+	}
+	if !strings.Contains(err.Error(), "200ms") {
+		t.Fatalf("超时错误应带实际等待时长: %v", err)
+	}
+}
+
+// TestTimeoutRetrySucceedsOnSecondAttempt 首次超时（端点偶发慢）后重试成功：
+// 传输层超时重试与截断翻倍重试独立——超时不是截断，不应消耗翻倍次数。
+func TestTimeoutRetrySucceedsOnSecondAttempt(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			// 首次：挂住直到客户端超时
+			time.Sleep(2 * time.Second)
+			return
+		}
+		// 重试：立即成功
+		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"ok\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":5}}`))
+	}))
+	defer srv.Close()
+	enabled := true
+	c := NewClient(config.AIConfig{Enabled: &enabled, BaseURL: srv.URL,
+		APIFormat: "anthropic", Model: "m", TimeoutMs: 500, MaxTokens: 64})
+	content, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("超时重试后应成功: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("应调用 2 次（超时+重试）, got %d", calls)
+	}
+	if len(rounds) != 1 {
+		t.Fatalf("超时轮不产生输出记录, rounds=%d", len(rounds))
+	}
+	d, perr := Parse(content)
+	if perr != nil {
+		t.Fatalf("重试输出应是完整 JSON: %v", perr)
+	}
+	if d.RootCause != "ok" {
+		t.Fatalf("重试输出应完整: %+v", d)
+	}
+	if usage.TotalTokens != 10 {
+		t.Fatalf("usage 只计成功轮 10, got %d", usage.TotalTokens)
 	}
 }
 

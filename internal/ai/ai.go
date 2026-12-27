@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -225,10 +226,12 @@ func (c *Client) postAnthropic(ctx context.Context, reqBody anthropRequest) (Com
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
+			// 重试退避 2s：端点偶发慢/抖动（实测部分网关 0.5s~2.6s 波动）时给
+			// 网络恢复窗口；尊重取消。
 			select {
 			case <-ctx.Done():
 				return CompleteResult{}, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(2 * time.Second):
 			}
 		}
 		code, data, err := c.doPost(ctx, url, headers, raw)
@@ -290,7 +293,7 @@ func (c *Client) doPost(ctx context.Context, url string, headers map[string]stri
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, wrapTimeoutErr(err, c.cfg.TimeoutMs)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -298,6 +301,32 @@ func (c *Client) doPost(ctx context.Context, url string, headers map[string]stri
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, data, nil
+}
+
+// isTimeoutErr 判断是否客户端超时（非端点拒绝）。
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return strings.Contains(err.Error(), "Client.Timeout") ||
+		strings.Contains(err.Error(), "context deadline exceeded")
+}
+
+// wrapTimeoutErr 给超时错误带上「调大 timeout_ms」的指引：LLM /messages 与
+// /chat/completions 都是完整生成后才返回首包，timeout_ms 必须大于模型最长
+// 生成时间（推理型后端思考 token 也占时间），20s 对长诊断经常不够。
+func wrapTimeoutErr(err error, timeoutMs int) error {
+	if !isTimeoutErr(err) {
+		return err
+	}
+	return fmt.Errorf("%w（等待 %dms 未收到响应。LLM 端点是生成完成后才返回首包，请在管理台把 timeout_ms 调大到 60000 或更高）", err, timeoutMs)
 }
 
 // completeOpenAI 走 OpenAI 兼容 /chat/completions。
@@ -332,10 +361,10 @@ func (c *Client) postOpenAI(ctx context.Context, msgs []chatMessage) (CompleteRe
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
-			select { // 重试前尊重取消
+			select { // 重试退避 2s（端点偶发慢/抖动恢复窗口），重试前尊重取消
 			case <-ctx.Done():
 				return CompleteResult{}, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(2 * time.Second):
 			}
 		}
 		code, data, err := c.doPost(ctx, url, headers, raw)
@@ -445,10 +474,10 @@ func (c *Client) completeAnthropic(ctx context.Context, system, user string) (Co
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
-			select {
+			select { // 重试退避 2s（端点偶发慢/抖动恢复窗口）
 			case <-ctx.Done():
 				return CompleteResult{}, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(2 * time.Second):
 			}
 		}
 		code, data, err := c.doPost(ctx, url, headers, raw)

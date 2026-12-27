@@ -301,6 +301,7 @@ onMounted(async () => {
             <div class="field st-field">
               <label>超时（毫秒，1000–300000）<span class="pill pill-info">{{ sourceLabel(aiSource, 'timeoutMs', isGlobal ? 'global' : 'project') }}</span></label>
               <input type="number" v-model.number="form.timeoutMs" min="1000" max="300000" />
+              <span style="color:#7a869a;font-size:12px">LLM 是生成完成后才返回首包，建议 ≥60000；偶发「等待 N ms 未收到响应」即此值不足</span>
               <span v-if="errors.timeoutMs" class="st-err">{{ errors.timeoutMs }}</span>
             </div>
             <div class="field st-field">
