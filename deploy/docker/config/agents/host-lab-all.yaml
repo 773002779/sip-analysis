@@ -1,0 +1,22 @@
+# 单主机单 Agent 宿主直抓（M12.1 实验室当前模型，替代每组件一个 sidecar）：
+# 容器以 --network host --pid host 运行，iface any 一块网卡看全部 siplab 桥流量；
+# 启动时自动识别本机（含共享 PID 命名空间下全部容器进程）的 VoIP 组件，
+# 每条报文经 ComponentRouter 按 (IP, SIP 端口) 分流到所属组件（hop）上报。
+# 控制台「配置采集组件」的绑定规则经心跳热下发（15s），优先级高于本地自识别。
+agent_id: host-lab-all
+project: default
+env: default
+host: lab-144
+server_addr: 192.168.21.144:9090
+metrics_addr: 192.168.21.144:9199
+iface: any
+# any 伪网卡会跨 bridge/veth 重复投递同一帧（agent 内置 50ms 去重）；
+# 排除 HEP :9060 防自环（服务端本机 HEP 出口报文不再被自己抓回去）。
+bpf: "udp and (port 5060 or portrange 10000-65535) and not port 9060"
+ring_dir: /var/lib/siptrace/pcap/host-lab-all
+ring_bytes: 2147483648
+batch_ms: 200
+queue_size: 8192
+stream_interval_sec: 5
+heartbeat_interval_sec: 10
+packets_enabled: true

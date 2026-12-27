@@ -12,9 +12,10 @@
 # systemd 部署见 deploy/systemd/siptrace-agent-sidecars.service。
 set -u
 
-# M8：kamailio（HEP 信令）与 rtpengine（RTCP-HEP）已切 HEP 采集，sidecar 停用（6→4）；
-# 回滚 = 在 AGENTS 里加回这两个名字并取消 compose 中的注释。
-AGENTS=(ua-a freeswitch natsim ua-b)
+# M12.1：实验室已切「单 Agent 宿主直抓」（host-lab-all，iface any，见
+# config/agents/host-lab-all.yaml），sidecar 全部停用——本服务仅保留回滚能力：
+# 在 AGENTS 里加回组件名并取消 compose.lab.yml 中对应块的注释后再启用。
+AGENTS=()
 INTERVAL=${WATCH_INTERVAL:-5}
 COMPOSE_FILE=${SIPTRACE_COMPOSE_FILE:-}
 

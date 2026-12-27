@@ -1,20 +1,26 @@
-# siptrace 实验室部署（sidecar 模型：与 /opt/lab/huawu/lab 的 siplab compose 共存）
+# siptrace 实验室部署（单 Agent 宿主直抓模型：与 /opt/lab/huawu/lab 的 siplab compose 共存）
 #
 # 用法（在宿主机上、仓库根目录）：
 #   bash deploy/docker/install-lab.sh
 # 或手动：
 #   docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
 #   docker compose -f deploy/docker/docker-compose.lab.yml up -d
+#   docker run -d --name siptrace-agent-host --network host --pid host \
+#     --restart unless-stopped \
+#     -v /opt/siptrace/config:/etc/siptrace:ro -v /opt/siptrace/data:/var/lib/siptrace \
+#     siptrace:lab agent -config /etc/siptrace/agents/host-lab-all.yaml
 #
-# 关键点（M4 起，生产同构）：
+# 关键点：
 #   - server 用 host 网络：gRPC :9090、Web :8080 暴露在虚拟机网卡上；
-#   - 6 个 agent 全部是「组件内容器」sidecar：network_mode: container:siplab-<组件>-1，
-#     直接抓组件 netns 内的 eth0——不再挂 docker.sock、不再解析宿主 veth；
-#   - agent → server 走组件所在 docker 网段的网关（宿主在桥上的地址：
-#     sig-net 172.20.0.1 / b-net 172.21.0.1）；
-#   - 指标端口绑定在组件 netns 内，宿主以组件 IP 访问（如 172.20.0.10:9103/metrics）；
-#   - fault.sh 重建 kamailio/FS 后 sidecar 容器会随 netns 消失而退出，
-#     watch-agents.sh（systemd）负责对齐新容器自动重挂。
+#   - 采集 = 单个宿主 Agent（host 网络 + pid host，iface any）：一块网卡看全部
+#     siplab_sig/siplab_b2bua 桥上流量，启动时自动识别本机 VoIP 进程（/proc 扫描），
+#     每条报文经 ComponentRouter 按 (IP, SIP 端口) 分流到所属组件（hop）；
+#     控制台「配置采集组件」的绑定规则经心跳热下发（15s），优先级高于本地自识别；
+#   - 历史模型（sidecar：network_mode: container:siplab-<组件>-1）保留在下方注释：
+#     优点是抓包视角与组件内 tcpdump 完全一致；缺点是组件容器重建（fault.sh）后
+#     netns 引用失效、sidecar 退出，需要 watch-agents.sh 常驻对账重挂。
+#     回滚 = 取消注释并在 watch-agents.sh 的 AGENTS 加回；
+#   - agent → server 走 127.0.0.1:9090 / 宿主 IP:9090；
 #   - mockai 是本地 mock OpenAI 端点（host 网络 :18081）：验证 AI 根因链路用，
 #     生产换真实 base_url/model/key（api key 只经 SIPTRACE_AI_API_KEY 环境变量）。
 
@@ -46,13 +52,15 @@ services:
     restart: unless-stopped
     command: ["mockai", "-addr", ":18081"]
 
-  # ---- 6 个组件 sidecar agent：抓组件容器 netns 内的 eth0 ----
+  # ---- 单 Agent 宿主直抓（当前实验室模型）：容器外用 docker run 启动，见文件头 ----
+  # 配置：config/agents/host-lab-all.yaml（iface any，BPF 排除 HEP :9060 防自环）
 
-  agent-ua-a:
-    <<: *agent
-    container_name: siptrace-agent-ua-a
-    network_mode: "container:${UA_A_CONTAINER:-siplab-ua-a-1}"
-    command: ["agent", "-config", "/etc/siptrace/agents/ua-a.yaml"]
+  # ---- 历史模型：每组件一个 sidecar agent（抓组件容器 netns 内的 eth0）----
+  # agent-ua-a:
+  #   <<: *agent
+  #   container_name: siptrace-agent-ua-a
+  #   network_mode: "container:${UA_A_CONTAINER:-siplab-ua-a-1}"
+  #   command: ["agent", "-config", "/etc/siptrace/agents/ua-a.yaml"]
 
   # M8：kamailio 已切 HEP 信令采集（siptrace.so duplicate → server :9060），
   # sidecar 停用。回滚 = 取消本块注释并在 watch-agents.sh 的 AGENTS 加回。
@@ -62,11 +70,11 @@ services:
   #   network_mode: "container:${KAMAILIO_CONTAINER:-siplab-kamailio-1}"
   #   command: ["agent", "-config", "/etc/siptrace/agents/kamailio.yaml"]
 
-  agent-freeswitch:
-    <<: *agent
-    container_name: siptrace-agent-freeswitch
-    network_mode: "container:${FREESWITCH_CONTAINER:-siplab-freeswitch-1}"
-    command: ["agent", "-config", "/etc/siptrace/agents/freeswitch.yaml"]
+  # agent-freeswitch:
+  #   <<: *agent
+  #   container_name: siptrace-agent-freeswitch
+  #   network_mode: "container:${FREESWITCH_CONTAINER:-siplab-freeswitch-1}"
+  #   command: ["agent", "-config", "/etc/siptrace/agents/freeswitch.yaml"]
 
   # M8：rtpengine 已切 RTCP-HEP 媒体统计（--homer 172.20.0.1:9060 --homer-id 2，
   # 见 deploy/hep/rtpengine-homer.txt），sidecar 停用（rtpengine 不发 SIP）。
@@ -76,14 +84,14 @@ services:
   #   network_mode: "container:${RTPENGINE_CONTAINER:-siplab-rtpengine-1}"
   #   command: ["agent", "-config", "/etc/siptrace/agents/rtpengine.yaml"]
 
-  agent-natsim:
-    <<: *agent
-    container_name: siptrace-agent-natsim
-    network_mode: "container:${NATSIM_CONTAINER:-siplab-natsim-1}"
-    command: ["agent", "-config", "/etc/siptrace/agents/natsim.yaml"]
+  # agent-natsim:
+  #   <<: *agent
+  #   container_name: siptrace-agent-natsim
+  #   network_mode: "container:${NATSIM_CONTAINER:-siplab-natsim-1}"
+  #   command: ["agent", "-config", "/etc/siptrace/agents/natsim.yaml"]
 
-  agent-ua-b:
-    <<: *agent
-    container_name: siptrace-agent-ua-b
-    network_mode: "container:${UA_B_CONTAINER:-siplab-ua-b-1}"
-    command: ["agent", "-config", "/etc/siptrace/agents/ua-b.yaml"]
+  # agent-ua-b:
+  #   <<: *agent
+  #   container_name: siptrace-agent-ua-b
+  #   network_mode: "container:${UA_B_CONTAINER:-siplab-ua-b-1}"
+  #   command: ["agent", "-config", "/etc/siptrace/agents/ua-b.yaml"]

@@ -3,7 +3,13 @@
 本文记录把 siptrace 部署进 `192.168.21.142` 上的 SIP/RTP 实验室、并逐项注入
 F1–F7 故障验证定位能力的过程。部署物全部在仓库 `deploy/docker/` 里，可直接复现。
 
-> **M4 更新（2026-12）**：部署模型已从「宿主上 2 个 agent 抓 veth」升级为
+> **M12.1 更新（2026-12-27）**：采集模型已切换为**单 Agent 宿主直抓**——
+> 一个 `host-lab-all` agent（`--network host --pid host`，`iface any`）看全部
+> siplab 桥流量，自动识别本机 VoIP 组件并按 (IP, SIP 端口) 分流上报（见 §2.4）。
+> sidecar agent（每组件一个）与 watch-agents.sh 对账服务已停用，配置保留在
+> `docker-compose.lab.yml` 注释中可随时回滚。
+>
+> **M4 更新（2026-12）**：部署模型曾从「宿主上 2 个 agent 抓 veth」升级为
 > 「每组件一个 sidecar agent」（6 个：ua-a/kamailio/freeswitch/rtpengine/
 > natsim/ua-b，`network_mode: container:siplab-<组件>-1`），组件归属诊断、
 > 拓扑图、根因分析、AI（mock）与知识库闭环见
@@ -90,6 +96,55 @@ Linux bridge 在两个同桥容器之间转发单播时，报文不经过 bridge
 `fault.sh f3/f4/f7 on/off` 会 restart/force-recreate kamailio，F5 会重建
 freeswitch；容器 netns 重建后 host 侧 veth 名会变。`agent-entrypoint.sh` 每 5s
 重新解析一次 iflink，发现 veth 变化就重启 agent 进程，采集不中断。
+
+### 2.4 单 Agent 宿主直抓与组件自动识别（M12.1 当前模型）
+
+一个 agent 容器（`siptrace-agent-host`，`--network host --pid host`）抓宿主
+`iface any`，BPF `udp and (port 5060 or portrange 10000-65535) and not port 9060`
+（排除 HEP 口防自环；`any` 伪网卡跨 bridge/veth 重复投递由 agent 内 50ms 去重
+消化）。一块网卡同时看到 6 个组件的收发，无需 sidecar、无 netns 生命周期问题。
+
+**组件自动识别（`internal/agent/discover.go`，纯 /proc 扫描，零外部依赖）**：
+
+1. **进程扫描**：`pid host` 让 agent 与全部容器共享 PID 命名空间，扫
+   `/proc/<pid>/comm` 与 `cmdline`，按内置关键字表命中 VoIP 组件并映射角色
+   （kamailio→sip-proxy、freeswitch/asterisk→b2bua、rtpengine→media-relay、
+   baresip/pjsua/sipp→endpoint 等）。实验室实测识别出 baresip / rtpengine /
+   kamailio / freeswitch 四类进程；
+2. **精确定位 (IP, 端口)**：读 `/proc/<pid>/fd/*` 的 `socket:[inode]` 链接，
+   与 `/proc/net/{udp,tcp}{,6}` 的 inode 表交叉，得到每个进程**精确绑定的
+   监听 IP 与端口**（ua-a 的 baresip 绑 172.20.0.101:5060、rtpengine 的
+   RTP 端口段 10000-65535 与控制口 22222 分开归类）；
+3. **多实例合并/拆分**：同名进程多 PID（如 kamailio 多 worker）共享同一组
+   IP 自动合并为一个组件；同名但绑定不同 IP 的实例（如两个 baresip）拆为
+   多个组件；
+4. **隔离 PID 兜底**：进程不可见时（sidecar 只共享 netns），按 netns 内
+   监听端口特征推断角色（SIP 端口 → endpoint/b2bua（ip_forward=1），
+   22222 控制口 → media-relay）。
+
+识别结果随心跳上报（`detected`），管理台采集点行内可见；但**分流以控制台
+绑定为权威**（M11）：管理台「环境组件 → 配置采集组件」维护
+`agent_components`（实验室给 host-lab-all 绑定 6 组件），15s 内经
+`HeartbeatAck.AssignedComponents` 热下发，`ComponentRouter` 每条报文按
+`(dst_ip, dst_port)` → `(src_ip, src_port)` 先后匹配组件表：
+
+- 命中即以组件名为 hop/component 上报（ua-a、kamailio、freeswitch、
+  rtpengine、natsim、ua-b 六组件从同一抓包点确定性分流）；
+- 绑定了端口则要求端口精确一致（kamailio:5060 与 freeswitch:5080 同 IP
+  也不混淆）；未绑端口的组件（rtpengine）按 IP 通配；
+- RTP/RTCP 优先匹配 media-relay/nat 角色组件，再按 IP 命中媒体组件；
+- 都不匹配时回落 agent_id 本身（如宿主 docker-proxy 端口映射上的外部呼叫
+  `192.168.21.1 → 192.168.21.144:5060` 归 host-lab-all）。
+
+实测（通话 1002→1003 经 natsim NAT）：信令按 hop 分流 kamailio×25 /
+freeswitch×4 / ua-a×2，媒体腿四 hop 齐全，AI 诊断正常收尾——单采集点
+重建了原先 6 采集点的组件归属视图。
+
+> sidecar 模型（`network_mode: container:siplab-<组件>-1`）的取舍：
+> 抓包视角与组件内 tcpdump 完全一致、BPF 更窄；但组件容器重建后 netns
+> 引用失效、sidecar 随即 Exited，需要 watch-agents.sh 常驻对账重挂
+> （部署路径变化/组件改名时会静默掉线）。单 Agent 模型无此生命周期耦合，
+> 生产环境「核心网元原生 HEP + 少量宿主 Agent」为主时更易维护。
 
 ## 3. 交付物
 
@@ -528,3 +583,39 @@ SIPTRACE_CONFIG_DIR=/opt/siptrace/config \
 本轮实测：登记后 scenario 通话双腿 hop/诊断正常、概览环境卡片出现
 （agentsOnline=7）、capture-stop/resume 心跳下发往返通过、AI 可用性测试
 （mock 端点）通过。旧源码保留在 `/opt/siptrace/src-m11-backup` 便于回滚。
+
+## 12. 单 Agent 宿主直抓切换（2026-12-27，M12.1）
+
+应运维简化要求，实验室采集从「4 sidecar + 1 宿主 agent」收敛为**单 Agent**：
+
+```bash
+# 1. 停用 sidecar 与对账服务
+systemctl disable --now siptrace-agent-sidecars
+cd /opt/siptrace/src/deploy/docker
+docker compose -f docker-compose.lab.yml rm -sf agent-ua-a agent-ua-b agent-freeswitch agent-natsim
+
+# 2. 清理残留 agent 行（sidecar 容器已删，行不会再被心跳刷新）
+#    管理台采集点列表中的离线行随 7 天保留期自然过期，或直接 DELETE FROM agents
+
+# 3. 宿主 agent 已在跑（siptrace-agent-host，--network host --pid host，
+#    config/agents/host-lab-all.yaml，iface any）。给控制台补全 6 组件绑定
+#    （含 kamailio/rtpengine），15s 内心跳热下发：
+curl -X PUT .../api/admin/envs/default/default/agents/host-lab-all/components \
+  -H 'X-Requested-With: siptrace-admin' -b "siptrace_admin=$TOK" \
+  -d '{"components":[
+    {"name":"ua-a","role":"endpoint","ips":["172.20.0.101"],"sipPorts":[5060,5061]},
+    {"name":"kamailio","role":"sip-proxy","ips":["172.20.0.10"],"sipPorts":[5060,5061]},
+    {"name":"freeswitch","role":"b2bua","ips":["172.20.0.20"],"sipPorts":[5060,5080]},
+    {"name":"rtpengine","role":"media-relay","ips":["172.20.0.30"]},
+    {"name":"natsim","role":"nat","ips":["172.20.0.50","172.21.0.2"],"sipPorts":[5060]},
+    {"name":"ua-b","role":"endpoint","ips":["172.21.0.3"],"sipPorts":[5060,5061]}]}'
+```
+
+要点：
+
+- **SIP 端口要绑全**（5060+5061）：sipp 的 SIP 源端口是 5061，只绑 5060 时
+  5061 端口的报文无法精确命中组件，会按源侧回落到 kamailio——绑定后实测
+  通话按 hop 正确分流（kamailio/freeswitch/ua-a），AI 诊断收尾正常；
+- 同步改动：`docker-compose.lab.yml` 注释 sidecar 块、`watch-agents.sh`
+  AGENTS 清空、新增 `config/agents/host-lab-all.yaml` 入库；组件自动识别
+  机制与分流语义见 §2.4。
