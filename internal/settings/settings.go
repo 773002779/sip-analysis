@@ -110,6 +110,7 @@ type AI struct {
 	APIFormat       string // openai（默认）| anthropic
 	Model           string
 	APIKey          string // 解密后的有效明文：只用于构造 AI 客户端，不得写入响应/日志/审计
+	APIKeyEnv       string // 密钥环境变量名（YAML 透传；库中无 Key 时客户端回落 os.Getenv）
 	TimeoutMs       int
 	MaxTokens       int
 	Temperature     float64
@@ -180,6 +181,7 @@ func effectiveAIIn(st *store.Store, def config.AIConfig, decrypt func(string) (s
 		BaseURL:         def.BaseURL,
 		APIFormat:       ai.NormalizeFormat(def.APIFormat),
 		Model:           def.Model,
+		APIKeyEnv:       def.APIKeyEnv,
 		TimeoutMs:       def.TimeoutMs,
 		MaxTokens:       def.MaxTokens,
 		Temperature:     def.Temperature,
@@ -223,7 +225,8 @@ func effectiveAIIn(st *store.Store, def config.AIConfig, decrypt func(string) (s
 func (a AI) ClientConfig() (config.AIConfig, string) {
 	on := a.Enabled
 	return config.AIConfig{Enabled: &on, BaseURL: a.BaseURL, APIFormat: a.APIFormat, Model: a.Model,
-		TimeoutMs: a.TimeoutMs, MaxTokens: a.MaxTokens, Temperature: a.Temperature,
+		APIKeyEnv:      a.APIKeyEnv, // 库中无解密 Key 时客户端按它回落环境变量
+		TimeoutMs:      a.TimeoutMs, MaxTokens: a.MaxTokens, Temperature: a.Temperature,
 		Trigger: a.Trigger, TokenLimitDay: a.TokenLimitDay, TokenLimitWeek: a.TokenLimitWeek,
 		TokenLimitMonth: a.TokenLimitMonth}, a.APIKey
 }

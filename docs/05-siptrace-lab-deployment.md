@@ -687,3 +687,37 @@ hep:
 非标端口归属：识别出的 VoIP 组件进程绑定的**低端口**（<10000 且非常见
 SIP 口）按 SIP 端口处理（生产改 6060/15060 等极常见），≥10000 归 RTP 段；
 控制台「配置采集组件」绑定规则可覆盖任意自动识别结果（心跳 15s 热下发）。
+
+### 13.5 实验室部署记录（2026-12-27）与 AI Key 环境变量回落修复
+
+实验室 192.168.21.144 已切到分离镜像（`siptrace-server:lab` 107MB /
+`siptrace-agent:lab` 112MB；旧全功能 `siptrace:lab` 保留可回滚）。当前容器：
+
+| 容器 | 镜像 | 说明 |
+|---|---|---|
+| siptrace-server | siptrace-server:lab | gRPC :9090 / Web :8080 / HEP UDP :9060 + TCP :9061 + TLS :9062 |
+| siptrace-mockai | siptrace-server:lab | mock OpenAI :18081 |
+| siptrace-agent-host | siptrace-agent:lab | 宿主直抓（iface any，pid host） |
+
+- HEP 三通道实测：UDP / TCP / TLS 各发一条 HEP3 SIP（cid=1 → kamailio hop）
+  均入库，capture_ip=127.0.0.1（对端地址）；
+- TLS 证书：`/opt/siptrace/config/tls/hep.{crt,key}`（自签 CN=hep-lab，
+  openssl 1.0.2 RSA 生成——实验室老 openssl 不支持 `-addext`/EC 参数写法）；
+- **AI Key 环境变量回落修复（settings.APIKeyEnv 透传）**：库里残留的
+  project:default AI 覆盖（指向真实 scnet anthropic 端点）+ master_key 未配置
+  → 解密失败按未配置处理，但 `settings.AI.ClientConfig()` 此前丢弃
+  `APIKeyEnv` 字段，`NewClientWithKey` 拿不到环境变量回落名 → 请求不带
+  Authorization → 401。修复后 ClientConfig 透传 `APIKeyEnv`，无库中 Key 时
+  回落 `SIPTRACE_AI_API_KEY`；compose 给 server 注入
+  `SIPTRACE_AI_API_KEY=lab-mock-key`（mockai 不校验值但链路要求非空）。
+  另清掉库里 global/project:default 的残留 ai/ai_key 覆盖，实验室回到
+  YAML mock 端点；修复后手动触发分析 → mockai 收到请求 → AIStatus=done；
+- **注意**：若生产要走真实端点（如 scnet anthropic），在管理台 AI 设置里
+  保存 Key 需要 `admin.master_key` 已配置（解密依赖主密钥），或直接用
+  环境变量 `SIPTRACE_AI_API_KEY` 并保持库中无 Key 覆盖；
+- 自动识别证据（心跳上报 detected_json 节选）：
+  `进程 kamailio（进程名 kamailio），SIP 端口 5060/5061`；
+  `进程 rtpengine（进程名 rtpengine），RTP 端口段`——
+  `--pid host` 共享 PID 命名空间下全部容器进程都可见，0.0.0.0 绑定的同端口
+  组件会聚合到首个命中名（展示口径），实际分流以控制台绑定规则为准（15s
+  热下发，实测 hop 分流正确）。

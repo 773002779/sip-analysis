@@ -42,6 +42,9 @@ services:
     container_name: siptrace-server
     network_mode: host
     restart: unless-stopped
+    environment:
+      # AI api key 只经环境变量（mockai 不校验值但要求非空；生产换真 key）。
+      - SIPTRACE_AI_API_KEY=${SIPTRACE_AI_API_KEY:-lab-mock-key}
     command: ["server", "-config", "/etc/siptrace/server.yaml"]
     volumes:
       - ${SIPTRACE_CONFIG_DIR:-/opt/siptrace/config}:/etc/siptrace:ro
