@@ -27,8 +27,9 @@ topology:
     - {name: natsim, role: nat, ips: ["172.20.0.50"]}
     - {name: ua-b, role: endpoint, ips: ["172.21.0.3"]}
 
-# AI 根因分析（M4）：OpenAI 兼容端点。触发策略 uncovered = 规则未精准定位
-# （无高置信 Problem 结论、知识库也未命中）的问题通话才自动送 AI。
+# AI 根因分析（M4）：OpenAI 兼容端点。M14 起触发策略默认 manual（通话完成只
+# 用规则判定，AI 诊断由人在详情页发起）；要恢复自动触发，取消下行注释改
+# uncovered（规则未定位才自动送 AI）或 always。
 # api key 只从环境变量 SIPTRACE_AI_API_KEY 读取，绝不写进本文件。
 # 实验室指向本地 mock 端点（compose 里的 siptrace-mockai）；生产替换
 # base_url/model 并 export 密钥即可启用。
@@ -40,7 +41,7 @@ ai:
   timeout_ms: 20000
   max_tokens: 2048
   temperature: 0
-  trigger: uncovered
+  # trigger: uncovered
 
 # M8 HEP3 采集入口：kamailio（信令，capture-id 1）与 rtpengine（RTCP，
 # capture-id 2）原生 HEP 外发到本入口，与单 Agent 宿主直抓并存。

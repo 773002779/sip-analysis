@@ -207,6 +207,27 @@ CLI 不在 `/usr/bin/docker`，用 `SIPTRACE_DOCKER_CLI=/path/to/docker` 覆盖 
 端口（host 网络）：server gRPC `9090`、Web `8080`；agent 指标 `9101`/`9102`；
 server 自身的 `/metrics` 在 `8080/metrics`。
 
+### 4.1 镜像体积构成（M14 说明）
+
+实验室实测 `siptrace-server:lab` 107MB / `siptrace-agent:lab` 112MB——两者
+接近是**共用基础层的必然结果**，不是 agent 塞了 server（M12.2 起角色分离镜像
+各只含自己的入口二进制）：
+
+| 组成 | server 镜像 | agent 镜像 |
+|---|---|---|
+| `debian:bookworm-slim` 基础 + ca-certificates | ~75MB | ~75MB |
+| Go 二进制（`-s -w` 裁剪） | ~30MB（纯 Go 静态） | ~25MB（CGO） |
+| libpcap.so 闭包（libdbus/libsystemd 等 8 个共享库） | 无 | ~10MB |
+
+要点：
+
+- 二进制层面 `cmd/siptrace-agent` 与 `cmd/siptrace-server` 共享 `internal/app`
+  链接（入口只做子命令白名单），加上 CGO 与 libpcap 闭包，两者差不出 10MB；
+- agent 想极简只剩换 `scratch` 运行层（静态 CGO 二进制 + libpcap 闭包），
+  可到 ~40MB，但失去 shell/curl 排障能力——按需再做，当前不换；
+- server 侧 modernc.org/sqlite 是纯 Go，`CGO_ENABLED=0` 静态二进制本可上
+  scratch，保 debian-slim 同样是为了调试。
+
 ## 5. 基线通话
 
 用 baresip 拨一次 A→B：

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"siptrace/internal/config"
@@ -85,14 +86,38 @@ type Service struct {
 
 func NewService(st *store.Store) *Service { return &Service{st: st} }
 
-// Bootstrap 在 global 无记录时写入内置默认手册 v1（幂等）。
+// Bootstrap 引导/升级内置默认手册（幂等，M13 起承担存量升级）：
+//   - global 无记录 → 写入 BuiltinDefault v1（新部署）；
+//   - global 当前版本内容仍是旧版内置手册全文（builtinV1，即从未人工修改）
+//     → 以 BuiltinDefault 内容存新版本（note=内置默认升级），旧版本保留可回滚；
+//   - 当前内容已是 BuiltinDefault（v2）→ 不动；
+//   - 人工定制过（内容既非 v1 也非 v2）→ 不动。
 func (s *Service) Bootstrap(now int64, by string) error {
-	_, ok, err := s.st.GetSkill(ScopeGlobal)
-	if err != nil || ok {
+	row, ok, err := s.st.GetSkill(ScopeGlobal)
+	if err != nil {
 		return err
 	}
+	if !ok {
+		_, err = s.st.SaveSkillVersion(store.SkillVersionRow{Scope: ScopeGlobal, Name: ScopeGlobal,
+			Content: BuiltinDefault, Note: "内置默认", CreatedBy: by, CreatedAt: now})
+		return err
+	}
+	v, ok, err := s.st.SkillVersion(ScopeGlobal, row.CurrentVersion)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// 当前版本内容行缺失属数据损坏：显式日志，避免「重启了但没升级」无从排查。
+		log.Printf("skill Bootstrap 跳过升级：global 当前版本 v%d 内容缺失（数据损坏），请检查 skill_versions 表", row.CurrentVersion)
+		return nil
+	}
+	if v.Content != builtinV1 {
+		// 已是新版或人工定制过：不动属正常语义，打一行便于确认走了哪个分支。
+		log.Printf("skill Bootstrap 跳过升级：global v%d 为人工定制或已是新版（内容与内置快照不符），保持不动", row.CurrentVersion)
+		return nil
+	}
 	_, err = s.st.SaveSkillVersion(store.SkillVersionRow{Scope: ScopeGlobal, Name: ScopeGlobal,
-		Content: BuiltinDefault, Note: "内置默认", CreatedBy: by, CreatedAt: now})
+		Content: BuiltinDefault, Note: "内置默认升级（M13）", CreatedBy: by, CreatedAt: now})
 	return err
 }
 

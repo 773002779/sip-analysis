@@ -152,3 +152,62 @@ func TestParseScope(t *testing.T) {
 		t.Fatalf("ScopeOf 结果错误: %q %q", ScopeOf(""), ScopeOf("demo"))
 	}
 }
+
+// TestBootstrapUpgradesBuiltin 存量部署升级（M13）：global 当前版本内容仍是
+// 旧版内置手册全文（builtinV1）且从未人工修改 → 自动写入新版本（note=内置
+// 默认升级）；已是新版或人工定制过 → 不动。
+func TestBootstrapUpgradesBuiltin(t *testing.T) {
+	// 新部署：无记录 → 直接写当前内置默认（内容即 BuiltinDefault）。
+	svc, st := newService(t)
+	if err := svc.Bootstrap(100, "system"); err != nil {
+		t.Fatal(err)
+	}
+	sk, ok, _ := Effective(st, "")
+	if !ok || sk.Version != 1 || sk.Content != BuiltinDefault {
+		t.Fatalf("新部署应为 v1 内置默认: %+v ok=%v", sk, ok)
+	}
+	// 二次 Bootstrap：已是新版 → 不新增版本。
+	if err := svc.Bootstrap(150, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := svc.Versions(ScopeGlobal); len(rows) != 1 {
+		t.Fatalf("已升级后 Bootstrap 不应新增版本: %+v", rows)
+	}
+
+	// 存量部署：预置旧版内容（模拟 M13 前的 v1）→ 升级为新版本，旧版可回滚。
+	svc2, st2 := newService(t)
+	if _, err := svc2.Save(ScopeGlobal, builtinV1, "内置默认", "system", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc2.Bootstrap(200, "system"); err != nil {
+		t.Fatal(err)
+	}
+	sk2, ok, _ := Effective(st2, "")
+	if !ok || sk2.Version != 2 || sk2.Content != BuiltinDefault {
+		t.Fatalf("旧版内置应升级到 v2: %+v ok=%v", sk2, ok)
+	}
+	rows, _ := svc2.Versions(ScopeGlobal)
+	if len(rows) != 2 || rows[0].Note != "内置默认升级（M13）" {
+		t.Fatalf("升级应生成新版本并记 note: %+v", rows)
+	}
+	// 升级后再 Bootstrap：不动。
+	if err := svc2.Bootstrap(250, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := svc2.Versions(ScopeGlobal); len(rows) != 2 {
+		t.Fatalf("升级后 Bootstrap 不应再新增版本: %+v", rows)
+	}
+
+	// 人工定制过（内容既非 v1 也非 v2）→ Bootstrap 不动。
+	svc3, st3 := newService(t)
+	if _, err := svc3.Save(ScopeGlobal, "运营方自定义手册", "编辑", "admin", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc3.Bootstrap(200, "system"); err != nil {
+		t.Fatal(err)
+	}
+	sk3, _, _ := Effective(st3, "")
+	if sk3.Content != "运营方自定义手册" {
+		t.Fatalf("人工定制不应被 Bootstrap 覆盖: %+v", sk3)
+	}
+}

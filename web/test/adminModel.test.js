@@ -34,7 +34,7 @@ const loaded = settingsToForm({
 test('settingsToForm：缺省值兜底，不会把 undefined 带进表单', () => {
   assert.deepEqual(settingsToForm(null), {
     retentionDays: 0, enabled: false, baseUrl: '', apiFormat: 'openai', model: '', timeoutMs: 20000,
-    maxTokens: 2048, temperature: 0, trigger: 'uncovered',
+    maxTokens: 2048, temperature: 0, trigger: 'manual',
     tokenLimitDay: 0, tokenLimitWeek: 0, tokenLimitMonth: 0,
   })
   assert.equal(loaded.baseUrl, 'http://yaml/v1')

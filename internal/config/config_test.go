@@ -552,3 +552,23 @@ func TestEvidenceConfigDefaults(t *testing.T) {
 		t.Fatal("负数 ring_bytes 应报错")
 	}
 }
+
+// TestAITriggerDefaultManual M14 起自动触发默认关闭：AI 配置未写 trigger 时
+// 回落 manual（通话完成只用规则判定，诊断由人发起），显式值不受影响。
+func TestAITriggerDefaultManual(t *testing.T) {
+	yaml := "db: x.db\nai:\n  enabled: true\n  base_url: http://127.0.0.1:1/v1\n  model: m\n  timeout_ms: 5000\n  max_tokens: 64\n"
+	cfg, err := LoadServer(writeTemp(t, yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AI.Trigger != "manual" {
+		t.Fatalf("未配置 trigger 应默认 manual, got %q", cfg.AI.Trigger)
+	}
+	cfg2, err := LoadServer(writeTemp(t, yaml+"  trigger: always\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.AI.Trigger != "always" {
+		t.Fatalf("显式 trigger 应保留, got %q", cfg2.AI.Trigger)
+	}
+}

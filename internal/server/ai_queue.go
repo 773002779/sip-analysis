@@ -189,6 +189,49 @@ func (q *AIQueue) inventoryOf(project, env string) *topology.Inventory {
 	return topology.NewInventory(q.cfg.Topology.Components)
 }
 
+// coverageOf 计算本次诊断的采集覆盖面（M13）：告知模型哪些组件有采集点、
+// 哪些没有——「未观测到」只对已部署采集点的 hop 是可靠观测。观测 hop 取
+// 消息/媒体腿/RTP 流的 distinct hop；在用采集点来自 agent_components 注册。
+// 无拓扑清单或查询失败时返回 nil（prompt 不渲染覆盖段，保持旧行为）。
+func (q *AIQueue) coverageOf(project, env string, comps []config.Component,
+	msgs []store.MsgRow, legs []store.LegRow, streams []store.StreamRow, now int64) *topology.Coverage {
+	if len(comps) == 0 {
+		return nil
+	}
+	collecting, err := q.st.CollectingComponentNames(project, env, comps, now)
+	if err != nil || len(collecting) == 0 {
+		// 兜底兼容：无 agent_components 记录时退回旧口径（直接按 agents.agent_id 比对），
+		// 与详情页 coverageView（internal/web/handlers.go）一致。
+		agents, aerr := q.st.ListAgentsByTenant(project, env)
+		if aerr != nil || len(agents) == 0 {
+			return nil
+		}
+		collecting = make([]string, 0, len(agents))
+		for _, a := range agents {
+			collecting = append(collecting, a.AgentID)
+		}
+	}
+	observedSet := map[string]bool{}
+	observed := make([]string, 0, 8)
+	addObserved := func(hop string) {
+		if hop != "" && !observedSet[hop] {
+			observedSet[hop] = true
+			observed = append(observed, hop)
+		}
+	}
+	for _, m := range msgs {
+		addObserved(m.Hop)
+	}
+	for _, l := range legs {
+		addObserved(l.Hop)
+	}
+	for _, s := range streams {
+		addObserved(s.Hop)
+	}
+	cov := topology.BuildCoverage(comps, collecting, observed)
+	return &cov
+}
+
 // Enqueue 入队一次分析（手动触发入口）。symptom 是用户报告的故障现象
 // （可为空，参与内容哈希）。强约束（M10）：
 //  1. 项目启用且未达按天/按周/按月 Token 上限（超限返回 ai.ErrTokenLimitExceeded）；
@@ -362,8 +405,9 @@ func (q *AIQueue) doProcess(ctx context.Context, callID, symptom string, now int
 	system, user := ai.BuildPrompt(ai.PromptInput{
 		Call: c, Msgs: msgs, Legs: legs, Streams: streams,
 		Findings: g.Findings, Components: comps,
-		Skill:   ai.SkillDoc{Scope: sk.Scope, Version: sk.Version, Content: sk.Content},
-		Symptom: ai.SanitizeSymptom(symptom),
+		Skill:    ai.SkillDoc{Scope: sk.Scope, Version: sk.Version, Content: sk.Content},
+		Symptom:  ai.SanitizeSymptom(symptom),
+		Coverage: q.coverageOf(project, env, comps, msgs, legs, streams, now),
 	})
 	comp, usage, rounds, err := cl.CompleteWithContinuation(ctx, system, user)
 	// 原始输出追溯（M12）：无论最终成败，把全部轮次写入 ai_jobs.raw_output

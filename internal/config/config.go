@@ -641,7 +641,10 @@ func setServerDefaults(c *ServerConfig) {
 		c.AI.APIKeyEnv = "SIPTRACE_AI_API_KEY"
 	}
 	if c.AI.Trigger == "" {
-		c.AI.Trigger = "uncovered"
+		// M14 起默认 manual：通话完成只用规则判定，AI 诊断由人发起（详情页
+		// 「深度诊断」）。要自动触发须显式配 uncovered/always（server.yaml 或
+		// 管理台覆盖均可）。
+		c.AI.Trigger = "manual"
 	}
 	if c.HEP.Enabled {
 		if c.HEP.ListenAddr == "" {

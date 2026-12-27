@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"siptrace/internal/config"
 	"siptrace/internal/store"
+	"siptrace/internal/topology"
 )
 
 func TestParseValidAndFenced(t *testing.T) {
@@ -692,5 +694,104 @@ func TestCompleteWithContinuationExhausted(t *testing.T) {
 	}
 	if usage.TotalTokens != 15*(MaxContinuationRounds+1) {
 		t.Fatalf("usage 应为全部次数合计, got %d", usage.TotalTokens)
+	}
+}
+
+// mkMsg 构造一条时间线消息。
+func mkMsg(ts int64, method, status string, isReq bool, src, hop, raw string) store.MsgRow {
+	return store.MsgRow{Ts: ts, Method: method, Status: status, IsRequest: isReq,
+		SrcIP: src, Hop: hop, Raw: raw}
+}
+
+// TestBuildPromptTimelineCompress 重传消息必须合并为一行（与 R-SIG-03 同键：
+// hop+源+标签+原文），原始 Raw 不得泄漏；Raw 为空（旧数据）不合并。
+func TestBuildPromptTimelineCompress(t *testing.T) {
+	raw := "BYE sip:x SIP/2.0"
+	in := PromptInput{
+		Call: store.CallRow{CallID: "c1"},
+		Msgs: []store.MsgRow{
+			mkMsg(1000, "INVITE", "", true, "10.0.0.1", "kamailio", "INVITE raw"),
+			// 同键重传 11 次：+1000 首发，+2000..+12000 重传
+			mkMsg(1000, "BYE", "", true, "10.0.0.2", "kamailio", raw),
+			mkMsg(2000, "BYE", "", true, "10.0.0.2", "kamailio", raw),
+			mkMsg(12000, "BYE", "", true, "10.0.0.2", "kamailio", raw),
+			// Raw 为空：不合并（两条独立行）
+			mkMsg(3000, "BYE", "", true, "10.0.0.3", "freeswitch", ""),
+			mkMsg(3100, "BYE", "", true, "10.0.0.3", "freeswitch", ""),
+		},
+	}
+	_, user := BuildPrompt(in)
+	if !strings.Contains(user, "+0ms BYE 10.0.0.2→kamailio（重传 3 次，至 +11000ms）") {
+		t.Fatalf("重传组应合并为一行:\n%s", user)
+	}
+	if !strings.Contains(user, "+2000ms BYE 10.0.0.3→freeswitch") ||
+		!strings.Contains(user, "+2100ms BYE 10.0.0.3→freeswitch") {
+		t.Fatalf("Raw 为空的消息不得合并:\n%s", user)
+	}
+	if strings.Contains(user, "BYE sip:x SIP/2.0") {
+		t.Fatal("prompt 不得携带 SIP 原文（载荷隔离）")
+	}
+	// 合并后行数 < 消息数：6 条消息 → 4 行
+	if got := strings.Count(user, "→"); got != 4 {
+		t.Fatalf("应有 4 行时间线, got %d:\n%s", got, user)
+	}
+}
+
+// TestBuildPromptTimelinePriority 超上限时按优先级保留：≥300 最终响应与
+// BYE/ACK 优先于 1xx；被裁剪时输出省略说明。
+func TestBuildPromptTimelinePriority(t *testing.T) {
+	msgs := make([]store.MsgRow, 0, maxTimelineRows+30)
+	// maxTimelineRows+10 条 100 Trying，各自 Raw 不同（不同 CSeq/分支的真实形态
+	// 才不会并成重传组），P2 级，应被裁
+	for i := 0; i < maxTimelineRows + 10; i++ {
+		msgs = append(msgs, mkMsg(int64(100+i), "100 trying -- your call is important to us", "", false, "10.0.0.1", "kamailio", "try raw "+strconv.Itoa(i)))
+	}
+	// 关键消息：200 OK（P1）、BYE（P0）、408（P0）
+	msgs = append(msgs,
+		mkMsg(9000, "", "200 OK", false, "10.0.0.2", "kamailio", "ok raw"),
+		mkMsg(10000, "BYE", "", true, "10.0.0.3", "kamailio", "bye raw"),
+		mkMsg(11000, "", "408 Request Timeout", false, "10.0.0.4", "freeswitch", "408 raw"),
+	)
+	in := PromptInput{Call: store.CallRow{CallID: "c1"}, Msgs: msgs}
+	_, user := BuildPrompt(in)
+	for _, want := range []string{"408 Request Timeout", "+9900ms BYE 10.0.0.3→kamailio", "200 OK"} {
+		if !strings.Contains(user, want) {
+			t.Fatalf("关键消息 %q 不得被裁剪:\n%s", want, user)
+		}
+	}
+	// 160 条 100 Trying 各自独立成行（P2 级），加上 3 条关键消息共 163 行超限
+	// -> P0/P1 全保留，P2 只保留 147 条，且带省略说明。
+	if !strings.Contains(user, "已按优先级省略 13 条低关键度消息") {
+		t.Fatalf("应省略 13 条 1xx（163-150）:\n%s", user)
+	}
+	if !strings.Contains(user, "408 Request Timeout") || !strings.Contains(user, "+9900ms BYE") {
+		t.Fatal("P0 关键消息不得被裁剪")
+	}
+	// 不超限：全部保留，无省略行
+	in2 := PromptInput{Call: store.CallRow{CallID: "c1"}, Msgs: msgs[160:]}
+	_, user2 := BuildPrompt(in2)
+	if strings.Contains(user2, "已按优先级省略") {
+		t.Fatalf("未超限不应有省略说明:\n%s", user2)
+	}
+}
+
+// TestBuildPromptCoverage 采集覆盖段：有 Coverage 时渲染覆盖文本与观测语义，
+// nil 时不渲染。
+func TestBuildPromptCoverage(t *testing.T) {
+	cov := topology.Coverage{Expected: []string{"a", "b"}, Collecting: []string{"a"},
+		Missing: []string{"b"},
+		Text:    "采集覆盖 1/2（已采集：a）；未采集：b——结论仅覆盖已采集段"}
+	_, user := BuildPrompt(PromptInput{Call: store.CallRow{CallID: "c1"}, Coverage: &cov})
+	if !strings.Contains(user, "采集覆盖：采集覆盖 1/2") || !strings.Contains(user, "未采集：b") {
+		t.Fatalf("覆盖段应渲染:\n%s", user)
+	}
+	_, user2 := BuildPrompt(PromptInput{Call: store.CallRow{CallID: "c1"}})
+	if strings.Contains(user2, "采集覆盖：") {
+		t.Fatalf("无 Coverage 不应渲染覆盖段:\n%s", user2)
+	}
+	// 观测语义说明始终在 system prompt
+	sys, _ := BuildPrompt(PromptInput{})
+	if !strings.Contains(sys, "未观测到」＝该 hop 已部署采集点但未捕获") {
+		t.Fatalf("system prompt 缺少观测语义说明:\n%s", sys)
 	}
 }

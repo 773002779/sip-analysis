@@ -518,3 +518,55 @@ func TestAIQueueEnabledFor(t *testing.T) {
 		t.Fatal("项目关闭不影响默认项目，默认项目仍应为 true")
 	}
 }
+
+// TestQueuePromptCarriesCoverage 采集覆盖面进 prompt（M13）：租户有在线采集
+// 绑定时 prompt 渲染「采集覆盖」段；无采集点/无拓扑清单时不渲染（旧行为）。
+func TestQueuePromptCarriesCoverage(t *testing.T) {
+	st := openTestStore(t)
+	cap := newCaptureAI(t, validAIDiagnosis)
+	comps := []config.Component{
+		{Name: "kamailio", Role: config.RoleSIPProxy, IPs: []string{"10.0.0.10"}, AgentID: "host-1"},
+		{Name: "freeswitch", Role: config.RoleB2BUA, IPs: []string{"10.0.0.20"}, AgentID: "host-1"},
+		{Name: "ua-a", Role: config.RoleEndpoint, IPs: []string{"10.0.0.101"}},
+	}
+	q := NewAIQueue(st, aiTestConfig("uncovered", cap.srv.URL+"/v1"), AIOptions{
+		Inventory: func(project, env string) *topology.Inventory {
+			return topology.NewInventory(comps)
+		},
+	})
+	now := time.Now().UnixMilli()
+	if err := st.UpsertAgentHeartbeat(store.AgentHeartbeatRow{
+		Project: "default", Env: "default", AgentID: "host-1", Host: "node-1",
+		Status: "capturing", LastSeen: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncAgentComponentsFromInventory("default", "default", comps, now); err != nil {
+		t.Fatal(err)
+	}
+	st.UpsertCall(store.CallRow{CallID: "c1", HasProblem: true})
+	st.SaveMsgsHop("kamailio", []store.MsgRow{{CallID: "c1", Hop: "kamailio",
+		Ts: 100, Method: "INVITE", IsRequest: true, SrcIP: "10.0.0.101", Raw: "INVITE sip:x SIP/2.0\r\n\r\n"}})
+	q.process(context.Background(), "c1", "")
+
+	if len(cap.user) != 1 {
+		t.Fatalf("应有一次 prompt: %d", len(cap.user))
+	}
+	user := cap.user[0]
+	if !strings.Contains(user, "采集覆盖：") || !strings.Contains(user, "已采集：freeswitch、kamailio") {
+		t.Fatalf("prompt 应含采集覆盖段（kamailio/freeswitch 已采集）:\n%s", user)
+	}
+	if !strings.Contains(user, "未采集：ua-a") {
+		t.Fatalf("无采集点的组件应列入未采集:\n%s", user)
+	}
+
+	// 无采集点租户：退回旧口径也无在线 agent → 不渲染覆盖段。
+	st.UpsertCall(store.CallRow{CallID: "c2", Project: "isolated", Env: "prod", HasProblem: true})
+	q.process(context.Background(), "c2", "")
+	if len(cap.user) != 2 {
+		t.Fatalf("应有第二次 prompt: %d", len(cap.user))
+	}
+	if strings.Contains(cap.user[1], "采集覆盖：") {
+		t.Fatalf("无采集点租户不应渲染覆盖段:\n%s", cap.user[1])
+	}
+}

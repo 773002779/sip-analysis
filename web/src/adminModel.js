@@ -48,7 +48,7 @@ export const AI_FIELDS = [
   { key: 'tokenLimitMonth', api: 'token_limit_month', label: '每月 Token 上限', type: 'int', min: 0, max: MAX_TOKEN_LIMIT },
 ]
 export const TRIGGER_OPTIONS = [
-  { value: 'manual', label: '仅手动' },
+  { value: 'manual', label: '仅手动（通话完成不自动诊断）' },
   { value: 'uncovered', label: '规则未覆盖时' },
   { value: 'always', label: '总是' },
 ]
@@ -69,7 +69,7 @@ export function settingsToForm(settings) {
     timeoutMs: ai.timeoutMs ?? 20000,
     maxTokens: ai.maxTokens ?? 2048,
     temperature: ai.temperature ?? 0,
-    trigger: ai.trigger || 'uncovered',
+    trigger: ai.trigger || 'manual',
     tokenLimitDay: ai.tokenLimitDay ?? 0,
     tokenLimitWeek: ai.tokenLimitWeek ?? 0,
     tokenLimitMonth: ai.tokenLimitMonth ?? 0,
