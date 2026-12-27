@@ -156,11 +156,24 @@ const defaultSessionHours = 12
 
 // HEPConfig 是 server 的 HEP3 采集入口配置（M8）：UDP 监听 + capture-id 租户映射。
 // Enabled 为 false（默认）时整个入口不启动。
+// M12.2：除 UDP 外支持 TCP 明文与 TCP+TLS（homer/heplify 等采集器经 TCP 上报，
+// 或跨不可信网段需 TLS 加密）——udp_listen_addr / tcp_listen_addr 各自独立开关，
+// 同一套 capture-id 映射与解析管线。
 type HEPConfig struct {
 	Enabled       bool                    `yaml:"enabled"`
 	ListenAddr    string                  `yaml:"listen_addr"`      // UDP 地址，默认 :9060
 	MaxMsgsPerSec int                     `yaml:"max_msgs_per_sec"` // 全局令牌桶；≤0 用默认
 	CaptureIDs    map[string]HEPCaptureID `yaml:"capture_ids"`
+
+	// M12.2 TCP/TLS 上报通道：tcp_listen_addr 非空即启用 TCP 明文监听；
+	// tls_listen_addr 非空即启用 TCP+TLS 监听。TLS 服务端证书必配（cert+key），
+	// ca_file 可选——配置时启用 mTLS（校验客户端证书）。
+	TCPListenAddr string       `yaml:"tcp_listen_addr"` // TCP 明文监听（空=不启用）
+	TLSListenAddr string       `yaml:"tls_listen_addr"` // TCP+TLS 监听（空=不启用）
+	TLSCertFile   string       `yaml:"tls_cert_file"`
+	TLSKeyFile    string       `yaml:"tls_key_file"`
+	TLSCAFile     string       `yaml:"tls_ca_file"` // 非空 = mTLS（要求并校验客户端证书）
+	MaxMsgBytes   int          `yaml:"max_msg_bytes"` // 单条 HEP 报文上限（防未校验长度撑爆内存），默认 65535
 }
 
 // HEPCaptureID 是一个 capture-id 的归属三元组：上报者身份（agent_id，即 hop）
@@ -174,6 +187,9 @@ type HEPCaptureID struct {
 const (
 	defaultHEPAddr       = ":9060"
 	defaultHEPMsgsPerSec = 500
+	// defaultHEPMaxMsgBytes 单条 HEP 报文上限：UDP 数据报天然 ≤65535，TCP 流式
+	// 上报必须显式限长（2B 长度前缀字段可伪造超大值，未校验会撑爆内存）。
+	defaultHEPMaxMsgBytes = 65535
 )
 
 // EvidenceConfig 是 server 侧统一证据配置（M8）：agent 上送的原始包落
@@ -366,17 +382,29 @@ func validateWebRTC(w WebRTCConfig) error {
 	return nil
 }
 
-// validateHEP 校验 HEP 入口配置：启用时监听地址与 capture-id 映射必须齐备，
-// 每个 capture-id 的三元组走与 agent_id/project/env 相同的校验。
+// validateHEP 校验 HEP 入口配置：启用时 UDP/TCP/TLS 至少监听一个，capture-id
+// 映射必须齐备，每个 capture-id 的三元组走与 agent_id/project/env 相同的校验；
+// TLS 监听必须配齐证书对，配了 CA 即要求 mTLS 证书文件也齐备。
 func validateHEP(h HEPConfig) error {
 	if !h.Enabled {
 		return nil
 	}
-	if h.ListenAddr == "" {
-		return errors.New("hep.enabled 时 hep.listen_addr 不能为空")
+	if h.ListenAddr == "" && h.TCPListenAddr == "" && h.TLSListenAddr == "" {
+		return errors.New("hep.enabled 时 hep.listen_addr / hep.tcp_listen_addr / hep.tls_listen_addr 至少配置一个")
 	}
 	if h.MaxMsgsPerSec < 0 {
 		return errors.New("hep.max_msgs_per_sec 不能为负数")
+	}
+	if h.MaxMsgBytes < 0 {
+		return errors.New("hep.max_msg_bytes 不能为负数")
+	}
+	if h.TLSListenAddr != "" {
+		if h.TLSCertFile == "" || h.TLSKeyFile == "" {
+			return errors.New("hep.tls_listen_addr 启用时 hep.tls_cert_file 与 hep.tls_key_file 必须同时配置")
+		}
+	}
+	if (h.TLSCertFile != "" || h.TLSKeyFile != "" || h.TLSCAFile != "") && h.TLSListenAddr == "" {
+		return errors.New("hep.tls_cert_file/tls_key_file/tls_ca_file 只在 hep.tls_listen_addr 启用时有意义")
 	}
 	if len(h.CaptureIDs) == 0 {
 		return errors.New("hep.enabled 时 hep.capture_ids 不能为空（至少映射一个 capture-id）")
@@ -621,6 +649,9 @@ func setServerDefaults(c *ServerConfig) {
 		}
 		if c.HEP.MaxMsgsPerSec == 0 {
 			c.HEP.MaxMsgsPerSec = defaultHEPMsgsPerSec
+		}
+		if c.HEP.MaxMsgBytes == 0 {
+			c.HEP.MaxMsgBytes = defaultHEPMaxMsgBytes
 		}
 	}
 	if c.Evidence.Dir == "" {

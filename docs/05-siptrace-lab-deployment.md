@@ -619,3 +619,71 @@ curl -X PUT .../api/admin/envs/default/default/agents/host-lab-all/components \
 - 同步改动：`docker-compose.lab.yml` 注释 sidecar 块、`watch-agents.sh`
   AGENTS 清空、新增 `config/agents/host-lab-all.yaml` 入库；组件自动识别
   机制与分流语义见 §2.4。
+
+## 13. M12.2：server/agent 镜像分离 + HEP TCP+TLS + 生产级自动识别
+
+### 13.1 server / agent 镜像分离（最小化采集端）
+
+同一套运行逻辑（`internal/app`）支撑三个入口，按角色裁剪子命令白名单：
+
+| 入口 | 子命令 | 依赖 | 镜像 |
+|---|---|---|---|
+| `cmd/siptrace` | 全部（server/agent/standalone/replay/mockai） | 全量 | `Dockerfile`（全功能单镜像，兼容旧部署） |
+| `cmd/siptrace-server` | server, mockai | 纯 Go（modernc sqlite 无 CGO），无 libpcap | `Dockerfile.server`（静态二进制） |
+| `cmd/siptrace-agent` | agent, replay | libpcap（CGO） | `Dockerfile.agent`（最小化采集端） |
+
+- server 镜像纯 Go 构建（`CGO_ENABLED=0`），不拷 libpcap 闭包；`internal/capture`
+  按 `linux && cgo` 分离实现（`capture_nocgo.go` 兜底报错），server 误用 agent
+  模式时给中文提示而不是链接错误；
+- agent 镜像只装 ca-certificates + 二进制 + libpcap 闭包共享库；
+- `install-lab.sh` 改为双镜像构建；compose 用 `SIPTRACE_IMAGE`（server）/
+  `SIPTRACE_AGENT_IMAGE`（agent）两个变量。
+
+### 13.2 HEP 上报支持 TCP 与 TCP+TLS
+
+`server.yaml` 的 `hep` 段新增（均独立开关，与 UDP 监听并存）：
+
+```yaml
+hep:
+  enabled: true
+  listen_addr: :9060          # UDP（原有）
+  tcp_listen_addr: :9061      # TCP 明文
+  tls_listen_addr: :9062      # TCP+TLS
+  tls_cert_file: /etc/siptrace/tls/hep.crt
+  tls_key_file:  /etc/siptrace/tls/hep.key
+  tls_ca_file:  /etc/siptrace/tls/ca.crt   # 配置即启用 mTLS（校验客户端证书）
+  max_msg_bytes: 65535        # 单条报文上限（TCP 流防伪造长度撑内存）
+```
+
+- 流式分帧：按「HEP3 魔数 + TLV 链闭合」切分（4B Homer / 6B kamailio 布局
+  均兼容），TCP 粘连多报文时以「下一条的 HEP3 魔数」截断链；分片边界的
+  「巧合闭合」用 payload TLV(22) 必存启发式排除（payload 恒在链尾，未见到
+  payload 说明还在半条）；另兼容 homer/heplifier 的 2B 大端长度前缀变体；
+- 失步/超限处理：单条超 `max_msg_bytes` 或流缓冲超限时断开该连接重连自愈；
+  坏握手（明文连 TLS 口）不影响监听；
+- `captureIP`（采集端 IP）取 TCP 对端地址，与 UDP 路径同口径。
+
+### 13.3 SIP over TCP 采集（agent 侧流重组）
+
+`internal/agent/sipstream.go`：TCP 段按四元组维护重组缓冲，Content-Length
+（缺省 0）定界，支持一条消息跨多段 / 一段粘多条消息；上限 65535 + 失步整流
+丢弃 + 5min 空闲回收；TLS 密文不是合法 SIP 首部自然被挡在缓冲外。重组出的
+消息与 UDP 路径同形入库（分类/上报口径一致）。
+
+### 13.4 生产场景自动识别增强（非标端口 / 非标进程名）
+
+`internal/agent/discover.go` 识别从单一进程名升级为三级指纹（命中即得
+(name, role, evidence)，evidence 随心跳上报到控制台展示）：
+
+1. **进程名/命令行关键字**（原行为，标准部署最快命中）；
+2. **配置文件路径指纹**：cmdline 出现 `kamailio.cfg`、`opensips.cfg`、
+   `etc/asterisk`、`vars.xml`（FreeSWITCH）、`rtpengine.conf` → 强证据
+   （进程名被改但配置路径通常保留惯例）；
+3. **二进制内容签名**：读 `/proc/<pid>/exe`（最多 128KB 抽样）找各软件版本
+   横幅（`FreeSWITCH Version`、`Asterisk Certified`、`rtpengine` 等）——
+   重命名二进制也能命中；exe 读不到时回落 `/proc/<pid>/maps` 模块路径
+   （`/usr/lib/kamailio/modules/...`）。
+
+非标端口归属：识别出的 VoIP 组件进程绑定的**低端口**（<10000 且非常见
+SIP 口）按 SIP 端口处理（生产改 6060/15060 等极常见），≥10000 归 RTP 段；
+控制台「配置采集组件」绑定规则可覆盖任意自动识别结果（心跳 15s 热下发）。

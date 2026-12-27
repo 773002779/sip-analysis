@@ -1,24 +1,27 @@
-# siptrace 实验室部署（单 Agent 宿主直抓模型：与 /opt/lab/huawu/lab 的 siplab compose 共存）
+# siptrace 实验室部署（M12.2 server/agent 镜像分离 + 单 Agent 宿主直抓；
+# 与 /opt/lab/huawu/lab 的 siplab compose 共存）
 #
 # 用法（在宿主机上、仓库根目录）：
 #   bash deploy/docker/install-lab.sh
 # 或手动：
-#   docker build --network host -f deploy/docker/Dockerfile -t siptrace:lab .
+#   docker build --network host -f deploy/docker/Dockerfile.server -t siptrace-server:lab .
+#   docker build --network host -f deploy/docker/Dockerfile.agent  -t siptrace-agent:lab .
 #   docker compose -f deploy/docker/docker-compose.lab.yml up -d
 #   docker run -d --name siptrace-agent-host --network host --pid host \
 #     --restart unless-stopped \
 #     -v /opt/siptrace/config:/etc/siptrace:ro -v /opt/siptrace/data:/var/lib/siptrace \
-#     siptrace:lab agent -config /etc/siptrace/agents/host-lab-all.yaml
+#     siptrace-agent:lab agent -config /etc/siptrace/agents/host-lab-all.yaml
 #
 # 关键点：
 #   - server 用 host 网络：gRPC :9090、Web :8080 暴露在虚拟机网卡上；
-#   - 采集 = 单个宿主 Agent（host 网络 + pid host，iface any）：一块网卡看全部
-#     siplab_sig/siplab_b2bua 桥上流量，启动时自动识别本机 VoIP 进程（/proc 扫描），
-#     每条报文经 ComponentRouter 按 (IP, SIP 端口) 分流到所属组件（hop）；
-#     控制台「配置采集组件」的绑定规则经心跳热下发（15s），优先级高于本地自识别；
-#   - 历史模型（sidecar：network_mode: container:siplab-<组件>-1）保留在下方注释：
-#     优点是抓包视角与组件内 tcpdump 完全一致；缺点是组件容器重建（fault.sh）后
-#     netns 引用失效、sidecar 退出，需要 watch-agents.sh 常驻对账重挂。
+#     server 镜像（siptrace-server:lab）纯 Go 静态二进制、无 libpcap；
+#   - 采集 = 单个宿主 Agent（agent 镜像 siptrace-agent:lab，host 网络 + pid host，
+#     iface any）：一块网卡看全部 siplab_sig/siplab_b2bua 桥上流量，启动时自动
+#     识别本机 VoIP 进程（/proc 扫描 + 二进制/配置指纹，M12.2 支持非标端口与
+#     非标进程名），每条报文经 ComponentRouter 按 (IP, SIP 端口) 分流到所属
+#     组件（hop）；控制台「配置采集组件」的绑定规则经心跳热下发（15s），
+#     优先级高于本地自识别；
+#   - 历史模型（sidecar：network_mode: container:siplab-<组件>-1）保留在下方注释；
 #     回滚 = 取消注释并在 watch-agents.sh 的 AGENTS 加回；
 #   - agent → server 走 127.0.0.1:9090 / 宿主 IP:9090；
 #   - mockai 是本地 mock OpenAI 端点（host 网络 :18081）：验证 AI 根因链路用，
@@ -27,7 +30,7 @@
 name: siptrace
 
 x-agent: &agent
-  image: ${SIPTRACE_IMAGE:-siptrace:lab}
+  image: ${SIPTRACE_AGENT_IMAGE:-siptrace-agent:lab}
   restart: unless-stopped
   volumes:
     - ${SIPTRACE_CONFIG_DIR:-/opt/siptrace/config}:/etc/siptrace:ro
@@ -35,7 +38,7 @@ x-agent: &agent
 
 services:
   server:
-    image: ${SIPTRACE_IMAGE:-siptrace:lab}
+    image: ${SIPTRACE_IMAGE:-siptrace-server:lab}
     container_name: siptrace-server
     network_mode: host
     restart: unless-stopped
@@ -46,7 +49,7 @@ services:
 
   # AI mock 端点（实验室链路验证；生产删除本服务并改 server.yaml 的 ai.base_url）。
   mockai:
-    image: ${SIPTRACE_IMAGE:-siptrace:lab}
+    image: ${SIPTRACE_IMAGE:-siptrace-server:lab}
     container_name: siptrace-mockai
     network_mode: host
     restart: unless-stopped
@@ -54,7 +57,6 @@ services:
 
   # ---- 单 Agent 宿主直抓（当前实验室模型）：容器外用 docker run 启动，见文件头 ----
   # 配置：config/agents/host-lab-all.yaml（iface any，BPF 排除 HEP :9060 防自环）
-
   # ---- 历史模型：每组件一个 sidecar agent（抓组件容器 netns 内的 eth0）----
   # agent-ua-a:
   #   <<: *agent

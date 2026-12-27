@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1
+#
+# siptrace-agent：采集侧最小镜像（M12.2，生产采集端最小化部署）。
+# 只含 cmd/siptrace-agent（agent / replay 两个子命令）：
+#   - 无 SQLite / Web / AI / Skill 依赖（不落库、不开管理台）；
+#   - 保留 libpcap（CGO）：live 抓包必需，闭包共享库从构建阶段拷贝，
+#     运行层 debian-slim 里不装任何包；
+#   - 二进制 -s -w 裁剪 + 仅 agent 入口，镜像显著小于全功能单镜像。
+#
+# 构建：docker build --network host -f deploy/docker/Dockerfile.agent -t siptrace-agent:lab .
+# 运行（宿主直抓）：
+#   docker run -d --name siptrace-agent-host --network host --pid host \
+#     -v /opt/siptrace/config:/etc/siptrace:ro -v /opt/siptrace/data:/var/lib/siptrace \
+#     siptrace-agent:lab agent -config /etc/siptrace/agents/host.yaml
+
+FROM golang:1.27-bookworm AS build
+
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
+# libpcap 抓包走 CGO。
+ENV CGO_ENABLED=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libpcap-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build -trimpath -ldflags "-s -w" -o /out/siptrace-agent ./cmd/siptrace-agent \
+ && mkdir -p /out/libpcap \
+ && cp -a /usr/lib/x86_64-linux-gnu/libpcap.so* /out/libpcap/ \
+ && for lib in libdbus-1.so.3 libsystemd.so.0 libcap.so.2 \
+              libgcrypt.so.20 liblzma.so.5 libzstd.so.1 liblz4.so.1 libgpg-error.so.0; do \
+        cp -a /usr/lib/x86_64-linux-gnu/${lib}* /out/libpcap/ 2>/dev/null || true; \
+    done
+
+FROM debian:bookworm-slim
+
+# 无需 ca-certificates：agent 只出 gRPC 明文/TLS（系统根证书可用于上报 TLS，
+# 保留安装以防 server 上报走 TLS 校验）。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && update-ca-certificates
+
+COPY --from=build /out/siptrace-agent /usr/local/bin/siptrace-agent
+COPY --from=build /out/libpcap/ /usr/lib/x86_64-linux-gnu/
+
+# 证据环（本地 pcap 保留）默认落卷。
+VOLUME ["/var/lib/siptrace"]
+WORKDIR /var/lib/siptrace
+
+# 子命令白名单：agent / replay（server 模式在该入口不可用）。
+ENTRYPOINT ["/usr/local/bin/siptrace-agent"]

@@ -65,6 +65,41 @@ var knownVoIPProcess = []struct {
 	{"microsip", "microsip", "endpoint"},
 }
 
+// knownVoIPBinarySignatures 是 ELF/PE 二进制内容的指纹关键字（M12.2 生产场景：
+// 运维重命名二进制 / 定制进程名后 comm/cmdline 匹配失效，直接读可执行文件
+// 内容找各软件独有的版本横幅字符串）。全部小写比较；命中的关键字在
+// Evidence 里展示为「二进制签名」。
+var knownVoIPBinarySignatures = []struct {
+	key  string
+	name string
+	role string
+}{
+	{"kamailio", "kamailio", "sip-proxy"},       // 版本横幅 "kamailio x.y.z"
+	{"opensips", "opensips", "sip-proxy"},
+	{"freeswitch", "freeswitch", "b2bua"},       // "FreeSWITCH Version"
+	{"asterisk", "asterisk", "b2bua"},           // "Asterisk Certified"
+	{"rtpengine", "rtpengine", "media-relay"},   // "rtpengine" 版本串
+	{"baresip", "baresip", "endpoint"},
+	{"pjsua", "pjsua", "endpoint"},
+	{"sipp", "sipp", "endpoint"},
+	{"sofiasip", "freeswitch", "b2bua"},         // FreeSWITCH 内置 Sofia-SIP
+	{"res_timing_pthread", "asterisk", "b2bua"}, // Asterisk 独有模块名
+}
+
+// knownVoIPConfigHints 是配置文件路径指纹（cmdline/环境里出现即强证据——
+// 进程名与二进制都可能被改，配置路径通常保留惯例）。
+var knownVoIPConfigHints = []struct {
+	key  string
+	name string
+	role string
+}{
+	{"kamailio.cfg", "kamailio", "sip-proxy"},
+	{"opensips.cfg", "opensips", "sip-proxy"},
+	{"etc/asterisk", "asterisk", "b2bua"},
+	{"vars.xml", "freeswitch", "b2bua"}, // FreeSWITCH conf/vars.xml
+	{"rtpengine.conf", "rtpengine", "media-relay"},
+}
+
 // 常见 SIP 监听端口（用于在无法读取 PID 的容器侧车里识别 SIP 端口）。
 var commonSIPPorts = map[int]bool{
 	5060: true, 5061: true, 5062: true, 5070: true, 5080: true, 5090: true,
@@ -115,7 +150,10 @@ func DiscoverLocal() DiscoveryResult {
 		inodeMap := buildSocketInodeMap(append(udpSocks, tcpSocks...))
 		// 按进程名聚合其所有 PID 的 socket，再按绑定 IP 拆分多实例（例如同机运行两个不同 IP 的 baresip，
 		// 或 kamailio 多 worker 共享同一组 IP 自动合并为一个组件）。
-		byName := map[string][]struct{ pid, name, role, cmdline string }{}
+		type procInfo = struct {
+			pid, name, role, cmdline, evidence string
+		}
+		byName := map[string][]procInfo{}
 		var nameOrder []string
 		for _, pr := range procs {
 			if _, ok := byName[pr.name]; !ok {
@@ -143,7 +181,7 @@ func DiscoverLocal() DiscoveryResult {
 				dc, exists := byIP[key]
 				if !exists {
 					ports := cleanSIP
-					ev := "进程 " + name
+					ev := "进程 " + name + "（" + pr.evidence + "）"
 					if role == "media-relay" {
 						if len(compRTP) > 0 {
 							ports = samplePorts(compRTP, 4)
@@ -381,6 +419,14 @@ func buildSocketInodeMap(socks []procSocket) map[string][]procSocket {
 }
 
 // resolveProcessEndpoints 结合 /proc/<pid>/fd socket inode 与 cmdline 参数提取该进程的 IP、SIP 端口与 RTP 端口。
+// resolveProcessEndpoints 结合 /proc/<pid>/fd socket inode 与 cmdline 参数提取该进程的 IP、SIP 端口与 RTP 端口。
+//
+// 端口归类（M12.2 非标端口场景）：
+//   - 常见 SIP 端口 / rtpengine 控制端口 → SIP 端口；
+//   - 其余 <10000 的监听端口：该进程已识别为 VoIP 组件，绑定端口大概率是
+//     非标 SIP 监听（生产改 6060/15060 等极常见）——归入 SIP 端口并允许
+//     控制台绑定覆盖；99% 置信路径是「组件进程 + 低端口 = 信令」；
+//   - ≥10000 端口 → RTP/媒体端口段（rtpengine/FS 媒体）。
 func resolveProcessEndpoints(pid, cmdline string, inodeMap map[string][]procSocket, primaryIP string, fallbackSIP, fallbackRTP []int) (ips []string, sipPorts []int, rtpPorts []int) {
 	ipSet := map[string]bool{}
 	sipSet := map[int]bool{}
@@ -396,16 +442,7 @@ func resolveProcessEndpoints(pid, cmdline string, inodeMap map[string][]procSock
 				}
 				inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
 				for _, s := range inodeMap[inode] {
-					if s.ip != "" && s.ip != "0.0.0.0" && s.ip != "::" {
-						ipSet[s.ip] = true
-					}
-					if commonSIPPorts[s.port] {
-						sipSet[s.port] = true
-					} else if s.port == 22222 || s.port == 2223 || s.port == 2224 {
-						sipSet[s.port] = true
-					} else if s.port >= 10000 && s.port <= 65535 {
-						rtpSet[s.port] = true
-					}
+					classifyProcSocket(s, ipSet, sipSet, rtpSet)
 				}
 			}
 		}
@@ -460,6 +497,27 @@ func resolveProcessEndpoints(pid, cmdline string, inodeMap map[string][]procSock
 	return ips, sipPorts, rtpPorts
 }
 
+// classifyProcSocket 把进程的一个绑定 socket 归入 (IP 集合, SIP 端口, RTP 端口)。
+// 端口归类口径（M12.2 非标端口场景）：
+//   - 常见 SIP 端口 / rtpengine 控制端口 → SIP；
+//   - ≥10000 → RTP/媒体段；
+//   - 其余低端口：该 socket 属于已识别的 VoIP 组件进程，绑定低端口大概率是
+//     非标 SIP 监听（生产改 6060/15060 等极常见）→ 按 SIP 处理（控制台绑定
+//     可覆盖）。
+func classifyProcSocket(s procSocket, ipSet map[string]bool, sipSet, rtpSet map[int]bool) {
+	if s.ip != "" && s.ip != "0.0.0.0" && s.ip != "::" {
+		ipSet[s.ip] = true
+	}
+	switch {
+	case commonSIPPorts[s.port], s.port == 22222 || s.port == 2223 || s.port == 2224:
+		sipSet[s.port] = true
+	case s.port >= 10000:
+		rtpSet[s.port] = true
+	default:
+		sipSet[s.port] = true
+	}
+}
+
 func explicitSIPBindIPs(socks []procSocket, primaryIP string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -483,12 +541,26 @@ func explicitSIPBindIPs(socks []procSocket, primaryIP string) []string {
 	return out
 }
 
-func detectVoIPProcesses() []struct{ pid, name, role, cmdline string } {
+// detectVoIPProcesses 扫描 /proc 识别 VoIP 进程（M12.2 三级指纹）：
+//  1. comm / cmdline 关键字（最快，覆盖标准部署）；
+//  2. cmdline/环境中的配置文件路径指纹（kamailio.cfg、vars.xml 等——进程名
+//     被改后的强证据）；
+//  3. 可执行文件内容签名（读 /proc/<pid>/exe 找各软件版本横幅——重命名
+//     二进制也能命中；128KB 抽样读取控制开销）+ maps 里的模块路径。
+//
+// evidence 返回命中依据（「进程名 kamailio」「配置 kamailio.cfg」「二进制签名 kamailio」），
+// 随组件上报到控制台展示，让运维知道识别从何而来。
+// procHit 是一次进程命中的完整信息：pid + 识别出的组件名/角色 + 依据。
+type procHit struct {
+	pid, name, role, cmdline, evidence string
+}
+
+func detectVoIPProcesses() []procHit {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
 	}
-	var out []struct{ pid, name, role, cmdline string }
+	var out []procHit
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -496,16 +568,111 @@ func detectVoIPProcesses() []struct{ pid, name, role, cmdline string } {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		comm := strings.ToLower(strings.TrimSpace(readSmallFile(filepath.Join("/proc", e.Name(), "comm"))))
-		cmd := strings.ToLower(readSmallFile(filepath.Join("/proc", e.Name(), "cmdline")))
+		pid := e.Name()
+		comm := strings.ToLower(strings.TrimSpace(readSmallFile(filepath.Join("/proc", pid, "comm"))))
+		cmd := strings.ToLower(readSmallFile(filepath.Join("/proc", pid, "cmdline")))
+		// 1. 进程名/命令行关键字。
+		matched := false
 		for _, kw := range knownVoIPProcess {
 			if comm == kw.key || strings.Contains(comm, kw.key) || strings.Contains(cmd, kw.key) {
-				out = append(out, struct{ pid, name, role, cmdline string }{e.Name(), kw.name, kw.role, cmd})
+				out = append(out, procHit{pid, kw.name, kw.role, cmd, "进程名 " + kw.key})
+				matched = true
 				break
 			}
 		}
+		if matched {
+			continue
+		}
+		// 2. 配置文件路径指纹。
+		if name, role, ev := matchConfigHints(cmd); name != "" {
+			out = append(out, procHit{pid, name, role, cmd, ev})
+			continue
+		}
+		// 3. 二进制内容签名（exe 不可读时尝试 cmdline argv[0]）。
+		if name, role, ev := matchBinarySignature(pid, cmd); name != "" {
+			out = append(out, procHit{pid, name, role, cmd, ev})
+		}
 	}
 	return out
+}
+
+// matchConfigHints 在 cmdline 里找配置文件路径指纹。
+func matchConfigHints(cmd string) (name, role, evidence string) {
+	for _, h := range knownVoIPConfigHints {
+		if strings.Contains(cmd, h.key) {
+			return h.name, h.role, "配置指纹 " + h.key
+		}
+	}
+	return "", "", ""
+}
+
+// matchBinarySignature 读进程可执行文件（最多 128KB 抽样）找 VoIP 软件指纹。
+// exe 读不到（权限/netns）时尝试 maps 里的模块路径关键字。
+func matchBinarySignature(pid, cmd string) (name, role, evidence string) {
+	exePath := filepath.Join("/proc", pid, "exe")
+	if target, err := os.Readlink(exePath); err == nil {
+		// exe 目标路径本身带软件名（重命名目录但保留原名）也算命中。
+		low := strings.ToLower(target)
+		for _, kw := range knownVoIPProcess {
+			if strings.Contains(low, kw.key) {
+				return kw.name, kw.role, "exe 路径 " + kw.key
+			}
+		}
+	}
+	sig := readBinarySample(exePath, 128*1024)
+	if len(sig) == 0 {
+		// exe 读不到（如隔离 PID 容器里的进程被宿主 agent 扫描时权限不足）：
+		// 退回 maps 模块路径。
+		return matchMapsSignature(pid)
+	}
+	low := strings.ToLower(string(sig))
+	for _, s := range knownVoIPBinarySignatures {
+		if strings.Contains(low, s.key) {
+			return s.name, s.role, "二进制签名 " + s.key
+		}
+	}
+	return matchMapsSignature(pid)
+}
+
+// matchMapsSignature 在 /proc/<pid>/maps 里找 VoIP 模块路径（如
+// /usr/lib/kamailio/modules/、asterisk 的 res_*.so）。
+func matchMapsSignature(pid string) (name, role, evidence string) {
+	b := readSmallFileCap(filepath.Join("/proc", pid, "maps"), 256*1024)
+	if b == "" {
+		return "", "", ""
+	}
+	low := strings.ToLower(b)
+	for _, s := range knownVoIPBinarySignatures {
+		// maps 里出现带该关键字的 .so 路径（模块名命中比正文更准）。
+		if strings.Contains(low, s.key) {
+			return s.name, s.role, "加载模块 " + s.key
+		}
+	}
+	return "", "", ""
+}
+
+// readBinarySample 读取文件前 max 字节；失败返回空。
+func readBinarySample(path string, max int) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	buf := make([]byte, max)
+	n, _ := f.Read(buf)
+	return buf[:n]
+}
+
+// readSmallFileCap 读取文件最多 cap 字节。
+func readSmallFileCap(path string, cap int) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, cap)
+	n, _ := f.Read(buf)
+	return string(buf[:n])
 }
 
 func hasIPForwarding() bool {

@@ -43,13 +43,19 @@ ai:
   trigger: uncovered
 
 # M8 HEP3 采集入口：kamailio（信令，capture-id 1）与 rtpengine（RTCP，
-# capture-id 2）原生 HEP 外发到本入口，与 4 个 sidecar agent 并存。
-# 单组件二选一（kamailio/rtpengine 的 sidecar 已在 compose 中停用）。
+# capture-id 2）原生 HEP 外发到本入口，与单 Agent 宿主直抓并存。
 # 多租户：capture-id 即 (project, env) 的映射键，每集群×环境分配独立 id，
 # 见 docs/08 §1.2a；未映射的 capture-id 直接丢弃（unknown_cid）。
+# M12.2 TCP/TLS 上报：tcp_listen_addr 明文、tls_listen_addr 加密（跨网段
+# 不可信链路用）；TLS 证书对挂 /etc/siptrace/tls/。实验室默认只开 UDP。
 hep:
   enabled: true
   listen_addr: :9060
+  # tcp_listen_addr: :9061
+  # tls_listen_addr: :9062
+  # tls_cert_file: /etc/siptrace/tls/hep-server.crt
+  # tls_key_file: /etc/siptrace/tls/hep-server.key
+  # tls_ca_file: /etc/siptrace/tls/ca.crt   # 配置后启用 mTLS（校验客户端证书）
   max_msgs_per_sec: 500
   capture_ids:
     "1": {agent_id: kamailio, project: default, env: default}

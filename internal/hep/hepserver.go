@@ -1,8 +1,14 @@
-// hepserver.go：HEP3 UDP 入口。监听 UDP，解析 HEP3 报文，按 capture-id 映射
-// 租户后转成与 agent 批次同形的数据进 IngestFunc（= Runtime.Ingest）：
+// hepserver.go：HEP3 入口。UDP 报文 + TCP/TCP+TLS 流（M12.2）双通道监听，
+// 解析 HEP3 报文，按 capture-id 映射租户后转成与 agent 批次同形的数据进
+// IngestFunc（= Runtime.Ingest）：
 //   - ProtoType=1（SIP）→ SipRecord（复用 sip.Parse，server 侧 ToValidUTF8）；
 //   - ProtoType=5（RTCP）→ StreamDelta（SR/RR 报告块 → hop 流表，来源=hep，
 //     由 store 的 last-writer-wins 语义防双计，本层不做差分）。
+//
+// TCP 流分帧：HEP3 报文自带「魔数 + TLV 长度」自描述边界，逐条读出；兼容
+// homer/heplifier 的 2 字节大端长度前缀变体（前缀值 = 后续报文总长时按前缀分帧）。
+// 单连接限一个并发读循环；单条报文上限 max_msg_bytes（默认 65535，防伪造长度
+// 撑爆内存）；单连接报文错误只断该连接，不影响其他连接。
 //
 // 限流：全局令牌桶（max_msgs_per_sec），超限静默丢 + 计数 + 限频日志。
 // 攒批：每租户独立缓冲，满 100 条或 200ms 转一批——多 capture-id 异租户
@@ -11,9 +17,15 @@ package hep
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,11 +88,13 @@ type pendingBuf struct {
 	captureIP string
 }
 
-// Server 是 HEP3 UDP 入口。Start 异步启动；ctx 取消后冲批退出。
+// Server 是 HEP3 入口。Start 异步启动；ctx 取消后冲批退出。
 type Server struct {
 	cfg    config.HEPConfig
 	ingest IngestFunc
 	conn   *net.UDPConn
+	tcpLis net.Listener
+	tlsLis net.Listener
 	bucket *tokenBucket
 	wg     sync.WaitGroup
 
@@ -101,28 +115,331 @@ func NewServer(cfg config.HEPConfig, ingest IngestFunc) *Server {
 }
 
 // Start 在 goroutine 里监听并服务，直到 ctx 取消。监听失败立即返回错误。
+// UDP 之外按配置并行启动 TCP 明文与 TCP+TLS 监听（互不影响：一个通道启动
+// 失败返回错误，其余通道随 ctx 取消统一收尾）。
 func (s *Server) Start(ctx context.Context) error {
-	addr, err := net.ResolveUDPAddr("udp", s.cfg.ListenAddr)
-	if err != nil {
-		return err
+	// 攒批冲刷循环与通道解耦：UDP/TCP/TLS 任一启用都需要（M12.2）。
+	if s.cfg.ListenAddr != "" || s.cfg.TCPListenAddr != "" || s.cfg.TLSListenAddr != "" {
+		s.wg.Add(1)
+		go s.flushLoop(ctx)
 	}
-	conn, err := net.ListenUDP("udp", addr)
-	if err != nil {
-		return err
+	if s.cfg.ListenAddr != "" {
+		addr, err := net.ResolveUDPAddr("udp", s.cfg.ListenAddr)
+		if err != nil {
+			return err
+		}
+		conn, err := net.ListenUDP("udp", addr)
+		if err != nil {
+			return err
+		}
+		s.conn = conn
+		s.wg.Add(1)
+		go s.readLoop(ctx)
+		go func() {
+			<-ctx.Done()
+			conn.Close()
+		}()
 	}
-	s.conn = conn
-	s.wg.Add(2)
-	go s.readLoop(ctx)
-	go s.flushLoop(ctx)
+	if s.cfg.TCPListenAddr != "" {
+		if err := s.startStreamListener(ctx, s.cfg.TCPListenAddr, false); err != nil {
+			return err
+		}
+	}
+	if s.cfg.TLSListenAddr != "" {
+		if err := s.startStreamListener(ctx, s.cfg.TLSListenAddr, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// startStreamListener 起一个 TCP（或 TLS）监听：每个连接独立 goroutine 按流
+// 分帧读 HEP3 报文，对端地址作为 captureIP（采集端 IP 展示口径与 UDP 一致）。
+func (s *Server) startStreamListener(ctx context.Context, addr string, useTLS bool) error {
+	var tlsConf *tls.Config
+	if useTLS {
+		var err error
+		tlsConf, err = buildTLSConfig(s.cfg)
+		if err != nil {
+			return err
+		}
+	}
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("HEP %s 监听 %s 失败: %w", map[bool]string{false: "TCP", true: "TLS"}[useTLS], addr, err)
+	}
+	if useTLS {
+		s.tlsLis = lis
+	} else {
+		s.tcpLis = lis
+	}
+	proto := "TCP"
+	if useTLS {
+		proto = "TLS"
+	}
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		<-ctx.Done()
-		conn.Close()
+		lis.Close()
+	}()
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				log.Printf("hep: %s accept 失败（监听继续）: %v", proto, err)
+				continue
+			}
+			c := conn
+			if useTLS {
+				c = tls.Server(conn, tlsConf)
+			}
+			go s.serveStream(c)
+		}
 	}()
 	return nil
 }
 
+// buildTLSConfig 组装 HEP TLS 服务端配置：证书对必配；ca_file 非空时启用
+// mTLS（要求并校验客户端证书）。
+func buildTLSConfig(cfg config.HEPConfig) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("加载 HEP TLS 证书失败: %w", err)
+	}
+	conf := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	if cfg.TLSCAFile != "" {
+		pem, err := os.ReadFile(cfg.TLSCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("读取 HEP TLS CA 失败: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("HEP TLS CA 文件无有效证书（PEM）")
+		}
+		conf.ClientAuth = tls.RequireAndVerifyClientCert
+		conf.ClientCAs = pool
+	}
+	return conf, nil
+}
+
+// serveStream 服务一个 TCP/TLS 连接直到对端关闭或出错：流式分帧读 HEP3 报文
+// 并复用 UDP 的 handle（限流/解析/攒批完全同一路径）。captureIP 用对端地址。
+// 连接级读超时放宽到 5 分钟：正常采集器周期性有报文；空闲断开后由采集器重连。
+func (s *Server) serveStream(conn net.Conn) {
+	defer conn.Close()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadDeadline(time.Now().Add(5 * time.Minute))
+	}
+	maxMsg := s.cfg.MaxMsgBytes
+	if maxMsg <= 0 {
+		maxMsg = 65535
+	}
+	fr := newStreamFramer(conn, maxMsg)
+	for {
+		dgram, err := fr.next()
+		if err != nil {
+			if err != io.EOF && ctxAlive(err) {
+				metrics.IncHEPDgram("stream_error")
+			}
+			return
+		}
+		captureIP := ""
+		if ra, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ra != nil {
+			captureIP = ra.IP.String()
+		}
+		// 有报文即活跃：顺延空闲超时。
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetReadDeadline(time.Now().Add(5 * time.Minute))
+		}
+		s.handle(dgram, captureIP)
+	}
+}
+
+// ctxAlive 判断错误是否为值得计数的真实读错误（对端正常关闭/超时不计）。
+func ctxAlive(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return false
+	}
+	return !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// streamFramer 把 TCP/TLS 字节流切回 HEP3 报文序列。两种分帧兼容：
+//   - 标准：直接读「HEP3 魔数 + TLV 链」，报文长度由 TLV 链自身闭合；
+//   - 2B 长度前缀变体（部分 homer/heplifier 部署）：先读 2 字节大端总长，
+//     再读该长度的报文体。
+//
+// 探测：缓冲以魔数开头按标准分帧；否则若前 2 字节是合理长度前缀（指向的
+// 数据以魔数开头）按前缀分帧。解析失败（魔数错/TLV 越界）报错断连——流式
+// 通道一旦失步无法恢复，重连是唯一正确动作。
+type streamFramer struct {
+	r      io.Reader
+	maxMsg int
+	buf    []byte // 待解析缓冲
+}
+
+func newStreamFramer(r io.Reader, maxMsg int) *streamFramer {
+	return &streamFramer{r: r, maxMsg: maxMsg}
+}
+
+// next 返回下一条完整 HEP3 报文；对端关闭且无残留数据时返回 io.EOF。
+func (f *streamFramer) next() ([]byte, error) {
+	for {
+		if msg, ok, err := f.tryFrame(); ok || err != nil {
+			return msg, err
+		}
+		// 缓冲不足：再读一段（8KB 步长，超上限立即失败防内存膨胀）。
+		if len(f.buf) > f.maxMsg {
+			return nil, fmt.Errorf("hep: 流缓冲超过单报文上限 %d 字节（失步或恶意流）", f.maxMsg)
+		}
+		chunk := make([]byte, 8192)
+		n, err := f.r.Read(chunk)
+		if n > 0 {
+			f.buf = append(f.buf, chunk[:n]...)
+			continue
+		}
+		if err != nil {
+			if err == io.EOF && len(f.buf) == 0 {
+				return nil, io.EOF
+			}
+			if err == io.EOF {
+				return nil, fmt.Errorf("hep: 连接关闭时残留 %d 字节不完整报文", len(f.buf))
+			}
+			return nil, err
+		}
+	}
+}
+
+// tryFrame 尝试从缓冲切出一条完整报文：ok=false 表示还需要更多数据。
+func (f *streamFramer) tryFrame() ([]byte, bool, error) {
+	// 对齐到魔数：长度前缀变体的前缀字节（或杂散字节）在魔数之前，跳过
+	// 直到看到 "HEP3"（或数据不足以判断）。
+	for len(f.buf) > 0 && !bytesHaveMagic(f.buf) {
+		// 可能是 2B 长度前缀：值 = 后续报文总长且指向数据以魔数开头 → 按前缀分帧。
+		if len(f.buf) >= 2 {
+			total := int(f.buf[0])<<8 | int(f.buf[1])
+			if total >= 8 && total <= f.maxMsg && len(f.buf) >= 2+4 &&
+				string(f.buf[2:6]) == "HEP3" && len(f.buf) >= 2+total {
+				body := f.buf[2 : 2+total]
+				f.buf = f.buf[2+total:]
+				out := make([]byte, total)
+				copy(out, body)
+				return out, true, nil
+			}
+			if total >= 8 && total <= f.maxMsg && len(f.buf) >= 2+4 &&
+				string(f.buf[2:6]) == "HEP3" {
+				return nil, false, nil // 前缀指向的报文未到齐
+			}
+		}
+		f.buf = f.buf[1:] // 杂散字节：丢弃并对齐
+		if len(f.buf) < 4 {
+			return nil, false, nil
+		}
+	}
+	if len(f.buf) < 4 {
+		return nil, false, nil
+	}
+	// 标准分帧：魔数在头上，解析 TLV 链累计长度直到闭合或需要更多数据。
+	total, complete, err := hepFrameLen(f.buf[4:], f.maxMsg)
+	if err != nil {
+		return nil, false, err
+	}
+	if !complete {
+		if 4+total > f.maxMsg {
+			return nil, false, fmt.Errorf("hep: 报文 TLV 长度超上限 %d", f.maxMsg)
+		}
+		return nil, false, nil
+	}
+	out := make([]byte, 4+total)
+	copy(out, f.buf[:4+total])
+	f.buf = f.buf[4+total:]
+	return out, true, nil
+}
+
+// bytesHaveMagic 判断缓冲是否以 HEP3 魔数开头。
+func bytesHaveMagic(b []byte) bool {
+	return len(b) >= 4 && b[0] == 'H' && b[1] == 'E' && b[2] == 'P' && b[3] == '3'
+}
+
+// hepFrameLen 计算从 rest（魔数之后）开始的 TLV 链总长；complete=false 表示
+// 数据不足。布局探测与 hep.go 的 detectChunkHeader 同思路（4B Homer /
+// 6B kamailio），但不直接复用它：TCP 分片下 rest 可能只有几个字节，
+// detectChunkHeader 的「l4 ≤ len(rest)」条件会把标准 4B 布局误判成
+// kamailio 6B（首块长度越界 → 畸形）。这里改为：rest[0:2] 满足 kamailio
+// 总长特征（= len(rest)+4）才走 6B，否则一律 4B 标准。
+func hepFrameLen(rest []byte, maxMsg int) (total int, complete bool, err error) {
+	if len(rest) < 4 { // 至少要能读一个 4B chunk 头
+		return 0, false, nil
+	}
+	chunkHdr, skip := 4, 0
+	if kamTotal := int(binary.BigEndian.Uint16(rest[0:2])); len(rest)+4 == kamTotal && len(rest) >= 8 {
+		// kamailio：rest[0:2] 是整个报文总长（含 4 字节魔数），chunk 从 rest[2:] 开始。
+		chunkHdr, skip = 6, 2
+	}
+	pos := skip
+	sawPayload := false
+	for pos+chunkHdr <= len(rest) {
+		// HEP3 报文以魔数开头：游标走到下一条报文的 "HEP3" 上说明本条已闭合
+		//（TCP 流上多条报文粘连时 TLV 链必须在此截断，否则报文 2 的魔数会被
+		// 当成 chunk 头读出天文数字长度）。首块位置（pos==skip）不判魔数。
+		if pos > skip && bytesHaveMagic(rest[pos:]) {
+			break
+		}
+		var l int
+		var typ uint16
+		if chunkHdr == 6 {
+			typ = binary.BigEndian.Uint16(rest[pos+2 : pos+4])
+			l = int(binary.BigEndian.Uint16(rest[pos+4 : pos+6]))
+		} else {
+			typ = binary.BigEndian.Uint16(rest[pos : pos+2])
+			l = int(binary.BigEndian.Uint16(rest[pos+2 : pos+4]))
+		}
+		if l < chunkHdr {
+			return 0, false, ErrMalformed
+		}
+		if pos+l > len(rest) {
+			return pos + l - skip, false, nil // 需要更多数据（total 不含 skip 的总长字段）
+		}
+		if typ == tlvPayload {
+			sawPayload = true
+		}
+		pos += l
+	}
+	// TCP 流定界：TLV 链可能在分片边界「巧合闭合」（链恰好在某 TLV 边界走完
+	// 可见数据，真实链还有后续块）。HEP3 规范 payload TLV(22) 必存且排在链尾
+	//（kamailio/Homer 实现均如此）——闭合链里没见到 payload 说明还在半条，
+	// 继续等更多数据。
+	if !sawPayload {
+		return pos - skip, false, nil
+	}
+	if 4+pos > maxMsg {
+		return 0, false, fmt.Errorf("hep: 报文总长 %d 超上限 %d", 4+pos, maxMsg)
+	}
+	return pos, true, nil
+}
+
 // Wait 等待内部 goroutine 退出（cmd 收尾时在 ctx 取消后调用）。
 func (s *Server) Wait() { s.wg.Wait() }
+
+// tcpAddr / tlsAddr 返回流式监听的实际地址（:0 分配后回读；未启用返回空）。
+// 暴露给测试与 cmd 启动横幅。
+func (s *Server) tcpAddr() string { return streamAddr(s.tcpLis) }
+
+func (s *Server) tlsAddr() string { return streamAddr(s.tlsLis) }
+
+func streamAddr(l net.Listener) string {
+	if l == nil {
+		return ""
+	}
+	return l.Addr().String()
+}
 
 // readLoop 读 UDP 报文直至连接关闭。对端地址随报文传入 handle：
 // 它就是 HEP 直报组件的采集端 IP（部署组件的主机/容器出口 IP）。

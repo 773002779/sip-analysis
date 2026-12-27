@@ -370,6 +370,9 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 	if strings.EqualFold(strings.TrimSpace(cfg.Iface), "any") {
 		dedup = newAnyPacketDeduper(50*time.Millisecond, 4096)
 	}
+	// M12.2 SIP over TCP 流重组：TCP 段按四元组重组回完整消息（明文 SIP；
+	// TLS 密文自然被 looksLikeSIP 挡在缓冲外）。
+	tcpReasm := newTCPReassembler()
 
 	for {
 		// 非阻塞检查点：live 读超时唤醒后在此响应取消与定时上报。
@@ -412,9 +415,49 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			continue
 		}
 		pkt := capture.DecodePacket(data, linkType)
+		nl := pkt.NetworkLayer()
+		if nl == nil {
+			metrics.IncPackets("other")
+			continue
+		}
+		flow := nl.NetworkFlow()
+		srcIP, dstIP := flow.Src().String(), flow.Dst().String()
+
+		// M12.2 SIP over TCP：TCP 段交重组器按 Content-Length 重组出完整消息
+		//（可能一段多消息/一条消息多段）。TLS 密文不是合法 SIP 首部，重组器
+		// 自然丢弃；UDP 路径在下方原样处理。
+		if tcpLayer := pkt.Layer(layers.LayerTypeTCP); tcpLayer != nil {
+			tcpSeg := tcpLayer.(*layers.TCP)
+			handleSIPMessage := func(raw []byte) {
+				m, perr := sip.Parse(raw)
+				if perr != nil {
+					metrics.IncPackets("other")
+					return
+				}
+				metrics.IncPackets("sip")
+				comp := router.ClassifySIP(srcIP, int(tcpSeg.SrcPort), dstIP, int(tcpSeg.DstPort))
+				pendingSIP[comp] = append(pendingSIP[comp], &ingestpb.SipRecord{
+					CallId: toValidUTF8(m.CallID), TsMs: ci.Timestamp.UnixMilli(),
+					Method: toValidUTF8(m.Method), Status: toValidUTF8(m.Status), IsRequest: m.IsRequest,
+					SrcIp: toValidUTF8(srcIP), DstIp: toValidUTF8(dstIP), DstPort: int32(tcpSeg.DstPort),
+					Raw: toValidUTF8(m.Raw), Component: toValidUTF8(comp),
+				})
+				pendingCount++
+				if pendingCount >= sipBatchFlush {
+					enqueue(nil)
+				}
+			}
+			if looksLikeSIP(tcpSeg.Payload) || tcpReasm != nil && tcpReasm.has(tcpStreamKey(srcIP, int(tcpSeg.SrcPort), int(tcpSeg.DstPort), dstIP)) {
+				for _, raw := range tcpReasm.feed(tcpStreamKey(srcIP, int(tcpSeg.SrcPort), int(tcpSeg.DstPort), dstIP), tcpSeg.Payload, ci.Timestamp) {
+					handleSIPMessage(raw)
+				}
+			}
+			continue // TCP 段不做 RTP（RTP over TCP 复杂且罕见，M12.2 不支持）
+		}
+
 		udpLayer := pkt.Layer(layers.LayerTypeUDP)
 		if udpLayer == nil {
-			metrics.IncPackets("other") // 非 UDP 载荷：既非信令也非媒体
+			metrics.IncPackets("other") // 其他协议载荷：既非信令也非媒体
 			continue
 		}
 		udp, _ := udpLayer.(*layers.UDP)
@@ -430,11 +473,6 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 		addPacket(data, ci.Timestamp.UnixMicro(), uint32(ci.Length))
 		sipPorts := router.AllSIPPorts()
 		if !sipPorts[int(udp.SrcPort)] && !sipPorts[int(udp.DstPort)] && !looksLikeSIP(udp.Payload) {
-			srcIP, dstIP := "", ""
-			if nl := pkt.NetworkLayer(); nl != nil {
-				f := nl.NetworkFlow()
-				srcIP, dstIP = f.Src().String(), f.Dst().String()
-			}
 			comp := router.ClassifyRTP(srcIP, int(udp.SrcPort), dstIP, int(udp.DstPort))
 			feedRTPAgent(pkt, udp, ci, tableFor(comp))
 			continue
@@ -445,11 +483,6 @@ func Run(ctx context.Context, cfg config.AgentConfig, src gopacket.PacketDataSou
 			continue
 		}
 		metrics.IncPackets("sip")
-		srcIP, dstIP := "", ""
-		if nl := pkt.NetworkLayer(); nl != nil {
-			f := nl.NetworkFlow()
-			srcIP, dstIP = f.Src().String(), f.Dst().String()
-		}
 		comp := router.ClassifySIP(srcIP, int(udp.SrcPort), dstIP, int(udp.DstPort))
 		pendingSIP[comp] = append(pendingSIP[comp], &ingestpb.SipRecord{
 			CallId: toValidUTF8(m.CallID), TsMs: ci.Timestamp.UnixMilli(),

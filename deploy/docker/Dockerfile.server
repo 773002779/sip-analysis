@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+#
+# siptrace-server：聚合侧最小镜像（M12.2）。
+# 只含 cmd/siptrace-server（server / mockai 两个子命令），无 Web/SQLite 之外的
+# 采集依赖；不拷 libpcap——server 不抓包。基于纯静态二进制 + distroless 风格
+# 运行层，镜像比全功能单镜像小一个数量级。
+#
+# 构建：docker build --network host -f deploy/docker/Dockerfile.server -t siptrace-server:lab .
+# 说明：server 侧 SQLite（modernc.org/sqlite）是纯 Go，CGO_ENABLED=0 即可，
+# 产出的静态二进制放 scratch 也跑得起来；这里用 debian-slim 保调试能力
+# （shell/curl 排障），比 scratch 只大 ~30MB。
+
+FROM golang:1.27-bookworm AS build
+
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
+# 纯 Go：modernc.org/sqlite（无 CGO）+ gRPC + net/http。
+ENV CGO_ENABLED=0
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build -trimpath -ldflags "-s -w" -o /out/siptrace-server ./cmd/siptrace-server
+
+FROM debian:bookworm-slim
+
+# ca-certificates：AI 诊断走 https 端点时校验服务端证书。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && update-ca-certificates
+
+COPY --from=build /out/siptrace-server /usr/local/bin/siptrace-server
+
+# SQLite / 证据环默认落在卷里。
+VOLUME ["/var/lib/siptrace"]
+WORKDIR /var/lib/siptrace
+
+# 子命令白名单：server / mockai（agent 模式在该入口不可用）。
+ENTRYPOINT ["/usr/local/bin/siptrace-server"]
