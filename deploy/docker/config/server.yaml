@@ -61,6 +61,21 @@ hep:
     "1": {agent_id: kamailio, project: default, env: default}
     "2": {agent_id: rtpengine, project: default, env: default}
 
+# M11/M12 WebRTC/终端探针上报入口（POST /api/ingest/webrtc）。**此块缺失时
+# 接口整体 404**（M12.2 重写实验室配置时丢失导致 Windows 探针 404，已修复）。
+# token 为上报鉴权；project/env 留空 = Token 不绑租户，由上报载荷携带
+# （须在服务端已登记）；配置了则以绑定为准（防前端伪造归属）。
+webrtc:
+  enabled: true
+  allowed_origins: []   # 空 = CORS 允许所有来源
+  tokens:
+    - {name: win-probe, token: lab-webrtc-token-2026, project: default, env: default}
+
+# 管理台 AES 主密钥：库中加密存储的 AI 模型 Key 用。缺失时启动不失败，
+# 但日志持续报「解密模型 Key 失败」，AI 回落 api_key_env 环境变量。
+admin:
+  master_key: 8caf9fbd4f7e9f3227a02770c0aaa194b9f5f3d5fb88c8e05e7747d5a1c1575a
+
 # M8 服务端统一证据：4 个 sidecar agent 的原始包上送落盘（每 agent 一对
 # 分片轮转封顶 2GB）。证据页在管理台枚举/下载/按通话导出。
 evidence:
