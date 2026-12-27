@@ -19,15 +19,15 @@ type captureIngest struct {
 }
 
 type ingestCall struct {
-	agentID, project, env string
-	sip                   []store.MsgRow
-	deltas                []store.HopStreamRow
+	agentID, project, env, captureIP string
+	sip                              []store.MsgRow
+	deltas                           []store.HopStreamRow
 }
 
-func (c *captureIngest) fn(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, _ time.Time) error {
+func (c *captureIngest) fn(agentID, project, env, captureIP string, sip []store.MsgRow, deltas []store.HopStreamRow, _ time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.calls = append(c.calls, ingestCall{agentID, project, env, sip, deltas})
+	c.calls = append(c.calls, ingestCall{agentID, project, env, captureIP, sip, deltas})
 	return nil
 }
 

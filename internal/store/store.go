@@ -1110,6 +1110,7 @@ type AgentRow struct {
 	StartedAt     int64
 	Version       string
 	CaptureDisabled bool // M12：控制台停止采集标记（心跳下发，Agent 收到后丢包不落库）
+	CaptureIP       string // 采集端 IP：部署 Agent 的主机/容器出口 IP（按上报链路对端地址登记）
 }
 
 // 采集来源常量：与流来源标记（StreamSrcAgent/StreamSrcHEP）同一套词汇。
@@ -1221,13 +1222,20 @@ func (s *Store) TouchAgent(project, env, agentID string, now int64) error {
 	return s.TouchAgentSrc(project, env, agentID, AgentSrcGRPC, now)
 }
 
+// TouchAgentSrcIP 同 TouchAgentSrc，但可登记采集端 IP（上报链路的对端地址，
+// 即部署 Agent 的主机/容器出口 IP）；空值不覆盖已登记值。
+func (s *Store) TouchAgentSrcIP(project, env, agentID, source, captureIP string, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen,source,capture_ip) VALUES(?,?,?,'',?,?,?)
+ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen,
+	capture_ip=CASE WHEN excluded.capture_ip<>'' THEN excluded.capture_ip ELSE agents.capture_ip END`,
+		project, env, agentID, now, source, captureIP)
+	return err
+}
+
 // TouchAgentSrc 同 TouchAgent，但可指定登记来源；已有行不降级来源——
 // 同一 agent_id 先后经两条路上报时保留首次登记值（管理台可手工改）。
 func (s *Store) TouchAgentSrc(project, env, agentID, source string, now int64) error {
-	_, err := s.db.Exec(`INSERT INTO agents(project,env,agent_id,host,last_seen,source) VALUES(?,?,?,'',?,?)
-ON CONFLICT(project,env,agent_id) DO UPDATE SET last_seen=excluded.last_seen`,
-		project, env, agentID, now, source)
-	return err
+	return s.TouchAgentSrcIP(project, env, agentID, source, "", now)
 }
 
 // SetAgentSource 管理台手工修正采集来源（agent|hep）。
@@ -1242,7 +1250,7 @@ func (s *Store) SetAgentSource(project, env, agentID, source string) error {
 
 const agentSelectCols = `project,env,agent_id,COALESCE(host,''),last_seen,COALESCE(source,'agent'),
 	COALESCE(iface,''),COALESCE(bpf,''),COALESCE(status,''),COALESCE(status_detail,''),
-	COALESCE(local_ips,'[]'),COALESCE(detected_json,'[]'),COALESCE(started_at,0),COALESCE(version,''),COALESCE(capture_disabled,0)`
+	COALESCE(local_ips,'[]'),COALESCE(detected_json,'[]'),COALESCE(started_at,0),COALESCE(version,''),COALESCE(capture_disabled,0),COALESCE(capture_ip,'')`
 
 // ListAgents 返回全部租户的全部 agent，按 (project, env, agent_id) 排序。
 func (s *Store) ListAgents() ([]AgentRow, error) {
@@ -1263,7 +1271,7 @@ func scanAgentRow(scan func(dest ...any) error) (AgentRow, error) {
 	var a AgentRow
 	err := scan(&a.Project, &a.Env, &a.AgentID, &a.Host, &a.LastSeen, &a.Source,
 		&a.Iface, &a.BPF, &a.Status, &a.StatusDetail,
-		&a.LocalIPs, &a.DetectedJSON, &a.StartedAt, &a.Version, &a.CaptureDisabled)
+		&a.LocalIPs, &a.DetectedJSON, &a.StartedAt, &a.Version, &a.CaptureDisabled, &a.CaptureIP)
 	return a, err
 }
 

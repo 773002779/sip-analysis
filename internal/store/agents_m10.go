@@ -30,6 +30,7 @@ type AgentHeartbeatRow struct {
 	DetectedJSON string // JSON []
 	StartedAt    int64
 	Version      string
+	CaptureIP    string // 采集端 IP：gRPC 链路对端地址（部署 Agent 的主机/容器出口 IP）
 	LastSeen     int64
 }
 
@@ -43,8 +44,8 @@ func (s *Store) UpsertAgentHeartbeat(r AgentHeartbeatRow) error {
 	}
 	_, err := s.db.Exec(`INSERT INTO agents(
 			project,env,agent_id,host,last_seen,source,
-			iface,bpf,status,status_detail,local_ips,detected_json,started_at,version)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			iface,bpf,status,status_detail,local_ips,detected_json,started_at,version,capture_ip)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(project,env,agent_id) DO UPDATE SET
 			host=CASE WHEN excluded.host<>'' THEN excluded.host ELSE agents.host END,
 			last_seen=excluded.last_seen,
@@ -55,9 +56,10 @@ func (s *Store) UpsertAgentHeartbeat(r AgentHeartbeatRow) error {
 			local_ips=excluded.local_ips,
 			detected_json=excluded.detected_json,
 			started_at=CASE WHEN excluded.started_at>0 THEN excluded.started_at ELSE agents.started_at END,
-			version=CASE WHEN excluded.version<>'' THEN excluded.version ELSE agents.version END`,
+			version=CASE WHEN excluded.version<>'' THEN excluded.version ELSE agents.version END,
+			capture_ip=CASE WHEN excluded.capture_ip<>'' THEN excluded.capture_ip ELSE agents.capture_ip END`,
 		defaultTenant(r.Project), defaultTenant(r.Env), r.AgentID, r.Host, r.LastSeen, AgentSrcGRPC,
-		r.Iface, r.BPF, r.Status, r.StatusDetail, r.LocalIPs, r.DetectedJSON, r.StartedAt, r.Version)
+		r.Iface, r.BPF, r.Status, r.StatusDetail, r.LocalIPs, r.DetectedJSON, r.StartedAt, r.Version, r.CaptureIP)
 	return err
 }
 

@@ -33,8 +33,9 @@ const (
 )
 
 // IngestFunc 是 HEP 批次的出口：server 侧接 Runtime.Ingest 的适配闭包，
-// 与 agent gRPC 批次走完全相同的落库路径。
-type IngestFunc func(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error
+// 与 agent gRPC 批次走完全相同的落库路径。captureIP 是 UDP 链路的对端地址
+//（HEP 直报组件的采集端 IP，管理台采集点列表展示）。
+type IngestFunc func(agentID, project, env, captureIP string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error
 
 // tokenBucket 是按事件计数的简单令牌桶（M8 全局限流：报文/秒）。
 type tokenBucket struct {
@@ -67,10 +68,12 @@ func (b *tokenBucket) allow(now time.Time) bool {
 	return false
 }
 
-// pendingBuf 是一个租户的批缓冲。
+// pendingBuf 是一个租户的批缓冲。captureIP 是本批报文的 UDP 对端地址
+//（同租户报文来自同一 capture-id → 同一上报源；变化时以后到者为准）。
 type pendingBuf struct {
-	sip    []*ingestpb.SipRecord
-	deltas []*ingestpb.StreamDelta
+	sip       []*ingestpb.SipRecord
+	deltas    []*ingestpb.StreamDelta
+	captureIP string
 }
 
 // Server 是 HEP3 UDP 入口。Start 异步启动；ctx 取消后冲批退出。
@@ -121,24 +124,29 @@ func (s *Server) Start(ctx context.Context) error {
 // Wait 等待内部 goroutine 退出（cmd 收尾时在 ctx 取消后调用）。
 func (s *Server) Wait() { s.wg.Wait() }
 
-// readLoop 读 UDP 报文直至连接关闭。
+// readLoop 读 UDP 报文直至连接关闭。对端地址随报文传入 handle：
+// 它就是 HEP 直报组件的采集端 IP（部署组件的主机/容器出口 IP）。
 func (s *Server) readLoop(ctx context.Context) {
 	defer s.wg.Done()
 	buf := make([]byte, 65535)
 	for {
-		n, _, err := s.conn.ReadFromUDP(buf)
+		n, from, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return // 主动关闭：正常退出
 			}
 			continue // 瞬时读错误（如 Windows UDP 连接复位）：继续
 		}
-		s.handle(buf[:n])
+		captureIP := ""
+		if from != nil {
+			captureIP = from.IP.String()
+		}
+		s.handle(buf[:n], captureIP)
 	}
 }
 
 // handle 处理一个报文：限流 → 解析 → capture-id 映射 → 分类。
-func (s *Server) handle(dgram []byte) {
+func (s *Server) handle(dgram []byte, captureIP string) {
 	now := time.Now()
 	if !s.bucket.allow(now) {
 		metrics.IncHEPDgram("rate_limited")
@@ -157,16 +165,16 @@ func (s *Server) handle(dgram []byte) {
 	}
 	switch pkt.ProtoType {
 	case ProtoTypeSIP:
-		s.handleSIP(pkt, m, now)
+		s.handleSIP(pkt, m, captureIP, now)
 	case ProtoTypeRTCP:
-		s.handleRTCP(pkt, m, now)
+		s.handleRTCP(pkt, m, captureIP, now)
 	default:
 		metrics.IncHEPDgram("non_sip")
 	}
 }
 
 // handleSIP 把 HEP SIP 载荷转成 SipRecord 入对应租户的批缓冲。
-func (s *Server) handleSIP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
+func (s *Server) handleSIP(pkt *Packet, m config.HEPCaptureID, captureIP string, now time.Time) {
 	msg, err := sip.Parse(pkt.Payload)
 	if err != nil || msg.CallID == "" {
 		metrics.IncHEPDgram("non_sip") // 5060 上的非 SIP/无 Call-ID：不落库
@@ -197,6 +205,7 @@ func (s *Server) handleSIP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
 		s.pend[key] = b
 	}
 	b.sip = append(b.sip, rec)
+	b.captureIP = captureIP
 	flush := len(b.sip) >= sipBatchFlush
 	s.mu.Unlock()
 	metrics.IncHEPDgram("ok")
@@ -214,7 +223,7 @@ func (s *Server) handleSIP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
 //     "ssrc":N,"type":200,"report_blocks":[{"source_ssrc":N,"fraction_lost":N,
 //     "ia_jitter":N,"packets_lost":N,"highest_seq_no":N}]}——首选路径；
 //   - 标准 RTCP 复合包（SR/RR，Homer capture 生态）：二进制解析兜底。
-func (s *Server) handleRTCP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
+func (s *Server) handleRTCP(pkt *Packet, m config.HEPCaptureID, captureIP string, now time.Time) {
 	rep := parseRTCPPayload(pkt.Payload)
 	if rep == nil {
 		metrics.IncHEPDgram("rtcp_bad")
@@ -270,6 +279,7 @@ func (s *Server) handleRTCP(pkt *Packet, m config.HEPCaptureID, now time.Time) {
 		s.pend[key] = b
 	}
 	b.deltas = append(b.deltas, deltas...)
+	b.captureIP = captureIP
 	s.mu.Unlock()
 	metrics.IncHEPDgram("rtcp_ok")
 }
@@ -326,7 +336,7 @@ func (s *Server) flushKey(key string) {
 	if len(parts) != 3 {
 		return
 	}
-	if err := s.ingest(parts[0], parts[1], parts[2],
+	if err := s.ingest(parts[0], parts[1], parts[2], b.captureIP,
 		pbSIPToRows(sipRecs), pbDeltasToRows(deltas), time.Now()); err != nil {
 		// 未登记租户（M12）属于永久性错误：重试无意义，直接丢弃该批并限频提示。
 		if errors.Is(err, store.ErrTenantNotRegistered) {

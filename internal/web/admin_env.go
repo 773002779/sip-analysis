@@ -156,6 +156,7 @@ type AgentView struct {
 	AgentID            string                         `json:"agentId"`
 	Host               string                         `json:"host"`
 	Source             string                         `json:"source"` // agent | hep | webrtc
+	CaptureIP          string                         `json:"captureIp,omitempty"` // 采集端 IP：部署 Agent 的主机/容器出口 IP
 	Iface              string                         `json:"iface,omitempty"`
 	BPF                string                         `json:"bpf,omitempty"`
 	Status             string                         `json:"status,omitempty"` // capturing | error
@@ -218,6 +219,7 @@ func toAgentView(st *store.Store, a store.AgentRow, now int64, envBindings []sto
 		AgentID:            a.AgentID,
 		Host:               a.Host,
 		Source:             src,
+		CaptureIP:          a.CaptureIP,
 		Iface:              a.Iface,
 		BPF:                a.BPF,
 		Status:             a.Status,

@@ -3,16 +3,32 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/gopacket"
+	"google.golang.org/grpc/peer"
 
 	"siptrace/internal/config"
 	"siptrace/internal/ingestpb"
 	"siptrace/internal/store"
 )
+
+// peerIPFromContext 提取 gRPC 对端的 IP（上报链路源头，即部署 agent 的主机 IP）；
+// 取不到（本地直调等测试场景）返回空串。
+func peerIPFromContext(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.Addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(p.Addr.String())
+	if err != nil || host == "" {
+		return p.Addr.String()
+	}
+	return host
+}
 
 type grpcService struct {
 	ingestpb.UnimplementedIngestServer
@@ -63,6 +79,9 @@ func (g *grpcService) Heartbeat(ctx context.Context, req *ingestpb.HeartbeatReq)
 	if b, err := json.Marshal(req.GetLocalIps()); err == nil {
 		localIPsJSON = string(b)
 	}
+	// 采集端 IP（M12）：按 gRPC 链路的对端地址登记——sidecar agent 是其所在
+	// 组件容器 IP，主机网络 agent 是宿主 IP，即「部署 agent 的主机 IP」。
+	captureIP := peerIPFromContext(ctx)
 	detected := make([]store.AgentDetectedComponent, 0, len(req.GetDetectedComponents()))
 	for _, dc := range req.GetDetectedComponents() {
 		ports := make([]int, 0, len(dc.GetPorts()))
@@ -100,6 +119,7 @@ func (g *grpcService) Heartbeat(ctx context.Context, req *ingestpb.HeartbeatReq)
 		DetectedJSON: detectedJSON,
 		StartedAt:    req.GetStartedAtMs(),
 		Version:      req.GetVersion(),
+		CaptureIP:    captureIP,
 		LastSeen:     now,
 	}); err != nil {
 		return nil, err

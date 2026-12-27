@@ -15,7 +15,8 @@ import (
 )
 
 // WebRTCIngestFunc 是 WebRTC 遥测接收接口注入的落库回调（由 cmd 层绑定 rt.IngestWebRTC）。
-type WebRTCIngestFunc func(agentID, project, env string, sipRows []store.MsgRow, deltas []store.HopStreamRow, events []store.EventRow, now time.Time) error
+// captureIP 是 HTTP 链路的对端地址（上报终端的采集端 IP）。
+type WebRTCIngestFunc func(agentID, project, env, captureIP string, sipRows []store.MsgRow, deltas []store.HopStreamRow, events []store.EventRow, now time.Time) error
 
 // TenantCheckFunc 校验 (project, env) 是否已在服务端登记（M12 采集准入）；
 // 由 cmd 层绑定 store.ProjectEnvExists。
@@ -269,7 +270,7 @@ func handleWebRTCIngest(cfg config.WebRTCConfig, ingest WebRTCIngestFunc, limite
 			adminErr(w, http.StatusBadRequest, "载荷中无有效 SIP、stats 或 callId")
 			return
 		}
-		if err := ingest(clientID, project, env, sipRows, deltas, events, now); err != nil {
+		if err := ingest(clientID, project, env, clientIP(r), sipRows, deltas, events, now); err != nil {
 			log.Printf("WebRTC 遥测入库失败（%s/%s %s）: %v", project, env, clientID, err)
 			adminErr(w, http.StatusInternalServerError, "遥测入库失败")
 			return

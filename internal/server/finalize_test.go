@@ -842,7 +842,7 @@ func TestAppendRelayViewsReturnsViews(t *testing.T) {
 	rt.InventoryProvider().Invalidate("default", "default")
 	deltas := []store.HopStreamRow{{SrcIP: "10.9.0.30", SrcPort: 30088, DstIP: "10.9.0.9",
 		DstPort: 30002, SSRC: 7, Packets: 100, FirstTs: 150, LastTs: 200}}
-	if err := rt.IngestHEP("relay", "default", "default", nil, deltas, now); err != nil {
+	if err := rt.IngestHEP("relay", "default", "default", "", nil, deltas, now); err != nil {
 		t.Fatal(err)
 	}
 	out, err := rt.appendRelayViews("c1", "default", "default", views)
@@ -911,7 +911,7 @@ func TestAppendRelayViewsFiltersUnrelatedAndStaleStreams(t *testing.T) {
 		{SrcIP: "172.21.0.3", SrcPort: 5645, DstIP: "172.20.0.30", DstPort: 30037,
 			SSRC: 3, Packets: 9999, FirstTs: tStart - 48*3600*1000, LastTs: tStart - 47*3600*1000},
 	}
-	if err := rt.IngestHEP("rtpengine", "default", "default", nil, deltas, now); err != nil {
+	if err := rt.IngestHEP("rtpengine", "default", "default", "", nil, deltas, now); err != nil {
 		t.Fatal(err)
 	}
 	out, err := rt.appendRelayViews("b-leg", "default", "default", views)

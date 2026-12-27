@@ -95,15 +95,16 @@ func (r *Runtime) Ingest(agentID, project, env string, sip []store.MsgRow, delta
 	if err := config.ValidateTenantName("env", env); err != nil {
 		return err
 	}
-	return r.ingestWithSource(agentID, project, env, store.AgentSrcGRPC, sip, deltas, now)
+	return r.ingestWithSource(agentID, project, env, store.AgentSrcGRPC, "", sip, deltas, now)
 }
 
 // ingestWithSource 是 Ingest 的实现核心：source 决定 agent 登记来源
-// （agent gRPC / hep / webrtc）与候选组件的来源标注。
+// （agent gRPC / hep / webrtc）与候选组件的来源标注；captureIP 是上报链路的
+// 对端地址（采集端 IP，随 agent 登记落库，管理台采集点列表展示）。
 // M11 单 Agent 多组件分流：若单条 SipRecord/HopStreamRow 携带合法的 Component(Hop)，
 // 则按该组件名作为 hop 分别落库并自动登记 agent_components 绑定；为空时回落 agentID，
 // 与旧版单组件 Agent / HEP 100% 兼容。
-func (r *Runtime) ingestWithSource(agentID, project, env, source string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
+func (r *Runtime) ingestWithSource(agentID, project, env, source, captureIP string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
 	// 采集准入（M12）：必须先在服务端登记项目与环境（管理台创建），未登记的
 	// (project, env) 直接拒绝上报——杜绝无主租户随上报自动生成。
 	if ok, err := r.st.ProjectEnvExists(project, env); err != nil {
@@ -176,7 +177,7 @@ func (r *Runtime) ingestWithSource(agentID, project, env, source string, sip []s
 		}
 	}
 	// agent 上报即视为存活：即便本批没有可落库的信令（纯跳流/全被丢弃）也刷新。
-	if err := r.st.TouchAgentSrc(project, env, agentID, source, now.UnixMilli()); err != nil {
+	if err := r.st.TouchAgentSrcIP(project, env, agentID, source, captureIP, now.UnixMilli()); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -257,24 +258,26 @@ func (r *Runtime) HEPIngestFunc() hepIngestFunc {
 
 // hepIngestFunc 是 hep 包侧的类型别名（避免导入循环：hep → server 反向引用
 // 通过 cmd 层装配完成，server 侧只暴露函数签名）。
-type hepIngestFunc = func(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error
+type hepIngestFunc = func(agentID, project, env, captureIP string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error
 
 // IngestHEP 是 HEP 批次的落库入口：与 Ingest 相同，但 deltas 标记为 hep 来源、
 // agent 登记来源也标记为 hep（采集点列表区分 sidecar agent 与 HEP 直报，M9）。
-func (r *Runtime) IngestHEP(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
+// captureIP 是 UDP 链路的对端地址（HEP 直报组件的采集端 IP）。
+func (r *Runtime) IngestHEP(agentID, project, env, captureIP string, sip []store.MsgRow, deltas []store.HopStreamRow, now time.Time) error {
 	for i := range deltas {
 		deltas[i].Src = store.StreamSrcHEP
 	}
-	return r.ingestWithSource(agentID, project, env, store.AgentSrcHEP, sip, deltas, now)
+	return r.ingestWithSource(agentID, project, env, store.AgentSrcHEP, captureIP, sip, deltas, now)
 }
 
 // IngestWebRTC 是浏览器 WebRTC 软电话遥测上报的落库入口（M11）：
 // 写入 SIP 信令、RTP 媒体质量统计（src=webrtc）、可选设备/网络遥测事件，并刷新脏表参与收尾诊断。
-func (r *Runtime) IngestWebRTC(agentID, project, env string, sip []store.MsgRow, deltas []store.HopStreamRow, events []store.EventRow, now time.Time) error {
+// captureIP 是 HTTP 链路的对端地址（上报终端的采集端 IP）。
+func (r *Runtime) IngestWebRTC(agentID, project, env, captureIP string, sip []store.MsgRow, deltas []store.HopStreamRow, events []store.EventRow, now time.Time) error {
 	for i := range deltas {
 		deltas[i].Src = store.StreamSrcWebRTC
 	}
-	if err := r.ingestWithSource(agentID, project, env, store.AgentSrcWebRTC, sip, deltas, now); err != nil {
+	if err := r.ingestWithSource(agentID, project, env, store.AgentSrcWebRTC, captureIP, sip, deltas, now); err != nil {
 		return err
 	}
 	if len(events) > 0 {

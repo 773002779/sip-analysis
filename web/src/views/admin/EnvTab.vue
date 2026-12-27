@@ -51,10 +51,10 @@ const bindingErr = ref('')
 
 const ROLE_LABEL_MAP = Object.fromEntries(ROLE_OPTIONS.map((o) => [o.value, o.label]))
 
-// 采集端 IP：优先心跳上报的 local_ips，其次 host
+// 采集端 IP：部署 agent 的主机/容器出口 IP（服务端按上报链路对端地址登记）。
+// WebRTC 遥测即上报终端的 IP；无登记值时回落主机名。
 function captureIPs(a) {
-  if (Array.isArray(a.localIps) && a.localIps.length) return a.localIps
-  return a.host ? [a.host] : []
+  return a.captureIp ? [a.captureIp] : (a.host ? [a.host] : [])
 }
 
 function sourceBadge(src) {

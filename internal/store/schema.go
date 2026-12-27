@@ -215,11 +215,14 @@ CREATE TABLE IF NOT EXISTS envs (
 
 // migrateM12 是 M12 加列与清理（幂等）：
 //   - agents.capture_disabled：控制台停止某 Agent 采集的标记（心跳下发，Agent 丢包）；
+//   - agents.capture_ip：采集端 IP——部署 Agent 的主机/容器出口 IP（gRPC/HEP/
+//     WebRTC 按上报链路的对端地址登记），管理台采集点列表直接展示；
 //   - ai_jobs.raw_output：AI 原始输出（含截断续写各轮）的持久化，详情页「查看
 //     原始输出」直接读库展示；同时落 <data>/ai_output 文件供线下排查；
 //   - DROP 旧库遗留的 component_candidates：候选组件功能 M12 整体移除。
 var migrateM12 = []string{
 	`ALTER TABLE agents ADD COLUMN capture_disabled INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE agents ADD COLUMN capture_ip TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE ai_jobs ADD COLUMN raw_output TEXT NOT NULL DEFAULT ''`,
 	`DROP TABLE IF EXISTS component_candidates`,
 }
