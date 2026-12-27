@@ -28,23 +28,27 @@ M12 围绕「数据必有主、AI 必可用、界面必直观」完成 5 项优�
 - 语法与解析已验证（cmd.exe 交互流程实测正常）；探针脚本新增
   `-Project/-Env` 参数与启动状态上报段。
 
-## 2. AI 输出截断自动多轮续写 + Skill 精简输出 + 原始输出追溯
+## 2. AI 输出截断自动重试 + Skill 精简输出 + 原始输出追溯
 
-- **客户端识别 + 自动续写**（`internal/ai`）：OpenAI `finish_reason=length` /
-  Anthropic `stop_reason=max_tokens` 不再直接报错——`TruncatedError` 携带
-  已生成的部分输出；`CompleteWithContinuation` 把半截内容作为 assistant 轮
-  发回（OpenAI 多轮消息 / Anthropic assistant 预填充）要求「从中断处继续」，
-  最多 `MaxContinuationRounds=3` 轮，成功后拼接为完整 JSON 再解析。
-  全部轮次的 Token 如实合计记账（`ai_token_usage` 与 Prometheus 不漏计）。
-  超过轮数仍截断才报错（报错文案不再引导调 max_tokens，而是提示查看原始输出）。
+- **客户端识别 + 截断翻倍重试**（`internal/ai`，M12.3 修订）：OpenAI
+  `finish_reason=length` / Anthropic `stop_reason=max_tokens` 不再直接报错
+  ——把 `max_tokens` 翻倍后**整单重发**（最多 `MaxContinuationRounds=2` 次，
+  如 2048→4096→8192），模型重新输出完整 JSON，成功即返回。
+  M12 初版采用「assistant 消息续写」（Anthropic 预填充），但 scnet 等
+  转 DeepSeek 后端的兼容网关不支持 prefill 直接 400（实测
+  `Model 'deepseek-v4.1-flash-261214' has no declared support for assistant
+  prefill`），且续写每轮同样要重发全上下文——翻倍重试在成本相当的前提下
+  对任何网关都兼容，也没有拼接缝，故整体替换。全部次数的 Token 如实合计
+  记账（`ai_token_usage` 与 Prometheus 不漏计）；超过次数仍截断才报错
+  （报错文案提示查看原始输出）。
 - **Skill 精简输出（治本）**：输出格式 system prompt 与内置诊断手册加入
   硬约束——`root_cause ≤40 汉字`、`chain/evidence/next_steps 各 ≤4 条且每条
   ≤30 汉字`，从源头压缩输出体积（中文根因 JSON 实测 800–1600 token），
   2048 默认 max_tokens 稳定承载，不再依赖事后续写兜底；
 - **原始输出落文件 + 页面展示**：
-  - `ai_jobs` 新增 `raw_output` 列：每次诊断的全部轮次（system/user 摘要、
-    每轮输出、截断标记、模型名、最终错误）由 `ai.FormatRawRounds` 格式化后
-    持久化；
+  - `ai_jobs` 新增 `raw_output` 列：每次诊断的全部请求次数（system/user 摘要、
+    每次输出、截断翻倍重试标记、模型名、最终错误）由 `ai.FormatRawRounds`
+    格式化后持久化；
   - 同时写 `<db 同目录>/ai_output/<project>_<env>_<callID>.log`（尽力而为），
     供线下直接查看与脚本分析；
   - `GET /api/calls/{id}` 的 `ai` 对象新增 `rawOutput`，详情页根因面板
@@ -128,7 +132,7 @@ M12 围绕「数据必有主、AI 必可用、界面必直观」完成 5 项优�
 - web：未登记租户 WebRTC 403 → 登记 → 202 落库、Token 绑定租户时忽略载荷
   租户（防伪造）、停止/恢复采集 API 与 AgentView 透出 `captureDisabled`、
   AI 内联 Key 保存（apiKey 随 settings/ai 提交）；
-- ai：截断续写拼接完整 JSON（两轮 usage 合计）、持续截断超轮数报
+- ai：截断翻倍重试输出完整 JSON（全部次数 usage 合计）、持续截断超次数报
   TruncatedError 且 usage 为全部轮次合计；
 - 前端 node 测试 44 项全绿；cmd/standalone/agent 全量 go test 全绿。
 - 实验室 smoke：服务端 → 未登记上报 403 → 管理台建项目/环境 → 202 落库 →
