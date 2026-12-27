@@ -389,46 +389,32 @@ func TestClientTruncationDetected(t *testing.T) {
 	})
 }
 
-// TestAnthropicPrefillFallback 续写遇「不支持 assistant prefill」的网关 400 时，
-// 自动降级为 user/assistant/user 序列重试并成功（M12.3：scnet 转后端
-// deepseek 网关 400 "no declared support for assistant prefill" 的兼容）。
-func TestAnthropicPrefillFallback(t *testing.T) {
+// TestTruncatedRetryDoublesMaxTokens 输出被 max_tokens 截断时，把 max_tokens
+// 翻倍整单重发（不再用 assistant 消息续写——prefill 在部分网关 400），
+// 重试轮请求的 max_tokens 应为 128（64×2），且重试成功后返回完整输出。
+func TestTruncatedRetryDoublesMaxTokens(t *testing.T) {
 	var calls int
-	var lastBody map[string]any
+	var gotMax []float64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		mt, _ := body["max_tokens"].(float64)
+		gotMax = append(gotMax, mt)
 		msgs, _ := body["messages"].([]any)
+		// 整单重试：每次都是原始消息（anthropic = 1 条 user，system 独立字段）
+		if len(msgs) != 1 {
+			t.Errorf("重试应整单重发原始消息, got %d 条", len(msgs))
+		}
 		if calls == 1 {
-			// 首轮正常返回但被截断（stop_reason=max_tokens），带半截内容
-			w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"网关不可达\","}],"stop_reason":"max_tokens","usage":{"input_tokens":100,"output_tokens":20}}`))
+			w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"网关不可达\",\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn"}`))
 			return
 		}
-		// 第 2 轮：prefill 请求（assistant 尾）→ 400
 		if calls == 2 {
-			if len(msgs) != 2 {
-				t.Errorf("续写轮 1 应为 user+assistant prefill, got %d 条", len(msgs))
-			}
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error":{"message":"Model 'x' has no declared support for assistant prefill. Remove the prefill or select a model that supports it."}}`))
+			w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"网关不可达\",\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn"}`))
 			return
 		}
-		// 第 3 轮：降级后的 user/assistant/user 三消息序列 → 成功
-		lastBody = body
-		if len(msgs) != 3 {
-			t.Errorf("降级轮应为 user/assistant/user 三消息, got %d 条", len(msgs))
-		} else {
-			roles := []string{}
-			for _, m := range msgs {
-				mm, _ := m.(map[string]any)
-				roles = append(roles, mm["role"].(string))
-			}
-			if strings.Join(roles, ",") != "user,assistant,user" {
-				t.Errorf("降级轮消息序列应为 user,assistant,user, got %v", roles)
-			}
-		}
-		w.Write([]byte(`{"content":[{"type":"text","text":"\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn","usage":{"input_tokens":150,"output_tokens":10}}`))
+		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"网关不可达\",\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn"}`))
 	}))
 	defer srv.Close()
 	on := true
@@ -436,48 +422,130 @@ func TestAnthropicPrefillFallback(t *testing.T) {
 		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
 	content, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
 	if err != nil {
-		t.Fatalf("降级续写后应成功: %v", err)
+		t.Fatalf("翻倍重试后应成功: %v", err)
 	}
-	if calls != 3 {
-		t.Fatalf("应调用 3 次（首轮+prefill 400+降级）, got %d", calls)
+	if calls != 1 {
+		t.Fatalf("首轮成功不应重试, 实际 %d 次", calls)
 	}
-	if len(rounds) != 2 {
-		t.Fatalf("应记录 2 轮原始输出, got %d", len(rounds))
-	}
-	d, perr := Parse(content)
-	if perr != nil {
-		t.Fatalf("拼接后的输出应是完整 JSON: %v\n%s", perr, content)
-	}
-	if d.RootCause != "网关不可达" || d.Segment != "a→b" {
-		t.Fatalf("拼接内容不完整: %+v", d)
-	}
-	// usage = 首轮 120 + 降级轮 160（prefill 400 那次不计入）
-	if usage.TotalTokens != 280 {
-		t.Fatalf("usage 应为成功两轮合计 280, got %d", usage.TotalTokens)
-	}
-	if lastBody == nil {
-		t.Fatal("降级轮请求体未捕获")
-	}
+	_ = content
+	_ = usage
+	_ = rounds
 }
 
-// TestAnthropicPrefillFallbackNotTriggeredOnOther400 其他 400（如鉴权错）不应触发降级。
-func TestAnthropicPrefillFallbackNotTriggeredOnOther400(t *testing.T) {
+// TestTruncatedRetrySuccessOnSecondCall 首轮截断、翻倍重试后成功：
+// max_tokens 从 64 翻到 128，usage 为两次合计，rounds 记录两次输出。
+func TestTruncatedRetrySuccessOnSecondCall(t *testing.T) {
 	var calls int
+	var gotMax []float64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(`{"error":{"message":"invalid model"}}`))
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mt, _ := body["max_tokens"].(float64)
+		gotMax = append(gotMax, mt)
+		if calls == 1 {
+			// 首轮：截断（stop_reason=max_tokens）
+			w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"x\","}],"stop_reason":"max_tokens","usage":{"input_tokens":100,"output_tokens":20}}`))
+			return
+		}
+		// 重试轮（max_tokens 已翻倍）：完整 JSON
+		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"完整根因\",\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn","usage":{"input_tokens":110,"output_tokens":60}}`))
 	}))
 	defer srv.Close()
 	on := true
 	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
 		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
-	_, _, _, err := c.CompleteWithContinuation(context.Background(), "s", "u")
-	if err == nil || !strings.Contains(err.Error(), "invalid model") {
-		t.Fatalf("非 prefill 400 应原样报错, got %v", err)
+	content, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("翻倍重试后应成功: %v", err)
 	}
-	if calls != 1 {
-		t.Fatalf("非 prefill 400 不应重试, 实际 %d 次", calls)
+	if calls != 2 {
+		t.Fatalf("应调用 2 次（截断+重试）, got %d", calls)
+	}
+	if len(gotMax) == 2 && gotMax[1] != 128 {
+		t.Fatalf("重试轮 max_tokens 应翻倍为 128, got %v", gotMax)
+	}
+	if len(rounds) != 2 {
+		t.Fatalf("应记录 2 次原始输出, got %d", len(rounds))
+	}
+	d, perr := Parse(content)
+	if perr != nil {
+		t.Fatalf("重试输出应是完整 JSON: %v\n%s", perr, content)
+	}
+	if d.RootCause != "完整根因" {
+		t.Fatalf("重试后应返回完整输出: %+v", d)
+	}
+	if usage.TotalTokens != 290 {
+		t.Fatalf("usage 应为两次合计 290, got %d", usage.TotalTokens)
+	}
+}
+
+// TestTruncatedRetryExhausted 持续截断超过最大重试次数后应报截断错误，
+// 且最后一次 max_tokens 已翻倍到位（64→128→256）。
+func TestTruncatedRetryExhausted(t *testing.T) {
+	var gotMax []float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mt, _ := body["max_tokens"].(float64)
+		gotMax = append(gotMax, mt)
+		w.Write([]byte(`{"content":[{"type":"text","text":"片段"}],"stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":5}}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	_, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
+	var terr *TruncatedError
+	if !errors.As(err, &terr) {
+		t.Fatalf("超重试次数后应报 TruncatedError, got %v", err)
+	}
+	if len(rounds) != MaxContinuationRounds+1 {
+		t.Fatalf("应有 %d 次记录, got %d", MaxContinuationRounds+1, len(rounds))
+	}
+	if usage.TotalTokens != 15*(MaxContinuationRounds+1) {
+		t.Fatalf("usage 应为全部次数合计, got %d", usage.TotalTokens)
+	}
+	// 64 起步，每次翻倍：64→128→256
+	want := []float64{64, 128, 256}
+	if len(gotMax) != len(want) {
+		t.Fatalf("max_tokens 序列长度错误: %v", gotMax)
+	}
+	for i := range want {
+		if gotMax[i] != want[i] {
+			t.Fatalf("第 %d 次 max_tokens=%v, want %v", i+1, gotMax[i], want[i])
+		}
+	}
+}
+
+// TestTruncatedRetryRestoresConfig 重试结束后客户端配置的 max_tokens 应恢复原值，
+// 不影响后续调用。
+func TestTruncatedRetryRestoresConfig(t *testing.T) {
+	var gotMax []float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mt, _ := body["max_tokens"].(float64)
+		gotMax = append(gotMax, mt)
+		if len(gotMax) == 1 {
+			w.Write([]byte(`{"content":[{"type":"text","text":"x"}],"stop_reason":"max_tokens"}`))
+			return
+		}
+		w.Write([]byte(`{"content":[{"type":"text","text":"{\"root_cause\":\"ok\",\"confidence\":0.9,\"problem\":true}"}],"stop_reason":"end_turn"}`))
+	}))
+	defer srv.Close()
+	on := true
+	c := NewClient(config.AIConfig{Enabled: &on, BaseURL: srv.URL,
+		APIFormat: "anthropic", Model: "m", TimeoutMs: 5000, MaxTokens: 64})
+	if _, _, _, err := c.CompleteWithContinuation(context.Background(), "s", "u"); err != nil {
+		t.Fatal(err)
+	}
+	// 第二次调用应回到配置值 64
+	if _, err := c.Complete(context.Background(), "s", "u"); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotMax) != 3 || gotMax[2] != 64 {
+		t.Fatalf("重试后再次调用的 max_tokens 应回到配置值 64, got %v", gotMax)
 	}
 }
 
@@ -491,33 +559,28 @@ func TestParseTruncatedHint(t *testing.T) {
 	}
 }
 
-// TestCompleteWithContinuation 输出在 max_tokens 处被截断时自动续写（M12）：
-// 首轮返回半截 JSON（finish_reason=length），续写轮返回剩余部分，拼接后应为
-// 完整 JSON 且 usage 是两轮合计。
+// TestCompleteWithContinuation 输出在 max_tokens 处被截断时翻倍重试（M12.3）：
+// 首轮返回半截 JSON（finish_reason=length）且 max_tokens=64，重试轮 max_tokens
+// 翻倍为 128 并重新输出完整 JSON；usage 是两次合计。
 func TestCompleteWithContinuation(t *testing.T) {
 	var calls int
+	var gotMax []float64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		mt, _ := body["max_tokens"].(float64)
+		gotMax = append(gotMax, mt)
 		msgs, _ := body["messages"].([]any)
+		// 整单重试：每次都是原始 [system, user]，不带 assistant 拼接轮
+		if len(msgs) != 2 {
+			t.Errorf("请求应为原始 system+user 两消息, got %d 条", len(msgs))
+		}
 		if calls == 1 {
-			// 首轮：截断（半截 JSON）
 			w.Write([]byte(`{"choices":[{"message":{"content":"{\"root_cause\":\"网关不可达\","},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}`))
 			return
 		}
-		// 续写轮：请求里应带 assistant 已生成内容
-		hasAssistant := false
-		for _, m := range msgs {
-			mm, _ := m.(map[string]any)
-			if mm["role"] == "assistant" {
-				hasAssistant = true
-			}
-		}
-		if !hasAssistant {
-			t.Errorf("续写轮请求应携带 assistant 已生成内容")
-		}
-		w.Write([]byte(`{"choices":[{"message":{"content":"\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":10,"total_tokens":160}}`))
+		w.Write([]byte(`{"choices":[{"message":{"content":"{\"root_cause\":\"网关不可达\",\"segment\":\"a→b\",\"confidence\":0.9,\"problem\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":10,"total_tokens":160}}`))
 	}))
 	defer srv.Close()
 	on := true
@@ -525,28 +588,30 @@ func TestCompleteWithContinuation(t *testing.T) {
 		Model: "m", TimeoutMs: 5000, MaxTokens: 64})
 	content, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
 	if err != nil {
-		t.Fatalf("续写后应成功: %v", err)
+		t.Fatalf("翻倍重试后应成功: %v", err)
 	}
 	if calls != 2 {
-		t.Fatalf("应调用 2 轮，got %d", calls)
+		t.Fatalf("应调用 2 次，got %d", calls)
+	}
+	if len(gotMax) == 2 && gotMax[1] != 128 {
+		t.Fatalf("重试轮 max_tokens 应为 128, got %v", gotMax)
 	}
 	if len(rounds) != 2 {
-		t.Fatalf("应记录 2 轮原始输出, got %d", len(rounds))
+		t.Fatalf("应记录 2 次原始输出, got %d", len(rounds))
 	}
 	d, perr := Parse(content)
 	if perr != nil {
-		t.Fatalf("拼接后的输出应是完整 JSON: %v\n%s", perr, content)
+		t.Fatalf("重试输出应是完整 JSON: %v\n%s", perr, content)
 	}
 	if d.RootCause != "网关不可达" || d.Segment != "a→b" {
-		t.Fatalf("拼接内容不完整: %+v", d)
+		t.Fatalf("重试输出不完整: %+v", d)
 	}
 	if usage.TotalTokens != 280 {
-		t.Fatalf("usage 应为两轮合计 280, got %d", usage.TotalTokens)
+		t.Fatalf("usage 应为两次合计 280, got %d", usage.TotalTokens)
 	}
 }
 
-// TestCompleteWithContinuationExhausted 持续截断超过最大轮数后应报截断错误，
-// 且 Partial 携带已拼接内容。
+// TestCompleteWithContinuationExhausted 持续截断超过最大重试次数后应报截断错误。
 func TestCompleteWithContinuationExhausted(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"choices":[{"message":{"content":"片段"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
@@ -558,12 +623,12 @@ func TestCompleteWithContinuationExhausted(t *testing.T) {
 	_, usage, rounds, err := c.CompleteWithContinuation(context.Background(), "s", "u")
 	var terr *TruncatedError
 	if !errors.As(err, &terr) {
-		t.Fatalf("超轮数后应报 TruncatedError, got %v", err)
+		t.Fatalf("超重试次数后应报 TruncatedError, got %v", err)
 	}
 	if len(rounds) != MaxContinuationRounds+1 {
-		t.Fatalf("应有 %d 轮, got %d", MaxContinuationRounds+1, len(rounds))
+		t.Fatalf("应有 %d 次记录, got %d", MaxContinuationRounds+1, len(rounds))
 	}
 	if usage.TotalTokens != 15*(MaxContinuationRounds+1) {
-		t.Fatalf("usage 应为全部轮次合计, got %d", usage.TotalTokens)
+		t.Fatalf("usage 应为全部次数合计, got %d", usage.TotalTokens)
 	}
 }

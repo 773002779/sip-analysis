@@ -139,121 +139,68 @@ func (c *Client) Complete(ctx context.Context, system, user string) (CompleteRes
 	return c.completeOpenAI(ctx, system, user)
 }
 
-// MaxContinuationRounds 是输出被 max_tokens 截断时的最大续写轮数（M12）：
-// 每轮把已生成内容作为 assistant 消息发回要求「从截断处继续」，全部轮次的
-// Token 都会记账；超过轮数仍截断才报错。
-const MaxContinuationRounds = 3
+// MaxContinuationRounds 是输出被 max_tokens 截断时的最大重试次数（M12.3）：
+// 每次截断把 max_tokens 翻倍整单重发（2048→4096→8192），而不是把已生成内容
+// 作为 assistant 消息续写。原因：
+//   1. 兼容性——续写依赖「assistant 预填充」（Anthropic 官方用法），很多
+//      「Anthropic 兼容」网关（如转 DeepSeek 后端）不支持，直接 400；
+//   2. 成本相当——续写每轮也要重发 system+user+已生成内容，与整单重试的
+//      prompt 侧开销基本一致；
+//   3. 输出质量——整单重试让模型重新输出完整 JSON，不存在拼接缝。
+// 对推理型后端（思考 token 计入 max_tokens 预算），翻倍本身即是治本。
+const MaxContinuationRounds = 2
 
-// CompleteWithContinuation 带自动续写的补全：输出在 max_tokens 处被截断时，
-// 把已生成的部分作为 assistant 轮发回并要求继续，最多 MaxContinuationRounds
-// 轮，成功后拼接为完整输出。rounds 收集每轮（含续写）的原始输出与截断标记，
-// 供调用方落文件追溯；usage 是全部轮次的合计。拼不出完整输出时返回最后一个
-// TruncatedError（Partial 为已拼接的全部内容）。
-func (c *Client) CompleteWithContinuation(ctx context.Context, system, user string) (content string, usage Usage, rounds []string, err error) {
-	var sb strings.Builder
-	prompt := user
+// maxTokensStep 是截断重试时 max_tokens 的放大基数（首次翻倍的最小值），
+// 配置值低于它时按它起步（1024 配置截断 → 直接提到 2048 再翻倍）。
+const maxTokensStep = 1024
+
+// CompleteWithContinuation 带「截断翻倍重试」的补全（方法名保留 M12 语义）：
+// 输出在 max_tokens 处被截断时，把 max_tokens 翻倍后整单重发，最多
+// MaxContinuationRounds 次，成功后返回完整输出。rounds 收集每次（含重试）
+// 的原始输出与截断标记，供调用方落文件追溯；usage 是全部次数的合计。
+// 全部重试仍截断时返回最后一个 TruncatedError（Partial 为最后一次的部分输出）。
+func (c *Client) CompleteWithContinuation(ctx context.Context, system, user string) (string, Usage, []string, error) {
+	orig := c.cfg.MaxTokens
+	defer func() { c.cfg.MaxTokens = orig }() // 重试只影响本次调用
+	var (
+		usage  Usage
+		rounds []string
+	)
 	for round := 0; ; round++ {
 		var (
-			res CompleteResult
+			res  CompleteResult
 			rerr error
 		)
 		if NormalizeFormat(c.cfg.APIFormat) == FormatAnthropic {
-			res, rerr = c.completeAnthropicContinuation(ctx, system, prompt, sb.String())
+			res, rerr = c.completeAnthropic(ctx, system, user)
 		} else {
-			res, rerr = c.completeOpenAIContinuation(ctx, system, prompt, sb.String())
+			res, rerr = c.completeOpenAI(ctx, system, user)
 		}
 		usage.PromptTokens += res.Usage.PromptTokens
 		usage.CompletionTokens += res.Usage.CompletionTokens
 		usage.TotalTokens += res.Usage.TotalTokens
 		var terr *TruncatedError
 		if rerr == nil {
-			sb.WriteString(res.Content)
 			rounds = append(rounds, res.Content)
-			return sb.String(), usage, rounds, nil
+			return res.Content, usage, rounds, nil
 		}
 		if !errors.As(rerr, &terr) {
-			return sb.String(), usage, rounds, rerr
+			return "", usage, rounds, rerr
 		}
-		// 截断：记下本轮部分输出，带已有内容续写。
-		sb.WriteString(terr.Partial)
 		rounds = append(rounds, terr.Partial)
 		if round+1 > MaxContinuationRounds {
-			return sb.String(), usage, rounds, &TruncatedError{Partial: sb.String()}
+			return "", usage, rounds, terr
 		}
-		prompt = "" // 续写轮以 sb（已生成内容）为上下文，不再重复原始问题
+		// 截断：max_tokens 翻倍后整单重发（配置为 0/未设时按 maxTokensStep 起步）。
+		base := orig
+		if base <= 0 {
+			base = maxTokensStep
+		}
+		c.cfg.MaxTokens = base * (1 << (round + 1))
 	}
 }
 
-// completeOpenAIContinuation 是 completeOpenAI 的续写形态：assistant 已生成
-// 内容非空时，消息序列变为 [system, user(原始问题), assistant(已生成), user(继续指令)]，
-// 让模型从截断处接着写。
-func (c *Client) completeOpenAIContinuation(ctx context.Context, system, user, partial string) (CompleteResult, error) {
-	msgs := []chatMessage{{Role: "system", Content: system}}
-	if partial == "" {
-		msgs = append(msgs, chatMessage{Role: "user", Content: user})
-	} else {
-		msgs = append(msgs,
-			chatMessage{Role: "user", Content: user},
-			chatMessage{Role: "assistant", Content: partial},
-			chatMessage{Role: "user", Content: "你的上一条输出在长度上限处被截断了。不要重复任何已输出的内容，从中断的那个字符开始原样继续输出剩余部分，直到 JSON 对象完整结束。"})
-	}
-	return c.postOpenAI(ctx, msgs)
-}
-
-// completeAnthropicContinuation 是 completeAnthropic 的续写形态：Anthropic 官方
-// 支持「预填充」——把已生成内容作为最后一条 assistant 消息，模型从它继续。
-// 部分「Anthropic 兼容」网关（如转 DeepSeek 后端）不支持 prefill，会返回 400
-// （错误文案含 "prefill"）——此时自动降级为无 prefill 的 user/assistant/user
-// 序列（assistant 只是上下文，不再要求模型从中断字符续写，改由 user 指令说明）。
-func (c *Client) completeAnthropicContinuation(ctx context.Context, system, user, partial string) (CompleteResult, error) {
-	res, err := c.postAnthropicPrefill(ctx, system, user, partial)
-	if err == nil || !isPrefillUnsupported(err) || partial == "" {
-		return res, err
-	}
-	// 降级重试：prefill 不被支持时改走 user/assistant/user 三消息序列
-	// （每次会话只降级一次，避免反复 400 浪费轮次）。
-	return c.postAnthropicNoPrefill(ctx, system, user, partial)
-}
-
-// isPrefillUnsupported 识别端点「不支持 assistant prefill」类 400 错误。
-func isPrefillUnsupported(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "prefill") || strings.Contains(msg, "预填充")
-}
-
-// postAnthropicPrefill 是 prefill 形态的请求体构造与发送（首轮 partial 为空 = 无 assistant 尾）。
-func (c *Client) postAnthropicPrefill(ctx context.Context, system, user, partial string) (CompleteResult, error) {
-	reqBody := anthropRequest{
-		Model:    c.cfg.Model,
-		System:   system,
-		Messages: []anthropMsg{{Role: "user", Content: user}},
-	}
-	if partial != "" {
-		reqBody.Messages = append(reqBody.Messages, anthropMsg{Role: "assistant", Content: partial})
-	}
-	return c.postAnthropic(ctx, reqBody)
-}
-
-// postAnthropicNoPrefill 是无 prefill 的续写形态：assistant 已生成内容作为普通
-// 上下文轮，user 指令要求从截断处继续（OpenAI 风格，兼容不支持预填充的网关）。
-func (c *Client) postAnthropicNoPrefill(ctx context.Context, system, user, partial string) (CompleteResult, error) {
-	reqBody := anthropRequest{
-		Model:    c.cfg.Model,
-		System:   system,
-		Messages: []anthropMsg{{Role: "user", Content: user}},
-	}
-	if partial != "" {
-		reqBody.Messages = append(reqBody.Messages,
-			anthropMsg{Role: "assistant", Content: partial},
-			anthropMsg{Role: "user", Content: "你的上一条输出在长度上限处被截断了。不要重复任何已输出的内容，从中断的那个字符开始原样继续输出剩余部分，直到 JSON 对象完整结束。"})
-	}
-	return c.postAnthropic(ctx, reqBody)
-}
-
-// postAnthropic 构造并发送 /messages 请求（单次、prefill 与降级续写共用传输段）。
+// postAnthropic 构造并发送 /messages 请求（首轮与截断翻倍重试共用传输段）。
 func (c *Client) postAnthropic(ctx context.Context, reqBody anthropRequest) (CompleteResult, error) {
 	if c.cfg.MaxTokens > 0 {
 		reqBody.MaxTokens = c.cfg.MaxTokens
@@ -782,8 +729,8 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-// FormatRawRounds 把一次诊断的全部输出轮次格式化为可追溯的纯文本文档（M12）：
-// 截断续写的每一轮带分隔标记，便于排查「输出到底在哪断的」。rounds 为空
+// FormatRawRounds 把一次诊断的全部请求次数格式化为可追溯的纯文本文档（M12）：
+// 截断翻倍重试的每一次带分隔标记，便于排查「输出到底在哪断的」。rounds 为空
 // （调用前就失败，如连接错误）时也返回一份带错误说明的文档。
 func FormatRawRounds(system, user string, rounds []string, model string, finalErr error) string {
 	var sb strings.Builder
@@ -798,10 +745,10 @@ func FormatRawRounds(system, user string, rounds []string, model string, finalEr
 	}
 	for i, r := range rounds {
 		if i == 0 {
-			fmt.Fprintf(&sb, "\n## output 第 1 轮\n%s\n", r)
+			fmt.Fprintf(&sb, "\n## output 第 1 次\n%s\n", r)
 			continue
 		}
-		fmt.Fprintf(&sb, "\n## output 续写第 %d 轮（上一轮在 max_tokens 处被截断）\n%s\n", i+1, r)
+		fmt.Fprintf(&sb, "\n## output 重试第 %d 次（上次输出在 max_tokens 处被截断，max_tokens 已翻倍）\n%s\n", i+1, r)
 	}
 	return sb.String()
 }
